@@ -4,6 +4,8 @@ A platform for processing and distributing real-time market data at high volume 
 
 A matching engine generates order, trade and book events. liquiflow streams them to many consumers in order, without gaps, and as fast as possible.
 
+The goal is a commercial-grade market data service: real domestic (KRX) and international equity feeds, persistent storage and caching, binary delivery, and capacity for a large number of concurrent users. The core pipeline below is working today; the rest is planned in the [roadmap](#roadmap).
+
 ```
 ┌──────────────────────────┐   NDJSON over    ┌──────────────────────┐
 │ engine (C++)             │  TCP / Unix sock │ gateway (Go) × N     │──► WebSocket  /v1/ws
@@ -85,12 +87,73 @@ NDJSON, one event per line. Prices are integer ticks.
 
 ## Roadmap
 
-- Gateway throughput: cheaper header parsing, batched WebSocket writes, per-symbol subscription index
-- Binary encoding option alongside JSON
-- Multi-core engine (shard by symbol)
-- Real order entry (order flow is currently simulated)
-- Event journal and replay from a given `seq`
-- Metrics (Prometheus), TLS and authentication
+### Status
+
+| Area | Today | Target |
+|---|---|---|
+| Data sources | Simulated order flow into a matching engine | Real-time KRX and US/global equity feeds through pluggable adapters |
+| Delivery | JSON over WebSocket / SSE | JSON plus binary (Protobuf / SBE), compression, client SDKs |
+| Storage | In-memory latest snapshot only | Tick and candle history in a time-series DB, durable event log with replay |
+| Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
+| Users | Anonymous, single region | Auth, entitlements, rate limits, metering, many concurrent connections across regions |
+| Operations | Logs and `/healthz` | Metrics, tracing, alerting, SLOs |
+
+### Target architecture
+
+```
+ sources                    core                          storage / cache             edge                     clients
+┌──────────────┐     ┌──────────────────────┐        ┌──────────────────────┐   ┌────────────────────┐
+│ KRX adapter  │──┐  │ normalizer           │        │ event log            │   │ gateway × N        │──► Web / mobile
+│ US adapter   │──┼─►│  instrument master   │──┬────►│ (Kafka / JetStream)  │──►│  auth, entitlements│──► Trading systems
+│ vendor APIs  │──┤  │  sequencing, ts      │  │     │ time-series DB       │   │  JSON / binary     │──► SDKs (TS, Py, Go)
+│ engine (sim) │──┘  │  book building       │  ├────►│ (ticks, candles)     │   │  conflation        │
+└──────────────┘     └──────────────────────┘  │     │ PostgreSQL (meta)    │   └────────────────────┘
+                                               └────►│ Redis (hot cache)    │──► REST history API
+                                                     └──────────────────────┘
+```
+
+### Phase 1: Persistence and caching
+
+- **Durable event log** (Kafka or NATS JetStream): every normalized event is written once and can be replayed. Consumers can resume from a given `seq` instead of re-snapshotting.
+- **Time-series store** (TimescaleDB or ClickHouse): trades, quotes and order book snapshots, plus OHLCV candles aggregated at several intervals (1s, 1m, 1h, 1d).
+- **Relational store** (PostgreSQL): instruments, exchanges, trading calendars, users, API keys and entitlements.
+- **Hot cache** (Redis): latest snapshot per symbol, recent candles and reference data, shared by all gateways so new gateways start warm.
+- **History API**: REST endpoints for candles, trades and snapshots at a point in time.
+
+### Phase 2: Binary delivery and SDKs
+
+- **Binary encodings**: Protobuf for broad compatibility, SBE for the lowest latency. Clients choose an encoding through the WebSocket subprotocol; JSON stays available.
+- **Compression and batching**: per-message deflate and batching several events into one frame.
+- **Client SDKs** for TypeScript, Python and Go. They handle reconnects, snapshot plus increment, gap detection and decoding.
+- **Versioned schemas** so producers and consumers can evolve independently.
+
+### Phase 3: Large-scale users
+
+- **Authentication**: API keys for servers, JWT/OAuth for end users.
+- **Entitlements**: access per exchange, per data type (trades, L1, L2) and per delay (real-time or delayed), as exchange licenses require.
+- **Limits and fairness**: per-user connection, subscription and message rate limits.
+- **Conflation**: slow clients get the latest state at a lower rate instead of being disconnected (best for UI clients).
+- **Fan-out at scale**: per-symbol subscription index, shared encoding across subscribers, gateways spread across regions behind a load balancer.
+- **Usage metering** for billing and license reporting.
+
+### Phase 4: Real market data (domestic and international)
+
+- **Feed adapters** that turn each source's protocol into the common event model:
+  - **Korea**: KRX equities and derivatives (KOSPI, KOSDAQ), received through a licensed data provider.
+  - **US**: consolidated feeds (SIP) and exchange direct feeds, or a market data vendor's API.
+  - **Other markets** added as further adapters.
+- **Instrument master**: one ID per instrument across ISIN, local tickers and exchange codes (MIC), with currency, tick size tables and lot sizes.
+- **Market rules**: trading sessions, holidays, time zones, auctions, trading halts and price limits per market.
+- **Corporate actions**: splits and dividends applied to historical data.
+- **Feed resilience**: redundant feed lines with arbitration, gap recovery from the provider, and automatic failover.
+- **Licensing and compliance**: redistributing exchange data requires agreements with each exchange or vendor. Usage reporting, delayed-data rules and display vs. non-display terms are enforced through the entitlement system.
+
+### Phase 5: Production operations
+
+- Prometheus metrics (throughput, end-to-end latency, queue depth, disconnects), OpenTelemetry tracing, alerting.
+- Kubernetes deployment, rolling upgrades without dropping sessions, multi-region failover.
+- Ongoing performance work: multi-core engine sharded by symbol, allocation-free hot path, cheaper parsing and batched writes in the gateway.
+- TLS everywhere, audit logs, tenant isolation.
 
 ## Development
 
