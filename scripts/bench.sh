@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Reproduces the README performance table on the local machine.
+#
+#   scripts/bench.sh            # default 5s per scenario
+#   DURATION=10s scripts/bench.sh
+#
+# Requires `make all` and bin/lfbench (built by `make bench`).
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+ENGINE=engine/build/liquiflow-engine
+GATEWAY=bin/liquiflow
+BENCH=bin/lfbench
+DURATION=${DURATION:-5s}
+ENGINE_PORT=${ENGINE_PORT:-19100}
+HTTP_PORT=${HTTP_PORT:-19180}
+SOCK=${TMPDIR:-/tmp}/liquiflow-bench.sock
+
+pids=()
+cleanup() {
+  for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+trap cleanup EXIT
+
+start_engine() { # addr rate
+  "$ENGINE" --listen "$1" --rate "$2" 2>/dev/null &
+  pids+=($!)
+  sleep 0.3
+}
+
+stop_all() {
+  cleanup
+  pids=()
+}
+
+run() { # title, then lfbench args
+  local title=$1
+  shift
+  echo "=== $title"
+  "$BENCH" -d "$DURATION" "$@"
+  echo
+}
+
+echo "# $(uname -sm), $(date -u +%Y-%m-%dT%H:%MZ)"
+echo
+
+start_engine "127.0.0.1:$ENGINE_PORT" 0
+run "engine -> client, TCP, unthrottled" -engine "127.0.0.1:$ENGINE_PORT"
+stop_all
+
+start_engine "unix:$SOCK" 0
+run "engine -> client, Unix socket, unthrottled" -engine "unix:$SOCK"
+stop_all
+
+for rate in 2000 20000; do
+  start_engine "127.0.0.1:$ENGINE_PORT" "$rate"
+  run "engine -> client, TCP, $rate orders/s" -engine "127.0.0.1:$ENGINE_PORT"
+  stop_all
+done
+
+for rate in 2000 20000 0; do
+  start_engine "127.0.0.1:$ENGINE_PORT" "$rate"
+  "$GATEWAY" -addr "127.0.0.1:$HTTP_PORT" -connect "127.0.0.1:$ENGINE_PORT" -queue 1000000 2>/dev/null &
+  pids+=($!)
+  sleep 0.5
+  label=$([ "$rate" = 0 ] && echo unthrottled || echo "$rate orders/s")
+  run "engine -> gateway -> WebSocket client, $label" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws"
+  stop_all
+done

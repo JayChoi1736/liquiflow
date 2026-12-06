@@ -5,7 +5,7 @@ ENGINE_ARGS  ?= --rate 500
 ENGINE_ADDR  ?= 127.0.0.1:9100
 HTTP_ADDR    ?= :8080
 
-.PHONY: all submodules engine gateway run run-engine run-gateway test clean
+.PHONY: all submodules engine gateway run run-engine run-gateway test bench clean
 
 all: engine gateway
 
@@ -20,6 +20,7 @@ engine: $(ENGINE_BUILD)/CMakeCache.txt
 
 gateway:
 	go build -o $(GATEWAY_BIN) ./cmd/liquiflow
+	go build -o bin/lfbench ./cmd/lfbench
 
 # Single process tree: the gateway spawns the engine.
 run: all
@@ -38,6 +39,10 @@ test: engine
 	$(ENGINE_BIN) --rate 0 --max-actions 100000 --seed 1 \
 	  | grep -c '"event":"cancel_reject"' | grep -qx 0 \
 	  && echo "engine: ok (no cancel_reject)"
+
+# Throughput / latency table (see README "성능").
+bench: all
+	scripts/bench.sh
 
 clean:
 	rm -rf $(ENGINE_BUILD) bin

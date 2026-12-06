@@ -160,6 +160,11 @@ void SocketPublisher::accept_clients() {
     }
     set_nonblocking(fd);
     no_sigpipe(fd);
+    // Large kernel send buffer: fewer syscalls and fewer stalls at high
+    // event rates (macOS defaults to 8 KiB for Unix sockets). Best effort;
+    // the kernel may clamp it.
+    int sndbuf = 4 << 20;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     if (ss.ss_family != AF_UNIX) {
       int one = 1;
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
