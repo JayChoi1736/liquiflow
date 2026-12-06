@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 3.16)
+project(liquiflow_engine CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(LIQUIBOOK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/liquibook)
+if(NOT EXISTS ${LIQUIBOOK_DIR}/src/book/order_book.h)
+  message(FATAL_ERROR
+    "liquibook submodule missing. Run: git submodule update --init --recursive")
+endif()
+
+# liquibook's order book is header-only; no Boost needed for the core.
+# The submodule tracks our fork (JayChoi1736/liquibook), which carries fixes
+# not yet upstream.
+add_library(liquibook INTERFACE)
+target_include_directories(liquibook SYSTEM INTERFACE ${LIQUIBOOK_DIR}/src)
+
+add_executable(liquiflow-engine
+  src/main.cpp
+  src/engine.cpp
+  src/simulator.cpp
+  src/output.cpp
+)
+target_include_directories(liquiflow-engine PRIVATE src)
+target_link_libraries(liquiflow-engine PRIVATE liquibook)
+target_compile_options(liquiflow-engine PRIVATE -Wall -Wextra)

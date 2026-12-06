@@ -32,3 +32,8 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# liquiflow build outputs
+/bin/
+/engine/build/
+.playwright-mcp/

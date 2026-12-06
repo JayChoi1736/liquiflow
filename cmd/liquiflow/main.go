@@ -1,0 +1,104 @@
+// Command liquiflow runs the liquibook-based matching engine and serves its
+// market-data events over SSE and WebSocket.
+//
+// The engine's events can be consumed three ways:
+//
+//	liquiflow -connect 127.0.0.1:9100        # engine runs separately (--listen)
+//	liquiflow -connect unix:/tmp/lf.sock
+//	liquiflow -engine ./engine/build/liquiflow-engine -- --rate 500   # spawn it
+//	liquiflow-engine ... | liquiflow -stdin
+//
+// Arguments after "--" are passed to a spawned engine.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/JayChoi1736/liquiflow/internal/feed"
+	"github.com/JayChoi1736/liquiflow/internal/hub"
+	"github.com/JayChoi1736/liquiflow/internal/server"
+)
+
+func main() {
+	var (
+		addr     = flag.String("addr", ":8080", "HTTP listen address")
+		engine   = flag.String("engine", "./engine/build/liquiflow-engine", "path to the liquiflow-engine binary")
+		connect  = flag.String("connect", "", "connect to an engine started with --listen (host:port or unix:/path) instead of spawning one")
+		stdin    = flag.Bool("stdin", false, "read engine events from stdin instead of spawning the engine")
+		queue    = flag.Int("queue", 8192, "per-subscriber queue length before it is dropped as slow")
+		origins  = flag.String("ws-origins", "", "comma-separated extra WebSocket origin patterns (\"*\" for any)")
+		logLevel = flag.String("log-level", "info", "debug, info, warn or error")
+	)
+	flag.Parse()
+
+	var lvl slog.Level
+	if err := lvl.UnmarshalText([]byte(*logLevel)); err != nil {
+		slog.Error("bad -log-level", "err", err)
+		os.Exit(2)
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
+
+	if *connect != "" && *stdin {
+		slog.Error("-connect and -stdin are mutually exclusive")
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	h := hub.New(*queue)
+
+	srv := &server.Server{Hub: h}
+	if *origins != "" {
+		srv.OriginPatterns = strings.Split(*origins, ",")
+	}
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	feedDone := make(chan error, 1)
+	go func() {
+		if *connect != "" {
+			r := &feed.Remote{Addr: *connect, OnConnect: h.Reset, OnDisconnect: h.Reset}
+			feedDone <- r.Run(ctx, h.Publish)
+			return
+		}
+		if *stdin {
+			err := feed.Read(ctx, os.Stdin, h.Publish)
+			if err == nil {
+				slog.Info("stdin closed; feed ended (still serving cached state)")
+			}
+			feedDone <- err
+			return
+		}
+		p := &feed.Process{Path: *engine, Args: flag.Args(), OnStart: h.Reset}
+		feedDone <- p.Run(ctx, h.Publish)
+	}()
+
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	}()
+
+	slog.Info("listening", "addr", *addr)
+	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		slog.Error("http server", "err", err)
+		os.Exit(1)
+	}
+	if err := <-feedDone; err != nil && !errors.Is(err, context.Canceled) {
+		slog.Error("feed", "err", err)
+	}
+}

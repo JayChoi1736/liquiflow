@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>liquiflow</title>
+<style>
+  :root { color-scheme: light dark; --bid: #1a9e5a; --ask: #d6404b; --muted: #888; }
+  body { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 16px; }
+  header { display: flex; gap: 12px; align-items: baseline; margin-bottom: 12px; }
+  h1 { font-size: 15px; margin: 0; }
+  .muted { color: var(--muted); }
+  main { display: grid; grid-template-columns: 320px 360px; gap: 24px; }
+  table { border-collapse: collapse; width: 100%; }
+  td, th { padding: 1px 6px; text-align: right; }
+  th { color: var(--muted); font-weight: normal; }
+  .bid { color: var(--bid); } .ask { color: var(--ask); }
+  .spread td { color: var(--muted); text-align: center; border-block: 1px dashed var(--muted); }
+  #trades { max-height: 70vh; overflow: hidden; }
+</style>
+</head>
+<body>
+<header>
+  <h1>liquiflow</h1>
+  <select id="sym"></select>
+  <span id="status" class="muted">connecting…</span>
+</header>
+<main>
+  <section>
+    <table><thead><tr><th>orders</th><th>qty</th><th>price</th></tr></thead>
+    <tbody id="asks"></tbody><tbody><tr class="spread"><td colspan="3" id="spread">–</td></tr></tbody>
+    <tbody id="bids"></tbody></table>
+  </section>
+  <section>
+    <table><thead><tr><th>time</th><th>side</th><th>qty</th><th>price</th></tr></thead>
+    <tbody id="trades"></tbody></table>
+  </section>
+</main>
+<script>
+// Prices are integer ticks; this viewer assumes 1 tick = 0.01.
+const fmt = (px) => (px / 100).toFixed(2);
+const $ = (id) => document.getElementById(id);
+let es, rate = 0;
+
+function row(cells, cls) {
+  const tr = document.createElement('tr');
+  if (cls) tr.className = cls;
+  for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
+  return tr;
+}
+
+function renderDepth(d) {
+  $('asks').replaceChildren(...[...d.asks].reverse().map(([p, q, n]) => row([n, q, fmt(p)], 'ask')));
+  $('bids').replaceChildren(...d.bids.map(([p, q, n]) => row([n, q, fmt(p)], 'bid')));
+  $('spread').textContent = d.bids.length && d.asks.length
+    ? `spread ${fmt(d.asks[0][0] - d.bids[0][0])}` : '–';
+}
+
+function addTrade(t) {
+  const time = new Date(t.ts / 1e6).toLocaleTimeString();
+  const side = t.aggressor === 'buy' ? 'bid' : 'ask';
+  $('trades').prepend(row([time, t.aggressor, t.qty, fmt(t.px)], side));
+  while ($('trades').children.length > 40) $('trades').lastChild.remove();
+}
+
+function connect(sym) {
+  if (es) es.close();
+  $('asks').replaceChildren(); $('bids').replaceChildren(); $('trades').replaceChildren();
+  es = new EventSource(`/v1/stream?symbols=${encodeURIComponent(sym)}&types=hello,depth,trade`);
+  es.onopen = () => { $('status').textContent = 'live'; };
+  es.onerror = () => { $('status').textContent = 'reconnecting…'; };
+  es.addEventListener('depth', (e) => { rate++; renderDepth(JSON.parse(e.data)); });
+  es.addEventListener('trade', (e) => { rate++; addTrade(JSON.parse(e.data)); });
+}
+
+setInterval(() => { if (es && es.readyState === 1) $('status').textContent = `live · ${rate} ev/s`; rate = 0; }, 1000);
+
+fetch('/v1/symbols').then((r) => r.json()).then(({ symbols }) => {
+  const sel = $('sym');
+  sel.replaceChildren(...symbols.map((s) => new Option(s, s)));
+  sel.onchange = () => connect(sel.value);
+  if (symbols.length) connect(symbols[0]);
+});
+</script>
+</body>
+</html>
