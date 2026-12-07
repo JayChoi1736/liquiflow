@@ -44,7 +44,7 @@ bin/liquiflow -connect unix:/run/liquiflow.sock
 make run                                                          # gateway spawns the engine (dev)
 ```
 
-The engine port has no authentication. It binds to `127.0.0.1` by default; keep it on a private network.
+The engine TCP port has **no authentication or encryption**. `make run-engine` uses `127.0.0.1:9100`; direct execution with no `--listen` writes to stdout. Non-loopback binds (including `0.0.0.0`, `[::]`, external IPs or hostnames resolving externally) are rejected unless `--allow-external-bind` is explicitly passed. That option does not provide authentication, encryption, or a firewall: use only after checking network restrictions, preferably an authenticated tunnel or restricted private network. IPv4 `127.0.0.0/8` and IPv6 `::1` are local; mapped IPv6 and mixed-resolution names may require explicit opt-in. For `make run-engine`, pass `ENGINE_ARGS="--rate 500 --allow-external-bind"` only in a deliberately restricted environment.
 
 ## Events
 

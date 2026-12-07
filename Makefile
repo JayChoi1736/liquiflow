@@ -34,6 +34,8 @@ run-gateway: gateway
 	$(GATEWAY_BIN) -addr $(HTTP_ADDR) -connect $(ENGINE_ADDR)
 
 test: engine
+	ctest --test-dir $(ENGINE_BUILD) --output-on-failure
+	ENGINE_BIN=$(ENGINE_BIN) python3 -m unittest discover -s engine/tests -p 'test_bind_safety.py' -v
 	go vet ./...
 	go test -race ./...
 	$(ENGINE_BIN) --rate 0 --max-actions 100000 --seed 1 \
