@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -71,6 +72,47 @@ func parseFilter(r *http.Request) hub.Filter {
 	return hub.Filter{Symbols: set(q.Get("symbols")), Types: set(q.Get("types"))}
 }
 
+// checkedFilter validates types and symbols from the engine's current hello.
+// Engine --symbols is configurable, so a fixed symbol list would be incorrect.
+func (s *Server) checkedFilter(r *http.Request) (hub.Filter, int, string) {
+	q := r.URL.Query()
+	for _, field := range []string{"symbols", "types"} {
+		if len(q[field]) > 1 {
+			return hub.Filter{}, http.StatusBadRequest, fmt.Sprintf("multiple %s parameters; use one comma-separated list", field)
+		}
+		if len(q[field]) == 1 && q[field][0] != "" {
+			for _, item := range strings.Split(q[field][0], ",") {
+				if strings.TrimSpace(item) == "" {
+					return hub.Filter{}, http.StatusBadRequest, fmt.Sprintf("empty %s value in comma-separated list", field)
+				}
+			}
+		}
+	}
+	f := parseFilter(r)
+	for typ := range f.Types {
+		switch typ {
+		case "hello", "order", "trade", "bbo", "depth":
+		default:
+			return f, http.StatusBadRequest, fmt.Sprintf("unsupported types value %q; supported: hello, order, trade, bbo, depth", typ)
+		}
+	}
+	if len(f.Symbols) > 0 {
+		if !s.Hub.Stats().EngineReady {
+			return f, http.StatusServiceUnavailable, "cannot validate symbols: engine not ready; retry after /healthz reports engine_ready"
+		}
+		known := make(map[string]bool)
+		for _, sym := range s.Hub.Symbols() {
+			known[sym] = true
+		}
+		for sym := range f.Symbols {
+			if !known[sym] {
+				return f, http.StatusBadRequest, fmt.Sprintf("unknown symbols value %q; see /v1/symbols", sym)
+			}
+		}
+	}
+	return f, 0, ""
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -111,6 +153,11 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 // handleSSE streams events as Server-Sent Events. Each message uses the
 // event type as the SSE event name and the engine seq as its id.
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	f, code, message := s.checkedFilter(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": message})
+		return
+	}
 	rc := http.NewResponseController(w)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -122,7 +169,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sub := s.Hub.Subscribe(parseFilter(r))
+	sub := s.Hub.Subscribe(f)
 	defer s.Hub.Unsubscribe(sub)
 
 	tick := time.NewTicker(s.heartbeat())
@@ -199,6 +246,11 @@ func jsonUint(v uint64) string {
 // handleWS streams events over WebSocket, one JSON event per text message.
 // The connection is write-only; client messages close it.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	f, code, message := s.checkedFilter(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": message})
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns:  s.OriginPatterns,
 		CompressionMode: websocket.CompressionContextTakeover,
@@ -210,7 +262,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 
 	ctx := conn.CloseRead(r.Context())
-	sub := s.Hub.Subscribe(parseFilter(r))
+	sub := s.Hub.Subscribe(f)
 	defer s.Hub.Unsubscribe(sub)
 
 	tick := time.NewTicker(s.heartbeat())

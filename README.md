@@ -60,6 +60,8 @@ NDJSON, one event per line. Prices are integer ticks.
 
 **Snapshot, then increments.** When you connect, you get `hello` and then the current `depth` and `bbo` for each symbol. These snapshot events are marked `"snapshot":true` and reuse the current `seq`. Live events follow from `seq+1` with no gaps. When you receive `hello`, reset your state; `seq` may restart after an engine restart.
 
+Subscription `symbols` must match names announced by the engine's current `hello` (check `/v1/symbols`); `--symbols` can change this list. `types` accepts comma-separated `hello`, `order`, `trade`, `bbo`, and `depth`. `hello` is always delivered regardless of the type filter. An omitted or empty filter means all symbols/types. Invalid symbols, types, malformed lists, or duplicate parameters receive JSON HTTP 400 before SSE begins or WebSocket upgrades. Before the engine's first `hello`, a symbol-filtered request receives HTTP 503; retry when `/healthz` reports `engine_ready`. An unfiltered subscription still waits for the engine. New subscriptions use the latest symbols after restart.
+
 ## Gateway API
 
 | Endpoint | |
