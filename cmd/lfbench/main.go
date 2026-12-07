@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
@@ -36,6 +37,42 @@ type stats struct {
 	events, bytes, gaps uint64
 	lastSeq             uint64
 	lat                 []int64
+}
+
+// Configured load cannot be inferred from received events (which may drop).
+type runContext struct {
+	transport        string
+	rate             int
+	duration, warmup time.Duration
+}
+
+func newRunContext(engine, ws string, rate int, duration, warmup time.Duration) (runContext, error) {
+	if (engine == "") == (ws == "") {
+		return runContext{}, fmt.Errorf("give exactly one of -engine or -ws")
+	}
+	if rate < 0 {
+		return runContext{}, fmt.Errorf("give -rate with the configured event rate (0 for unthrottled)")
+	}
+	if duration <= 0 || warmup < 0 {
+		return runContext{}, fmt.Errorf("-d must be positive and -warmup nonnegative")
+	}
+	transport := "gateway WebSocket"
+	if engine != "" {
+		transport = "engine TCP"
+		if strings.HasPrefix(engine, "unix:") {
+			transport = "engine Unix socket"
+		}
+	}
+	return runContext{transport, rate, duration, warmup}, nil
+}
+
+func (c runContext) report(w io.Writer, measured time.Duration) {
+	rate := fmt.Sprintf("%d orders/s (configured)", c.rate)
+	if c.rate == 0 {
+		rate = "unthrottled (configured)"
+	}
+	fmt.Fprintf(w, "transport     %s\nrate          %s\nconnections   1\nduration      %s requested; %s measured\nwarmup        %s\nscope         client receive after warmup; throughput includes snapshots; latency engine ts to client receive excludes snapshots\n",
+		c.transport, rate, c.duration, measured, c.warmup)
 }
 
 func (s *stats) add(line []byte, now int64) {
@@ -113,9 +150,11 @@ func main() {
 	wsURL := flag.String("ws", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws")
 	dur := flag.Duration("d", 10*time.Second, "measurement duration")
 	warmup := flag.Duration("warmup", time.Second, "time to discard before measuring")
+	rate := flag.Int("rate", -1, "configured engine order rate (0 for unthrottled); required")
 	flag.Parse()
-	if (*engine == "") == (*wsURL == "") {
-		fmt.Fprintln(os.Stderr, "give exactly one of -engine or -ws")
+	run, err := newRunContext(*engine, *wsURL, *rate, *dur, *warmup)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
 
@@ -180,5 +219,6 @@ func main() {
 		fmt.Fprintln(os.Stderr, "stream ended before measurement started")
 		os.Exit(1)
 	}
+	run.report(os.Stdout, elapsed)
 	s.report(elapsed)
 }

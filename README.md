@@ -170,4 +170,6 @@ make test     # go vet, go test -race, engine sanity check
 make bench    # pipeline throughput/latency
 ```
 
+`make bench` runs local engine TCP/Unix and gateway WebSocket probes (`DURATION=10s make bench`). Or build `bin/lfbench` with `make gateway`, then run `bin/lfbench -engine 127.0.0.1:9100 -rate 2000 -d 10s` or `bin/lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -d 10s`. The required `-rate` is the engine's **configured order rate**, not observed receive throughput (`0` means unthrottled); match it to the actual engine setting. This probe measures one subscription connection, and reports transport, configured rate, connection count, requested/measured duration, warmup, and scope alongside throughput and latency. Throughput includes client events after warmup (including snapshots); latency measures engine timestamp to client receipt excluding snapshots and is comparable only with synchronized clocks. It cannot infer missing generated events or server-only latency. The engine submodule is required for a native `make bench` run.
+
 `third_party/liquibook` points at our fork, [JayChoi1736/liquibook](https://github.com/JayChoi1736/liquibook). Commit changes in the fork, and push the fork before pushing this repo.
