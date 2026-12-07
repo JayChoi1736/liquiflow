@@ -113,10 +113,34 @@ func main() {
 	wsURL := flag.String("ws", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws")
 	dur := flag.Duration("d", 10*time.Second, "measurement duration")
 	warmup := flag.Duration("warmup", time.Second, "time to discard before measuring")
+	isolation := flag.Bool("isolation", false, "check that a paused engine consumer disconnects while a fast peer continues")
+	hold := flag.Duration("hold", time.Second, "time the slow isolation peer does not read")
+	timeout := flag.Duration("timeout", 15*time.Second, "isolation test deadline (includes hold and drain)")
 	flag.Parse()
 	if (*engine == "") == (*wsURL == "") {
 		fmt.Fprintln(os.Stderr, "give exactly one of -engine or -ws")
 		os.Exit(2)
+	}
+	if *isolation {
+		if *engine == "" || *hold <= 0 || *timeout <= *hold {
+			fmt.Fprintln(os.Stderr, "isolation requires -engine, positive -hold and -timeout greater than -hold")
+			os.Exit(2)
+		}
+		network, addr := "tcp", *engine
+		if p, ok := strings.CutPrefix(addr, "unix:"); ok {
+			network, addr = "unix", p
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+		defer cancel()
+		result, err := runIsolation(ctx, network, addr, *hold)
+		fmt.Printf("isolation fast_events=%d fast_seq=%d..%d slow_events=%d slow_last_seq=%d\n",
+			result.FastEvents, result.FastFirstSeq, result.FastLastSeq, result.SlowEvents, result.SlowLastSeq)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "isolation FAIL:", err)
+			os.Exit(1)
+		}
+		fmt.Println("isolation PASS: slow EOF and fast live seq continuity before and after")
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *warmup+*dur)
