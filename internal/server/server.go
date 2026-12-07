@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +40,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/symbols", s.handleSymbols)
 	mux.HandleFunc("GET /v1/snapshot/{symbol}", s.handleSnapshot)
 	mux.HandleFunc("GET /v1/stream", s.handleSSE)
+	mux.HandleFunc("GET /v1/replay", s.handleReplay)
+	mux.HandleFunc("GET /v1/cursor", s.handleCursor)
 	mux.HandleFunc("GET /v1/ws", s.handleWS)
 
 	static, _ := fs.Sub(webFS, "web")
@@ -108,9 +111,60 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// replaySubscription rejects malformed cursors (400) and unavailable history
+// (409). A cursor is tied to this gateway and its current engine connection.
+func (s *Server) replaySubscription(r *http.Request) (*hub.Subscriber, int) {
+	q := r.URL.Query()
+	epoch := q.Get("epoch")
+	str := r.Header.Get("Last-Event-ID")
+	if str == "" {
+		str = q.Get("after")
+	}
+	seq, err := strconv.ParseUint(str, 10, 64)
+	if epoch == "" || err != nil {
+		return nil, http.StatusBadRequest
+	}
+	sub, err := s.Hub.SubscribeAfter(parseFilter(r), epoch, seq)
+	if err != nil {
+		return nil, http.StatusConflict
+	}
+	return sub, 0
+}
+
+func replayError(w http.ResponseWriter, code int) {
+	if code == http.StatusConflict {
+		writeJSON(w, code, map[string]string{"error": "replay unavailable", "recovery": "reconnect to /v1/stream without cursor for a fresh snapshot; historical trades cannot be restored"})
+	} else {
+		writeJSON(w, code, map[string]string{"error": "epoch and nonnegative after seq required"})
+	}
+}
+
+func (s *Server) handleCursor(w http.ResponseWriter, _ *http.Request) {
+	epoch, seq := s.Hub.Cursor()
+	if epoch == "" {
+		replayError(w, http.StatusConflict)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"epoch": epoch, "seq": seq})
+}
+
+func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
+	sub, code := s.replaySubscription(r)
+	if code != 0 {
+		replayError(w, code)
+		return
+	}
+	s.streamSSE(w, r, sub)
+}
+
 // handleSSE streams events as Server-Sent Events. Each message uses the
 // event type as the SSE event name and the engine seq as its id.
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	s.streamSSE(w, r, s.Hub.Subscribe(parseFilter(r)))
+}
+
+func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *hub.Subscriber) {
+	defer s.Hub.Unsubscribe(sub)
 	rc := http.NewResponseController(w)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -121,9 +175,6 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	if err := rc.Flush(); err != nil {
 		return
 	}
-
-	sub := s.Hub.Subscribe(parseFilter(r))
-	defer s.Hub.Unsubscribe(sub)
 
 	tick := time.NewTicker(s.heartbeat())
 	defer tick.Stop()
@@ -199,6 +250,21 @@ func jsonUint(v uint64) string {
 // handleWS streams events over WebSocket, one JSON event per text message.
 // The connection is write-only; client messages close it.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	var sub *hub.Subscriber
+	if _, hasEpoch := r.URL.Query()["epoch"]; hasEpoch {
+		var code int
+		sub, code = s.replaySubscription(r)
+		if code != 0 {
+			replayError(w, code)
+			return
+		}
+	} else if _, hasAfter := r.URL.Query()["after"]; hasAfter {
+		replayError(w, http.StatusBadRequest)
+		return
+	} else {
+		sub = s.Hub.Subscribe(parseFilter(r))
+	}
+	defer s.Hub.Unsubscribe(sub)
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns:  s.OriginPatterns,
 		CompressionMode: websocket.CompressionContextTakeover,
@@ -210,8 +276,6 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 
 	ctx := conn.CloseRead(r.Context())
-	sub := s.Hub.Subscribe(parseFilter(r))
-	defer s.Hub.Unsubscribe(sub)
 
 	tick := time.NewTicker(s.heartbeat())
 	defer tick.Stop()

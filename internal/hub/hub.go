@@ -7,6 +7,9 @@
 package hub
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -55,6 +58,17 @@ func (slowConsumerError) Error() string { return "slow consumer: send queue over
 
 var ErrSlowConsumer error = slowConsumerError{}
 
+// ErrReplayUnavailable requires reconnecting without a cursor for a fresh snapshot.
+var ErrReplayUnavailable = errors.New("replay unavailable; reconnect without cursor for a fresh snapshot")
+
+func newEpoch() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+
 type snapshot struct {
 	depth []byte
 	bbo   []byte
@@ -63,13 +77,19 @@ type snapshot struct {
 // Hub is safe for concurrent use. Publish is expected to be called from a
 // single goroutine (the feed reader) but this is not required.
 type Hub struct {
-	queueLen int
+	queueLen          int
+	journalLimit      int
+	journalBytesLimit int
 
-	mu      sync.Mutex
-	subs    map[*Subscriber]struct{}
-	hello   []byte
-	symbols []string
-	books   map[string]*snapshot
+	mu           sync.Mutex
+	subs         map[*Subscriber]struct{}
+	hello        []byte
+	symbols      []string
+	books        map[string]*snapshot
+	epoch        string
+	seq          uint64
+	journal      []feed.Event
+	journalBytes int
 
 	published atomic.Uint64
 	dropped   atomic.Uint64
@@ -78,13 +98,27 @@ type Hub struct {
 
 // New creates a hub whose subscribers can each buffer queueLen events.
 func New(queueLen int) *Hub {
+	return NewWithJournal(queueLen, 4096, 16<<20)
+}
+
+// NewWithJournal bounds retained history by event count and raw bytes.
+func NewWithJournal(queueLen, events, bytes int) *Hub {
 	if queueLen <= 0 {
 		queueLen = 4096
 	}
+	if events < 0 {
+		events = 0
+	}
+	if bytes < 0 {
+		bytes = 0
+	}
 	return &Hub{
-		queueLen: queueLen,
-		subs:     make(map[*Subscriber]struct{}),
-		books:    make(map[string]*snapshot),
+		queueLen:          queueLen,
+		journalLimit:      events,
+		journalBytesLimit: bytes,
+		epoch:             newEpoch(),
+		subs:              make(map[*Subscriber]struct{}),
+		books:             make(map[string]*snapshot),
 	}
 }
 
@@ -95,16 +129,65 @@ func (h *Hub) Reset() {
 	h.hello = nil
 	h.symbols = nil
 	h.books = make(map[string]*snapshot)
+	h.clearJournalLocked()
+	h.epoch = newEpoch()
+	h.seq = 0
+	h.lastSeq.Store(0)
+}
+
+func (h *Hub) clearJournalLocked() {
+	h.journal = nil
+	h.journalBytes = 0
+}
+
+// Cursor identifies the current feed incarnation and most recent seq.
+func (h *Hub) Cursor() (string, uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hello == nil {
+		return "", 0
+	}
+	return h.epoch, h.seq
+}
+
+// JournalUsage returns retained event count and raw bytes.
+func (h *Hub) JournalUsage() (int, int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.journal), h.journalBytes
 }
 
 // Publish caches ev if it is state-bearing and delivers it to every
 // matching subscriber without blocking.
 func (h *Hub) Publish(ev feed.Event) {
 	h.published.Add(1)
-	h.lastSeq.Store(ev.Seq)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+
+	if ev.Type == feed.TypeHello {
+		h.epoch = newEpoch()
+		h.clearJournalLocked()
+		h.books = make(map[string]*snapshot)
+	} else if !ev.Snapshot && (ev.Seq <= h.seq || (h.seq != 0 && ev.Seq != h.seq+1)) {
+		h.clearJournalLocked()
+		h.epoch = newEpoch()
+	}
+	if !ev.Snapshot || ev.Type == feed.TypeHello {
+		h.seq = ev.Seq
+		h.lastSeq.Store(ev.Seq)
+		if ev.Type != feed.TypeHello && h.journalLimit > 0 && len(ev.Raw) <= h.journalBytesLimit {
+			h.journal = append(h.journal, ev)
+			h.journalBytes += len(ev.Raw)
+			for len(h.journal) > h.journalLimit || h.journalBytes > h.journalBytesLimit {
+				h.journalBytes -= len(h.journal[0].Raw)
+				h.journal[0] = feed.Event{}
+				h.journal = h.journal[1:]
+			}
+		} else if ev.Type != feed.TypeHello {
+			h.clearJournalLocked()
+		}
+	}
 
 	switch ev.Type {
 	case feed.TypeHello:
@@ -166,6 +249,35 @@ func (h *Hub) Subscribe(f Filter) *Subscriber {
 	}
 	h.subs[s] = struct{}{}
 	return s
+}
+
+// SubscribeAfter atomically replays retained events and registers for live ones.
+// It never silently falls back to a snapshot.
+func (h *Hub) SubscribeAfter(f Filter, epoch string, seq uint64) (*Subscriber, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.hello == nil || epoch != h.epoch || seq > h.seq ||
+		(seq < h.seq && (len(h.journal) == 0 || seq < h.journal[0].Seq-1)) {
+		return nil, ErrReplayUnavailable
+	}
+	n := 0
+	for i := range h.journal {
+		if h.journal[i].Seq > seq && f.match(&h.journal[i]) {
+			n++
+		}
+	}
+	if n > h.queueLen {
+		return nil, ErrReplayUnavailable
+	}
+	c := make(chan []byte, h.queueLen)
+	s := &Subscriber{C: c, c: c, filter: f}
+	for i := range h.journal {
+		if h.journal[i].Seq > seq && f.match(&h.journal[i]) {
+			c <- h.journal[i].Raw
+		}
+	}
+	h.subs[s] = struct{}{}
+	return s, nil
 }
 
 // Unsubscribe removes s and closes its channel. Safe to call more than once.

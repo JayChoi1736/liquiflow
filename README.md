@@ -66,9 +66,16 @@ NDJSON, one event per line. Prices are integer ticks.
 |---|---|
 | `GET /v1/ws?symbols=A,B&types=trade,bbo` | WebSocket, one event per text message |
 | `GET /v1/stream?symbols=…&types=…` | Server-Sent Events (`event:` = type, `id:` = seq) |
+| `GET /v1/cursor` | current gateway `{epoch,seq}`; 409 if engine not ready |
+| `GET /v1/replay?epoch=E&after=N` | bounded SSE replay after N, then live (also accepts `Last-Event-ID`) |
+| `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` |
 | `GET /v1/symbols` | symbols announced by the engine |
 | `GET /healthz` | stats; returns 503 while disconnected from the engine |
+
+**Bounded replay contract.** Plain snapshot subscriptions remain unchanged. A replay client stores the `epoch` from the *same gateway* `/v1/cursor` and passes its last fully processed `seq` as `after`. For initial state, fetch `/v1/cursor`, subscribe to a snapshot via `/v1/stream` or `/v1/ws`, then recheck that epoch and retry from a snapshot if it changed. Replay sends missed events without a snapshot; registration and journal copying are atomic and preserve original JSON/order. `symbols`/`types` filters apply to both replay and live delivery, but changing filters cannot restore events omitted by the prior filter. SSE numeric `id` remains the sequence; `Last-Event-ID` takes precedence over the initial `after` query on automatic EventSource reconnection.
+
+The journal is per-gateway **volatile memory**, bounded by `-journal-events` (4096 default) and `-journal-mb` (16 MiB default); zero disables retention. Replay also fails if its queued events exceed `-queue`. Expired/future cursors, different epochs after engine/feed/gateway restart, feed sequence gaps and queue overflow yield JSON **409** with snapshot-recovery guidance; malformed input yields **400**. Reconnect to the same gateway. A fresh snapshot after 409 restores current book state, **not** missed trades/orders. On `hello` during an existing connection, reset state and query a new epoch. Slow consumers remain subject to queue/write disconnection.
 
 ## Configuration
 
