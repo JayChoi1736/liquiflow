@@ -57,6 +57,8 @@ type Process struct {
 	// OnStart is called before each (re)start; useful to reset caches since
 	// the engine's sequence numbers start over.
 	OnStart func()
+	// OnDisconnect is called after an engine process exits, before a restart.
+	OnDisconnect func()
 }
 
 // Run blocks until ctx is cancelled.
@@ -102,6 +104,9 @@ func (p *Process) runOnce(ctx context.Context, emit func(Event)) error {
 
 	readErr := Read(ctx, stdout, emit)
 	waitErr := cmd.Wait()
+	if p.OnDisconnect != nil {
+		p.OnDisconnect()
+	}
 	if readErr != nil && !errors.Is(readErr, context.Canceled) {
 		return readErr
 	}

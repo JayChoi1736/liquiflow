@@ -91,7 +91,12 @@ func (s *Server) handleSymbols(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	depth, bbo, ok := s.Hub.Snapshot(r.PathValue("symbol"))
+	w.Header().Set("Cache-Control", "no-store")
+	depth, bbo, ready, ok := s.Hub.Snapshot(r.PathValue("symbol"))
+	if !ready {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine unavailable"})
+		return
+	}
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown symbol"})
 		return

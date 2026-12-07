@@ -193,15 +193,20 @@ func (h *Hub) sortedSymbolsLocked() []string {
 	return out
 }
 
-// Snapshot returns the latest cached depth and bbo events for sym.
-func (h *Hub) Snapshot(sym string) (depth, bbo []byte, ok bool) {
+// Snapshot returns cached events only while the engine has announced hello.
+// ready and ok are read under one lock so a disconnect cannot be mistaken for
+// an unknown symbol (or vice versa).
+func (h *Hub) Snapshot(sym string) (depth, bbo []byte, ready, ok bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.hello == nil {
+		return nil, nil, false, false
+	}
 	b := h.books[sym]
 	if b == nil {
-		return nil, nil, false
+		return nil, nil, true, false
 	}
-	return b.depth, b.bbo, true
+	return b.depth, b.bbo, true, true
 }
 
 // Symbols returns the symbols announced by the engine's hello event.
