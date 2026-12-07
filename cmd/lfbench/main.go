@@ -17,13 +17,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/coder/websocket"
 )
 
 type header struct {
@@ -92,11 +91,11 @@ func parseUint(b []byte) (uint64, []byte, bool) {
 	return v, b[i:], i > 0
 }
 
-func (s *stats) report(elapsed time.Duration) {
+func (s *stats) report(out io.Writer, elapsed time.Duration) {
 	sec := elapsed.Seconds()
-	fmt.Printf("events      %d (%.0f/s)\n", s.events, float64(s.events)/sec)
-	fmt.Printf("throughput  %.1f MB/s\n", float64(s.bytes)/sec/1e6)
-	fmt.Printf("seq gaps    %d\n", s.gaps)
+	fmt.Fprintf(out, "events      %d (%.0f/s)\n", s.events, float64(s.events)/sec)
+	fmt.Fprintf(out, "throughput  %.1f MB/s\n", float64(s.bytes)/sec/1e6)
+	fmt.Fprintf(out, "seq gaps    %d\n", s.gaps)
 	if len(s.lat) == 0 {
 		return
 	}
@@ -104,7 +103,7 @@ func (s *stats) report(elapsed time.Duration) {
 	q := func(p float64) time.Duration {
 		return time.Duration(s.lat[min(len(s.lat)-1, int(p*float64(len(s.lat))))])
 	}
-	fmt.Printf("latency     p50 %v  p99 %v  p99.9 %v  max %v\n",
+	fmt.Fprintf(out, "latency     p50 %v  p99 %v  p99.9 %v  max %v\n",
 		q(0.50), q(0.99), q(0.999), time.Duration(s.lat[len(s.lat)-1]))
 }
 
@@ -113,10 +112,24 @@ func main() {
 	wsURL := flag.String("ws", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws")
 	dur := flag.Duration("d", 10*time.Second, "measurement duration")
 	warmup := flag.Duration("warmup", time.Second, "time to discard before measuring")
+	subscribers := flag.Int("subscribers", 1, "number of concurrent WebSocket subscribers")
 	flag.Parse()
 	if (*engine == "") == (*wsURL == "") {
 		fmt.Fprintln(os.Stderr, "give exactly one of -engine or -ws")
 		os.Exit(2)
+	}
+	if *subscribers < 1 || *dur <= 0 || *warmup < 0 || (*engine != "" && *subscribers != 1) {
+		fmt.Fprintln(os.Stderr, "require positive -subscribers and -d, nonnegative -warmup; -subscribers > 1 requires -ws")
+		os.Exit(2)
+	}
+	if *wsURL != "" {
+		results, err := runSubscribers(context.Background(), *wsURL, *subscribers, *warmup, *dur)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		reportSubscribers(os.Stdout, results, *dur)
+		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *warmup+*dur)
@@ -145,18 +158,6 @@ func main() {
 			}
 			return nil, fmt.Errorf("eof")
 		}
-	} else {
-		c, _, err := websocket.Dial(ctx, *wsURL, nil)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		defer c.CloseNow()
-		c.SetReadLimit(1 << 20)
-		next = func() ([]byte, error) {
-			_, b, err := c.Read(ctx)
-			return b, err
-		}
 	}
 
 	start := time.Now()
@@ -180,5 +181,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, "stream ended before measurement started")
 		os.Exit(1)
 	}
-	s.report(elapsed)
+	s.report(os.Stdout, elapsed)
 }

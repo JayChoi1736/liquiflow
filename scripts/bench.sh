@@ -65,6 +65,9 @@ for rate in 2000 20000 0; do
   pids+=($!)
   sleep 0.5
   label=$([ "$rate" = 0 ] && echo unthrottled || echo "$rate orders/s")
-  run "engine -> gateway -> WebSocket client, $label" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws"
+  run "engine -> gateway -> WebSocket client, $label" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws" -subscribers 1
+  if [ "$rate" = 2000 ]; then
+    run "engine -> gateway -> 10 WebSocket subscribers, $label" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws" -subscribers 10
+  fi
   stop_all
 done

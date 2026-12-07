@@ -40,7 +40,7 @@ test: engine
 	  | grep -c '"event":"cancel_reject"' | grep -qx 0 \
 	  && echo "engine: ok (no cancel_reject)"
 
-# Throughput / latency table (see README "성능").
+# Local throughput and latency probe (requires the engine submodule).
 bench: all
 	scripts/bench.sh
 
