@@ -48,7 +48,7 @@ The engine TCP port has **no authentication or encryption**. `--listen` accepts 
 
 ## Events
 
-NDJSON, one event per line. Prices are integer ticks.
+NDJSON, one event per line. Prices are integer ticks. The demo viewer displays them assuming 1 tick = 0.01 (`px:14999` → `149.99`); this is a display convention, not an exchange tick size.
 
 ```jsonc
 {"seq":1,"ts":…,"type":"hello","symbols":["BTC-USD",…]}
@@ -166,7 +166,7 @@ third_party/       liquibook (submodule)
 ```
 
 ```sh
-make test     # go vet, go test -race, engine sanity check
+make test     # go vet, go test -race, engine sanity check, viewer test (needs Node.js 20+)
 make bench    # pipeline throughput/latency
 ```
 

@@ -15,6 +15,8 @@
   table { border-collapse: collapse; width: 100%; }
   td, th { padding: 1px 6px; text-align: right; }
   th { color: var(--muted); font-weight: normal; }
+  .price-note { display: block; font-size: 11px; }
+  footer { margin-top: 12px; font-size: 11px; }
   .bid { color: var(--bid); } .ask { color: var(--ask); }
   .spread td { color: var(--muted); text-align: center; border-block: 1px dashed var(--muted); }
   #trades { max-height: 70vh; overflow: hidden; }
@@ -29,15 +31,16 @@
 </header>
 <main>
   <section>
-    <table><thead><tr><th>orders</th><th>qty</th><th>price</th></tr></thead>
+    <table><thead><tr><th>orders</th><th>qty</th><th>price <small class="price-note">1 tick = 0.01</small></th></tr></thead>
     <tbody id="asks"></tbody><tbody><tr class="spread"><td colspan="3" id="spread">–</td></tr></tbody>
     <tbody id="bids"></tbody></table>
   </section>
   <section>
-    <table><thead><tr><th>time</th><th>side</th><th>qty</th><th>price</th></tr></thead>
+    <table><thead><tr><th>time</th><th>side</th><th>qty</th><th>price <small class="price-note">1 tick = 0.01</small></th></tr></thead>
     <tbody id="trades"></tbody></table>
   </section>
 </main>
+<footer class="muted" id="price-unit">Prices are simulated integer ticks, displayed assuming 1 tick = 0.01. This is a display convention, not an exchange tick size.</footer>
 <script>
 // Prices are integer ticks; this viewer assumes 1 tick = 0.01.
 const fmt = (px) => (px / 100).toFixed(2);

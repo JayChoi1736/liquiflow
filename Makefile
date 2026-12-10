@@ -38,6 +38,8 @@ test: engine
 	ENGINE_BIN=$(ENGINE_BIN) python3 -m unittest discover -s engine/tests -p 'test_bind_safety.py' -v
 	go vet ./...
 	go test -race ./...
+	@if command -v node >/dev/null; then node --test internal/server/viewer.test.cjs; \
+	  else echo "viewer: skipped (node not found)"; fi
 	$(ENGINE_BIN) --rate 0 --max-actions 100000 --seed 1 \
 	  | grep -c '"event":"cancel_reject"' | grep -qx 0 \
 	  && echo "engine: ok (no cancel_reject)"
