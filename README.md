@@ -22,7 +22,7 @@ The goal is a commercial-grade market data platform: real domestic (KRX, Nextrad
 
 ## Quick start
 
-Requires CMake ≥ 3.16, a C++17 compiler and Go ≥ 1.25. `make test` also needs Python 3.
+Requires CMake ≥ 3.16, a C++17 compiler and Go ≥ 1.26. `make test` also needs Python 3.
 
 ```sh
 git clone --recursive https://github.com/JayChoi1736/liquiflow.git && cd liquiflow
@@ -39,10 +39,10 @@ curl -N  'localhost:8080/v1/stream?types=trade'
 With Docker (no local toolchain needed; the submodule must be checked out):
 
 ```sh
-docker compose up --build   # engine + gateway, viewer at http://localhost:8080
+docker compose up --build   # viewer at http://localhost:8080
 ```
 
-The engine publishes on a Unix socket in a volume shared only with the gateway, so its unauthenticated port is never on a network. The gateway is published on `127.0.0.1` only. Set `HTTP_PORT` or `ENGINE_RATE` to override the defaults (8080, 500 actions/s). `docker build --target engine` or `--target gateway` builds a single image; the gateway image also contains `lfbench`.
+This starts the engine, the gateway and the history pipeline: `lfbridge` copies every engine event into Kafka (topic `md.events`), ClickHouse loads trades, BBO and depth from that topic, and the gateway serves them at `/v1/candles` and `/v1/trades`. The engine publishes on a Unix socket in a volume shared only with the gateway and the bridge, so its unauthenticated port is never on a network. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
 
 Other setups:
 
@@ -89,8 +89,12 @@ Subscription `symbols` must match names announced by the engine's current `hello
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
 | `GET /v1/symbols` | symbols announced by the engine |
 | `GET /healthz` | stats; returns 503 while disconnected from the engine |
+| `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
+| `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
+
+**History.** With `-clickhouse`, the gateway reads what `lfbridge` recorded through Kafka into ClickHouse ([schema](deploy/clickhouse/01-schema.sql)). `interval` is one of `1s 5s 15s 30s 1m 5m 15m 30m 1h 4h 1d` (default `1m`); buckets are aligned to the Unix epoch, so `1d` is a UTC day. `from`/`to` take RFC 3339 or Unix nanoseconds and select `[from, to)`; by default candles cover the last 300 intervals (at most 5000 per request) and trades the last hour (`limit` 1..10000, default 1000). A candle's `t` and a trade's `ts` are Unix nanoseconds; prices are integer ticks. Every recorded event carries the bridge's `epoch`, which changes whenever the bridge (re)connects to the engine: seq restarts or skips across epochs, and events while the bridge was disconnected are not recorded. Kafka delivery is at-least-once; queries remove duplicates by `(epoch, seq)`.
 
 **Bounded replay contract.** Plain snapshot subscriptions remain unchanged. A replay client stores the `epoch` from the *same gateway* `/v1/cursor` and passes its last fully processed `seq` as `after`. For initial state, fetch `/v1/cursor`, subscribe to a snapshot via `/v1/stream` or `/v1/ws`, then recheck that epoch and retry from a snapshot if it changed. Replay sends missed events without a snapshot; registration and journal copying are atomic and preserve original JSON/order. `symbols`/`types` filters apply to both replay and live delivery, but changing filters cannot restore events omitted by the prior filter. SSE numeric `id` remains the sequence; `Last-Event-ID` takes precedence over the initial `after` query on automatic EventSource reconnection.
 
@@ -110,6 +114,14 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `-connect ADDR` | — | engine address (reconnects automatically) |
 | `-addr` | `:8080` | HTTP listen address |
 | `-queue` | 8192 | per-client queue length before disconnect |
+| `-clickhouse URL` | — | ClickHouse HTTP URL for history; password from `$LIQUIFLOW_CLICKHOUSE_PASSWORD` |
+| `-clickhouse-user` | `default` | ClickHouse user |
+
+| Bridge (`lfbridge`) | Default | |
+|---|---|---|
+| `-connect ADDR` | — | engine address |
+| `-brokers LIST` | `127.0.0.1:9092` | Kafka seed brokers |
+| `-topic` | `md.events` | Kafka topic |
 
 ## Roadmap
 
@@ -119,8 +131,8 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 |---|---|---|
 | Data sources | Simulated order flow into a matching engine (demo symbols) | Real-time KRX, Nextrade, US and other markets through pluggable adapters; equities, derivatives, indices, FX |
 | Data types | Orders, trades, BBO, top-10 depth | Full depth and order-by-order, auctions, market status, reference, corporate and derived data |
-| Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
-| Storage | Latest snapshot in memory, plus a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`) that is lost on restart | Durable event log, tick and candle history in a time-series DB, point-in-time datasets |
+| Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot, candles and trades | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
+| Storage | Latest snapshot in memory and a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`); engine events recorded to Kafka, with trades, BBO and depth loaded into ClickHouse (`/v1/candles`, `/v1/trades`) | Order-by-order and reference data, precomputed candles, retention tiers, point-in-time datasets |
 | Recovery | Fresh snapshot on reconnect; short-gap replay from the same gateway while its engine connection lasts | Resume from any gateway across restarts; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
 | Users | Anonymous, single region | Auth, entitlements, plans, rate limits, metering, many concurrent connections across regions |
@@ -132,8 +144,8 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
  sources                core                     storage / cache          services                 edge                    clients
 ┌──────────────┐   ┌──────────────────┐     ┌────────────────────┐   ┌──────────────────┐   ┌───────────────────┐
 │ KRX / NXT    │─┐ │ normalizer       │     │ event log          │   │ candles, VWAP    │   │ gateway × N       │──► Web terminal / mobile
-│ US / global  │─┼►│  instrument map  │──┬─►│ (Kafka/JetStream)  │──►│ indicators       │──►│  auth, entitle.   │──► Trading / risk systems
-│ vendor APIs  │─┤ │  sequencing, ts  │  │  │ time-series DB     │   │ rankings, screens│   │  JSON / binary    │──► SDKs, Excel, notebooks
+│ US / global  │─┼►│  instrument map  │──┬─►│ (Kafka)            │──►│ indicators       │──►│  auth, entitle.   │──► Trading / risk systems
+│ vendor APIs  │─┤ │  sequencing, ts  │  │  │ ClickHouse         │   │ rankings, screens│   │  JSON / binary    │──► SDKs, Excel, notebooks
 │ news / DART  │─┤ │  book building   │  ├─►│ PostgreSQL (ref)   │   │ alerts, webhooks │   │  conflation, delay│──► FIX / gRPC
 │ engine (sim) │─┘ │  quality checks  │  │  │ Redis (hot cache)  │   └──────────────────┘   └───────────────────┘
 └──────────────┘   └──────────────────┘  └─►│ object store (S3)  │──► history API, bulk files, replay
@@ -217,7 +229,7 @@ Each item is tagged with the phase that delivers it (see [phases](#phases)).
 
 | Phase | Focus | Done when |
 |---|---|---|
-| P1: Persistence and history | Durable event log, time-series store, PostgreSQL reference store, shared Redis cache, candles and session statistics, history API | A client can resume from any gateway after a restart, and charts load from stored candles |
+| P1: Persistence and history | Durable event log (Kafka), time-series store (ClickHouse), PostgreSQL reference store, shared Redis cache, candles and session statistics, history API | A client can resume from any gateway after a restart, and charts load from stored candles |
 | P2: Delivery | Binary encodings, compression, conflation and delay tiers, depth selection, wildcard subscriptions, first SDKs | Web, mobile and server clients each get a suitable rate and encoding from one stream |
 | P3: Users and commercial | Auth, entitlements, plans, rate limits, metering, developer portal and sandbox | External developers can sign up, get a key and use the sandbox under a plan |
 | P4: Real market data | KRX, NXT and US adapters, instrument master, market rules, corporate actions, auctions, market status, Korean investor and short-selling data, feed redundancy | Licensed real-time data flows end to end for Korean and US equities |
@@ -233,7 +245,10 @@ P7 work starts alongside P1 and runs throughout; the phase marks when it is comp
 engine/            C++ engine: books, simulator, encoding, socket publisher
 cmd/liquiflow/     gateway
 cmd/lfbench/       throughput/latency probe for the event stream
-internal/          feed (ingest, reconnect), hub (fan-out), server (HTTP)
+cmd/lfbridge/      engine events -> Kafka
+internal/          feed (ingest, reconnect), hub (fan-out), server (HTTP),
+                   bridge (Kafka producer), history (ClickHouse queries)
+deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)
 third_party/       liquibook (submodule)
 ```
 

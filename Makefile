@@ -21,6 +21,7 @@ engine: $(ENGINE_BUILD)/CMakeCache.txt
 gateway:
 	go build -o $(GATEWAY_BIN) ./cmd/liquiflow
 	go build -o bin/lfbench ./cmd/lfbench
+	go build -o bin/lfbridge ./cmd/lfbridge
 
 # Single process tree: the gateway spawns the engine.
 run: all

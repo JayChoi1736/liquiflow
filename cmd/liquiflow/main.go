@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
+	"github.com/JayChoi1736/liquiflow/internal/history"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/server"
 )
@@ -39,6 +40,8 @@ func main() {
 		journalMB     = flag.Int("journal-mb", hub.DefaultJournalBytes>>20, "maximum retained raw event MiB for replay")
 		origins       = flag.String("ws-origins", "", "comma-separated extra WebSocket origin patterns (\"*\" for any)")
 		logLevel      = flag.String("log-level", "info", "debug, info, warn or error")
+		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles and /v1/trades, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
+		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 	)
 	flag.Parse()
 
@@ -64,6 +67,14 @@ func main() {
 	h := hub.NewWithJournal(*queue, *journalEvents, *journalMB<<20)
 
 	srv := &server.Server{Hub: h}
+	if *clickhouse != "" {
+		srv.History = &history.ClickHouse{
+			URL:      strings.TrimRight(*clickhouse, "/"),
+			User:     *chUser,
+			Password: os.Getenv("LIQUIFLOW_CLICKHOUSE_PASSWORD"),
+			Client:   &http.Client{Timeout: 10 * time.Second},
+		}
+	}
 	if *origins != "" {
 		srv.OriginPatterns = strings.Split(*origins, ",")
 	}

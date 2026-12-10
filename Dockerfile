@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 #
-# Two images from one file:
+# Three images from one file:
 #   docker build --target engine  -t liquiflow-engine .
 #   docker build --target gateway -t liquiflow-gateway .
+#   docker build --target bridge  -t liquiflow-bridge .
 # The build context needs the liquibook submodule checked out
 # (git submodule update --init --recursive).
 
@@ -30,14 +31,15 @@ ENTRYPOINT ["liquiflow-engine"]
 CMD ["--listen", "unix:/run/liquiflow/engine.sock", "--rate", "500"]
 
 # ---- gateway (Go) ----
-FROM golang:1.25 AS gateway-build
+FROM golang:1.26 AS gateway-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd cmd
 COPY internal internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/liquiflow ./cmd/liquiflow \
- && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/lfbench ./cmd/lfbench
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/lfbench ./cmd/lfbench \
+ && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/lfbridge ./cmd/lfbridge
 
 FROM alpine:3.22 AS gateway
 RUN adduser -S -D -H -u 10001 liquiflow \
@@ -50,3 +52,11 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=10s \
   CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 ENTRYPOINT ["liquiflow"]
 CMD ["-addr", ":8080", "-connect", "unix:/run/liquiflow/engine.sock"]
+
+# ---- bridge (Go): engine events -> Kafka ----
+FROM alpine:3.22 AS bridge
+RUN adduser -S -D -H -u 10001 liquiflow
+COPY --from=gateway-build /out/lfbridge /usr/local/bin/
+USER liquiflow
+ENTRYPOINT ["lfbridge"]
+CMD ["-connect", "unix:/run/liquiflow/engine.sock", "-brokers", "kafka:9092"]

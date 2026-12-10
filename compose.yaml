@@ -1,6 +1,11 @@
-# Local stack: simulated engine + gateway.
+# Local stack: simulated engine, gateway, and the history pipeline
+# (engine -> lfbridge -> Kafka -> ClickHouse -> gateway /v1/candles, /v1/trades).
 #   docker compose up --build
 #   open http://localhost:8080
+# Only the gateway (and ClickHouse's HTTP port, for ad-hoc queries) are
+# published, and only on 127.0.0.1. Credentials here are for local use only.
+
+x-clickhouse-password: &clickhouse-password ${CLICKHOUSE_PASSWORD:-liquiflow-dev}
 
 services:
   engine:
@@ -18,7 +23,10 @@ services:
       context: .
       target: gateway
     image: liquiflow-gateway
-    command: ["-addr", ":8080", "-connect", "unix:/run/liquiflow/engine.sock"]
+    command: ["-addr", ":8080", "-connect", "unix:/run/liquiflow/engine.sock",
+              "-clickhouse", "http://clickhouse:8123", "-clickhouse-user", "liquiflow"]
+    environment:
+      LIQUIFLOW_CLICKHOUSE_PASSWORD: *clickhouse-password
     volumes:
       - engine-socket:/run/liquiflow
     ports:
@@ -27,5 +35,74 @@ services:
       - engine
     restart: unless-stopped
 
+  # Copies every engine event into Kafka (topic md.events), stamped with an epoch.
+  bridge:
+    build:
+      context: .
+      target: bridge
+    image: liquiflow-bridge
+    command: ["-connect", "unix:/run/liquiflow/engine.sock", "-brokers", "kafka:9092", "-topic", "md.events"]
+    volumes:
+      - engine-socket:/run/liquiflow
+    depends_on:
+      engine:
+        condition: service_started
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Single-node Kafka in KRaft mode (no ZooKeeper): the durable event log.
+  kafka:
+    image: apache/kafka:4.1.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 1           # one partition keeps the engine's total order
+      KAFKA_LOG_RETENTION_HOURS: 168    # replay window for rebuilding storage
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    restart: unless-stopped
+
+  # History store. deploy/clickhouse/01-schema.sql runs on first start and
+  # consumes md.events through the Kafka table engine.
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_USER: liquiflow
+      CLICKHOUSE_PASSWORD: *clickhouse-password
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 0
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./deploy/clickhouse/01-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./deploy/clickhouse/kafka.xml:/etc/clickhouse-server/config.d/kafka.xml:ro
+    ports:
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8123/ping >/dev/null"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   engine-socket:
+  kafka-data:
+  clickhouse-data:

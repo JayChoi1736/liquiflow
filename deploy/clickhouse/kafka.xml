@@ -1,0 +1,8 @@
+<!-- librdkafka settings for the Kafka table engine. A new consumer group
+     starts from the oldest retained event, so history recorded before
+     ClickHouse first started is not skipped. -->
+<clickhouse>
+    <kafka>
+        <auto_offset_reset>earliest</auto_offset_reset>
+    </kafka>
+</clickhouse>

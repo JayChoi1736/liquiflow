@@ -1,0 +1,101 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/JayChoi1736/liquiflow/internal/history"
+	"github.com/JayChoi1736/liquiflow/internal/hub"
+)
+
+type fakeHistory struct {
+	sym      string
+	step     time.Duration
+	from, to time.Time
+	limit    int
+	err      error
+}
+
+func (f *fakeHistory) Candles(_ context.Context, sym string, step time.Duration, from, to time.Time, limit int) ([]history.Candle, error) {
+	f.sym, f.step, f.from, f.to, f.limit = sym, step, from, to, limit
+	return []history.Candle{{T: from.UnixNano(), Open: 1, High: 2, Low: 1, Close: 2, Volume: 5, Trades: 2}}, f.err
+}
+
+func (f *fakeHistory) Trades(_ context.Context, sym string, from, to time.Time, limit int) ([]history.Trade, error) {
+	f.sym, f.from, f.to, f.limit = sym, from, to, limit
+	return []history.Trade{}, f.err
+}
+
+func getJSON(t *testing.T, url string) (int, map[string]json.RawMessage) {
+	t.Helper()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body map[string]json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, body
+}
+
+func TestHistoryEndpoints(t *testing.T) {
+	f := &fakeHistory{}
+	ts := httptest.NewServer((&Server{Hub: hub.New(1), History: f}).Handler())
+	defer ts.Close()
+
+	code, body := getJSON(t, ts.URL+"/v1/candles/A?interval=5m&from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z")
+	if code != http.StatusOK || f.sym != "A" || f.step != 5*time.Minute || f.limit != maxCandles ||
+		!f.from.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) || !f.to.Equal(time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)) {
+		t.Fatalf("candles: %d %s, store saw %+v", code, body, f)
+	}
+	if string(body["interval"]) != `"5m"` || len(body["candles"]) < 10 {
+		t.Fatalf("candles body: %s", body)
+	}
+
+	// Defaults: 1m candles over the last 300 minutes; trades over the last hour.
+	if code, _ := getJSON(t, ts.URL+"/v1/candles/A"); code != http.StatusOK || f.step != time.Minute || f.to.Sub(f.from) != 300*time.Minute {
+		t.Fatalf("candle defaults: %d %+v", code, f)
+	}
+	if code, body := getJSON(t, ts.URL+"/v1/trades/B?from=1000&to=2000&limit=7"); code != http.StatusOK || f.sym != "B" ||
+		f.from.UnixNano() != 1000 || f.to.UnixNano() != 2000 || f.limit != 7 || string(body["trades"]) != "[]" {
+		t.Fatalf("trades: %d %s %+v", code, body, f)
+	}
+	if code, _ := getJSON(t, ts.URL+"/v1/trades/B"); code != http.StatusOK || f.limit != defaultTrades || f.to.Sub(f.from) != time.Hour {
+		t.Fatalf("trade defaults: %d %+v", code, f)
+	}
+
+	for _, path := range []string{
+		"/v1/candles/A?interval=2m",
+		"/v1/candles/A?from=yesterday",
+		"/v1/candles/A?from=2000&to=1000",
+		"/v1/candles/A?interval=1s&from=0&to=86400000000000", // 86,400 candles
+		"/v1/trades/A?limit=0",
+		"/v1/trades/A?limit=10001",
+	} {
+		if code, body := getJSON(t, ts.URL+path); code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s, want 400", path, code, body)
+		}
+	}
+
+	f.err = errors.New("connection refused")
+	if code, body := getJSON(t, ts.URL+"/v1/trades/A"); code != http.StatusBadGateway || string(body["error"]) != `"history store unavailable"` {
+		t.Fatalf("store failure: %d %s", code, body)
+	}
+}
+
+func TestHistoryNotConfigured(t *testing.T) {
+	ts := httptest.NewServer((&Server{Hub: hub.New(1)}).Handler())
+	defer ts.Close()
+	for _, path := range []string{"/v1/candles/A", "/v1/trades/A"} {
+		if code, _ := getJSON(t, ts.URL+path); code != http.StatusServiceUnavailable {
+			t.Errorf("%s: %d, want 503", path, code)
+		}
+	}
+}
