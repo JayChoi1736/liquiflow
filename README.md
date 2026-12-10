@@ -48,7 +48,7 @@ The engine port has no authentication. It binds to `127.0.0.1` by default; keep 
 
 ## Events
 
-NDJSON, one event per line. Prices are integer ticks. The demo viewer assumes 1 tick = 0.01 for simulated prices (for example, `px:14999` is displayed as `149.99`); this display assumption is **not** an exchange-specific tick size. To check the viewer conversion, run `node --test internal/server/viewer.test.cjs` with Node.js 20 or newer.
+NDJSON, one event per line. Prices are integer ticks. The demo viewer displays them assuming 1 tick = 0.01 (`px:14999` → `149.99`); this is a display convention, not an exchange tick size.
 
 ```jsonc
 {"seq":1,"ts":…,"type":"hello","symbols":["BTC-USD",…]}
@@ -166,7 +166,7 @@ third_party/       liquibook (submodule)
 ```
 
 ```sh
-make test     # go vet, go test -race, engine sanity check
+make test     # go vet, go test -race, engine sanity check, viewer test (needs Node.js 20+)
 make bench    # pipeline throughput/latency
 ```
 
