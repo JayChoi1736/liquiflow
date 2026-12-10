@@ -35,9 +35,10 @@ void usage(const char* argv0) {
       "  --max-actions N    stop after N actions, 0 = forever (default 0)\n"
       "  --seed N           RNG seed, 0 = random (default 0)\n"
       "  --listen ADDR      publish to clients on host:port or unix:/path\n"
-      "                     instead of stdout (default: local-only via Makefile)\n"
-      "  --allow-external-bind  explicitly allow non-loopback TCP bind; WARNING:\n"
-      "                     engine port has no authentication or encryption\n"
+      "                     instead of stdout (default: stdout); a non-loopback\n"
+      "                     host:port also needs --allow-external-bind\n"
+      "  --allow-external-bind  permit a non-loopback TCP bind; the port has no\n"
+      "                     authentication or encryption\n"
       "  --max-backlog-mb N disconnect a client whose unsent backlog exceeds\n"
       "                     N MiB (default 64)\n",
       argv0);

@@ -22,7 +22,7 @@ The goal is a commercial-grade market data service: real domestic (KRX) and inte
 
 ## Quick start
 
-Requires CMake ≥ 3.16, a C++17 compiler and Go ≥ 1.25.
+Requires CMake ≥ 3.16, a C++17 compiler and Go ≥ 1.25. `make test` also needs Python 3.
 
 ```sh
 git clone --recursive https://github.com/JayChoi1736/liquiflow.git && cd liquiflow
@@ -44,7 +44,7 @@ bin/liquiflow -connect unix:/run/liquiflow.sock
 make run                                                          # gateway spawns the engine (dev)
 ```
 
-The engine TCP port has **no authentication or encryption**. `make run-engine` uses `127.0.0.1:9100`; direct execution with no `--listen` writes to stdout. Non-loopback binds (including `0.0.0.0`, `[::]`, external IPs or hostnames resolving externally) are rejected unless `--allow-external-bind` is explicitly passed. That option does not provide authentication, encryption, or a firewall: use only after checking network restrictions, preferably an authenticated tunnel or restricted private network. IPv4 `127.0.0.0/8` and IPv6 `::1` are local; mapped IPv6 and mixed-resolution names may require explicit opt-in. For `make run-engine`, pass `ENGINE_ARGS="--rate 500 --allow-external-bind"` only in a deliberately restricted environment.
+The engine TCP port has **no authentication or encryption**. `--listen` accepts loopback addresses (`127.0.0.0/8`, `::1`) and Unix sockets; any other host, including `0.0.0.0`, `[::]` and `::ffff:127.0.0.1`, is refused unless you also pass `--allow-external-bind`. That flag is not a security control: use it only on a restricted private network or behind an authenticated tunnel.
 
 ## Events
 

@@ -137,7 +137,8 @@ SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending,
       if (!bind_address_permitted(ai->ai_addr, allow_external_bind)) {
         throw std::runtime_error("refusing non-loopback bind " + addr +
             ": engine TCP port has no authentication or encryption; "
-            "pass --allow-external-bind only behind a trusted firewall");
+            "pass --allow-external-bind only on a restricted private network "
+            "or behind an authenticated tunnel");
       }
       if (!is_loopback(ai->ai_addr)) external = true;
     }
