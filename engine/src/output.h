@@ -4,11 +4,15 @@
 #include <cstdio>
 #include <functional>
 #include <string>
+#include <sys/socket.h>
 #include <vector>
 
 namespace liquiflow {
 
 using SteadyTime = std::chrono::steady_clock::time_point;
+
+// Pure TCP bind policy; callers must check every resolved address before bind.
+bool bind_address_permitted(const sockaddr* addr, bool allow_external_bind);
 
 // Destination for encoded event lines.
 class Output {
@@ -50,7 +54,8 @@ class SocketPublisher final : public Output {
  public:
   using SnapshotFn = std::function<void(std::string& out)>;
 
-  SocketPublisher(const std::string& addr, size_t max_pending);
+  SocketPublisher(const std::string& addr, size_t max_pending,
+                  bool allow_external_bind = false);
   ~SocketPublisher() override;
   SocketPublisher(const SocketPublisher&) = delete;
   SocketPublisher& operator=(const SocketPublisher&) = delete;
