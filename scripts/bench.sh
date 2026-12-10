@@ -46,16 +46,16 @@ echo "# $(uname -sm), $(date -u +%Y-%m-%dT%H:%MZ)"
 echo
 
 start_engine "127.0.0.1:$ENGINE_PORT" 0
-run "engine -> client, TCP, unthrottled" -engine "127.0.0.1:$ENGINE_PORT"
+run "engine -> client, TCP, unthrottled" -rate 0 -engine "127.0.0.1:$ENGINE_PORT"
 stop_all
 
 start_engine "unix:$SOCK" 0
-run "engine -> client, Unix socket, unthrottled" -engine "unix:$SOCK"
+run "engine -> client, Unix socket, unthrottled" -rate 0 -engine "unix:$SOCK"
 stop_all
 
 for rate in 2000 20000; do
   start_engine "127.0.0.1:$ENGINE_PORT" "$rate"
-  run "engine -> client, TCP, $rate orders/s" -engine "127.0.0.1:$ENGINE_PORT"
+  run "engine -> client, TCP, $rate orders/s" -rate "$rate" -engine "127.0.0.1:$ENGINE_PORT"
   stop_all
 done
 
@@ -65,9 +65,9 @@ for rate in 2000 20000 0; do
   pids+=($!)
   sleep 0.5
   label=$([ "$rate" = 0 ] && echo unthrottled || echo "$rate orders/s")
-  run "engine -> gateway -> WebSocket client, $label" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws" -subscribers 1
+  run "engine -> gateway -> WebSocket client, $label" -rate "$rate" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws" -subscribers 1
   if [ "$rate" = 2000 ]; then
-    run "engine -> gateway -> 10 WebSocket subscribers, $label" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws" -subscribers 10
+    run "engine -> gateway -> 10 WebSocket subscribers, $label" -rate "$rate" -ws "ws://127.0.0.1:$HTTP_PORT/v1/ws" -subscribers 10
   fi
   stop_all
 done
