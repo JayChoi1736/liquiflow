@@ -57,7 +57,8 @@ type Process struct {
 	// OnStart is called before each (re)start; useful to reset caches since
 	// the engine's sequence numbers start over.
 	OnStart func()
-	// OnDisconnect is called after an engine process exits, before a restart.
+	// OnDisconnect is called after each engine process exits, before any
+	// restart; this includes the final exit when ctx is cancelled.
 	OnDisconnect func()
 }
 
