@@ -7,8 +7,9 @@
 <style>
   :root { color-scheme: light dark; --bid: #1a9e5a; --ask: #d6404b; --muted: #888; }
   body { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 16px; }
-  header { display: flex; gap: 12px; align-items: baseline; margin-bottom: 12px; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 12px; }
   h1 { font-size: 15px; margin: 0; }
+  .feed-disclosure { padding: 4px 8px; border: 1px solid #b96d00; border-radius: 4px; background: #fff3d6; color: #703b00; font-weight: bold; }
   .muted { color: var(--muted); }
   main { display: grid; grid-template-columns: 320px 360px; gap: 24px; }
   table { border-collapse: collapse; width: 100%; }
@@ -22,6 +23,7 @@
 <body>
 <header>
   <h1>liquiflow</h1>
+  <span class="feed-disclosure">Simulated data · not a real exchange feed</span>
   <select id="sym"></select>
   <span id="status" class="muted">connecting…</span>
 </header>
@@ -67,13 +69,13 @@ function connect(sym) {
   if (es) es.close();
   $('asks').replaceChildren(); $('bids').replaceChildren(); $('trades').replaceChildren();
   es = new EventSource(`/v1/stream?symbols=${encodeURIComponent(sym)}&types=hello,depth,trade`);
-  es.onopen = () => { $('status').textContent = 'live'; };
+  es.onopen = () => { $('status').textContent = 'connected'; };
   es.onerror = () => { $('status').textContent = 'reconnecting…'; };
   es.addEventListener('depth', (e) => { rate++; renderDepth(JSON.parse(e.data)); });
   es.addEventListener('trade', (e) => { rate++; addTrade(JSON.parse(e.data)); });
 }
 
-setInterval(() => { if (es && es.readyState === 1) $('status').textContent = `live · ${rate} ev/s`; rate = 0; }, 1000);
+setInterval(() => { if (es && es.readyState === 1) $('status').textContent = `connected · ${rate} ev/s`; rate = 0; }, 1000);
 
 fetch('/v1/symbols').then((r) => r.json()).then(({ symbols }) => {
   const sel = $('sym');
