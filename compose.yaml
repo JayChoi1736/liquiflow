@@ -1,0 +1,31 @@
+# Local stack: simulated engine + gateway.
+#   docker compose up --build
+#   open http://localhost:8080
+
+services:
+  engine:
+    build:
+      context: .
+      target: engine
+    image: liquiflow-engine
+    command: ["--listen", "unix:/run/liquiflow/engine.sock", "--rate", "${ENGINE_RATE:-500}"]
+    volumes:
+      - engine-socket:/run/liquiflow
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      target: gateway
+    image: liquiflow-gateway
+    command: ["-addr", ":8080", "-connect", "unix:/run/liquiflow/engine.sock"]
+    volumes:
+      - engine-socket:/run/liquiflow
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+    depends_on:
+      - engine
+    restart: unless-stopped
+
+volumes:
+  engine-socket:
