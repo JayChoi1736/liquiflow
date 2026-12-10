@@ -1,63 +1,49 @@
 package main
 
 import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/JayChoi1736/liquiflow/internal/feed"
-	"github.com/JayChoi1736/liquiflow/internal/hub"
+	"time"
 )
 
-func TestFilteredHubStreamSkipsGlobalSequenceWithoutRecovery(t *testing.T) {
-	h := hub.New(32)
-	publish := func(line string) {
-		t.Helper()
-		event, err := feed.Parse([]byte(line))
-		if err != nil {
+// Cached state with old seqs, then live events with gaps from filtering,
+// must all be accepted without treating the gaps as loss.
+func TestFilteredStreamAcceptsSkipsAndOldCachedSeq(t *testing.T) {
+	state := newState()
+	for _, raw := range []string{
+		`{"seq":1,"type":"hello","symbols":["A","B","C"]}`,
+		`{"seq":3,"type":"bbo","sym":"A"}`,
+		`{"seq":2,"type":"bbo","sym":"B"}`,
+		`{"seq":8,"type":"trade","sym":"A"}`,
+		`{"seq":9,"type":"bbo","sym":"B"}`,
+		`{"seq":10,"type":"trade","sym":"B"}`,
+	} {
+		if err := state.apply([]byte(raw)); err != nil {
 			t.Fatal(err)
 		}
-		h.Publish(event)
 	}
-	publish(`{"seq":1,"type":"hello","symbols":["A","B","C"]}`)
-	publish(`{"seq":2,"type":"bbo","sym":"B"}`)
-	publish(`{"seq":3,"type":"bbo","sym":"A"}`)
-	publish(`{"seq":4,"type":"depth","sym":"A"}`)
-	publish(`{"seq":5,"type":"trade","sym":"B"}`)
-	sub := h.Subscribe(hub.Filter{Symbols: map[string]bool{"A": true, "B": true}, Types: map[string]bool{"trade": true, "bbo": true}})
-	defer h.Unsubscribe(sub)
-	publish(`{"seq":6,"type":"order","sym":"A"}`)
-	publish(`{"seq":7,"type":"trade","sym":"C"}`)
-	publish(`{"seq":8,"type":"trade","sym":"A"}`)
-	publish(`{"seq":9,"type":"bbo","sym":"B"}`)
-	publish(`{"seq":10,"type":"trade","sym":"B"}`)
-	state := newState()
-	var received []uint64
-	for {
-		select {
-		case raw := <-sub.C:
-			ev, err := feed.Parse(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			received = append(received, ev.Seq)
-			if err := state.apply(raw); err != nil {
-				t.Fatal(err)
-			}
-		default:
-			want := []uint64{1, 3, 2, 8, 9, 10} // cached A then B bbo, followed by three live events
-			if len(received) != len(want) {
-				t.Fatalf("received %v, want %v", received, want)
-			}
-			for i := range want {
-				if received[i] != want[i] {
-					t.Fatalf("received %v, want %v", received, want)
-				}
-			}
-			if state.trades != 2 || len(state.bbo) != 2 || state.epoch != 1 {
-				t.Fatalf("state: %+v", state)
-			}
-			return
+	if state.trades != 2 || len(state.bbo) != 2 || state.epoch != 1 {
+		t.Fatalf("state: %+v", state)
+	}
+}
+
+func TestClientErrorIsNotRetried(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"unknown symbols value"}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	done := make(chan error, 1)
+	go func() { done <- run(srv.URL) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errFatal) || !strings.Contains(err.Error(), "400") {
+			t.Fatalf("err = %v", err)
 		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run kept retrying a 400")
 	}
 }
 

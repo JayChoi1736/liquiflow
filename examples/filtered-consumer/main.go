@@ -54,8 +54,6 @@ func (s *state) apply(raw []byte) error {
 	case "trade":
 		s.trades++
 		log.Printf("trade %s at global seq %d (seen %d)", ev.Sym, ev.Seq, s.trades)
-	case "error":
-		return fmt.Errorf("stream error: %s", raw)
 	default:
 		if ev.Type == "" {
 			return errors.New("event missing type")
@@ -105,16 +103,27 @@ func readSSE(r io.Reader, s *state) error {
 	return flush()
 }
 
-func run(url string) {
+// errFatal marks a response that retrying cannot fix, such as a 400 for an
+// invalid filter.
+var errFatal = errors.New("not retryable")
+
+func run(url string) error {
 	client := &http.Client{Timeout: 0} // a stream is intentionally long-lived
+	const minBackoff, maxBackoff = time.Second, 30 * time.Second
+	backoff := minBackoff
 	for {
-		// No resumable offset contract: reopen to obtain hello and cached state.
+		// No resumable offset: reopen to obtain hello and cached state.
 		s := newState()
 		resp, err := client.Get(url)
 		if err == nil {
-			if resp.StatusCode != http.StatusOK {
+			switch {
+			case resp.StatusCode >= 400 && resp.StatusCode < 500:
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+				err = fmt.Errorf("%w: HTTP %s: %s", errFatal, resp.Status, strings.TrimSpace(string(body)))
+			case resp.StatusCode != http.StatusOK:
 				err = fmt.Errorf("HTTP %s", resp.Status)
-			} else {
+			default:
+				backoff = minBackoff // connected: reset the backoff
 				err = readSSE(resp.Body, s)
 				if err == nil {
 					err = io.EOF
@@ -122,8 +131,12 @@ func run(url string) {
 			}
 			resp.Body.Close()
 		}
-		log.Printf("stream ended (%v); discard state and resubscribe", err)
-		time.Sleep(time.Second)
+		if errors.Is(err, errFatal) {
+			return err
+		}
+		log.Printf("stream ended (%v); discard state and resubscribe in %v", err, backoff)
+		time.Sleep(backoff)
+		backoff = min(backoff*2, maxBackoff)
 	}
 }
 
@@ -131,5 +144,5 @@ func main() {
 	if len(os.Args) != 2 {
 		log.Fatal("usage: filtered-consumer <SSE URL>")
 	}
-	run(os.Args[1])
+	log.Fatal(run(os.Args[1]))
 }

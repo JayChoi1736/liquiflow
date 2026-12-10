@@ -58,9 +58,14 @@ NDJSON, one event per line. Prices are integer ticks.
 {"seq":…,"type":"depth","sym":"SOL-USD","bids":[[15008,150,3],…],"asks":[…]}   // [px, qty, orders], top 10
 ```
 
-**Engine snapshot versus filtered gateway cache replay.** When the gateway connects to the engine, the engine sends `hello` and current `depth`/`bbo` with `"snapshot":true` and may reuse the current `seq`; engine live events then follow. When a client subscribes through the gateway, it receives `hello` and cached latest depth/bbo for matching symbols before live events. Cached JSON may **not** carry `snapshot:true`, may reuse older sequence numbers, and may arrive in symbol/type order rather than sequence order. On `hello`, reset consumer state; `seq` may restart after an engine restart.
+**Snapshot, then increments.** When you subscribe you first get `hello`, then the gateway's cached latest `depth` and `bbo` for each matching symbol, then live events. When you receive `hello`, reset your state; `seq` may restart after an engine restart.
 
-SSE `id` and JSON `seq` are **engine-global**, not per-filter contiguous. A filtered stream can legitimately skip other symbols and types (for example, `8 → 12` does not alone prove loss); neither `Last-Event-ID` replay nor a durable history API is offered. A gap in a filtered stream cannot distinguish normal skips from true loss. On explicit error or stream close, discard local state and resubscribe to obtain a fresh `hello` and cached state; `/v1/snapshot/{symbol}` returns latest depth/bbo, not an atomic stream replay offset. Lossless history requires an unfiltered engine feed and durable storage. Run `go run ./examples/filtered-consumer 'http://localhost:8080/v1/stream?symbols=BTC-USD,ETH-USD&types=trade,bbo,depth'` for a small resubscribing consumer; `go test ./examples/filtered-consumer -v` covers normal skips and restart. The gateway atomically registers and replays cached state, and disconnects an overflowing subscriber.
+- **Cached state is not a sequenced snapshot.** The cached events are the last ones the gateway saw: they may lack `"snapshot":true`, carry older `seq` values, and arrive in symbol order rather than `seq` order. Do not use them for gap detection.
+- **Unfiltered live events are contiguous.** On a subscription without `symbols`/`types`, live events follow one another as `seq+1`, so a jump means loss.
+- **Filtered streams skip.** `seq` (and the SSE `id`) is engine-global. A filtered stream legitimately skips other symbols and types, so `8 → 12` alone does not prove loss, and a filtered client cannot tell skips from loss.
+- **Recovery.** A plain `/v1/stream` or `/v1/ws` subscription does not resume from `Last-Event-ID`. After an error or a closed stream, discard local state and resubscribe for a fresh `hello` and cached state. `/v1/snapshot/{symbol}` returns the latest depth/bbo, not a position in the stream. Lossless history needs an unfiltered feed and durable storage.
+
+[`examples/filtered-consumer`](examples/filtered-consumer/main.go) is a small SSE client that follows these rules: `go run ./examples/filtered-consumer 'http://localhost:8080/v1/stream?symbols=BTC-USD&types=trade,bbo'`.
 
 ## Gateway API
 
