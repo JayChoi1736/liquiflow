@@ -8,15 +8,18 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 )
 
@@ -56,22 +59,68 @@ func (s *Server) heartbeat() time.Duration {
 	return 15 * time.Second
 }
 
-// parseFilter reads ?symbols=A,B&types=trade,bbo.
-func parseFilter(r *http.Request) hub.Filter {
-	set := func(v string) map[string]bool {
-		if v == "" {
-			return nil
+// eventTypes are the values accepted by ?types=.
+var eventTypes = []string{feed.TypeHello, feed.TypeOrder, feed.TypeTrade, feed.TypeBBO, feed.TypeDepth}
+
+// parseFilter reads ?symbols=A,B&types=trade,bbo. An omitted or empty
+// parameter matches everything; repeated parameters, empty list items and
+// unknown types are rejected.
+func parseFilter(r *http.Request) (hub.Filter, error) {
+	q := r.URL.Query()
+	set := func(field string) (map[string]bool, error) {
+		switch vs := q[field]; {
+		case len(vs) > 1:
+			return nil, fmt.Errorf("multiple %s parameters; use one comma-separated list", field)
+		case len(vs) == 0 || vs[0] == "":
+			return nil, nil
 		}
 		m := make(map[string]bool)
-		for p := range strings.SplitSeq(v, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				m[p] = true
+		for p := range strings.SplitSeq(q.Get(field), ",") {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				return nil, fmt.Errorf("empty %s value in comma-separated list", field)
 			}
+			m[p] = true
 		}
-		return m
+		return m, nil
 	}
-	q := r.URL.Query()
-	return hub.Filter{Symbols: set(q.Get("symbols")), Types: set(q.Get("types"))}
+	var f hub.Filter
+	var err error
+	if f.Symbols, err = set("symbols"); err != nil {
+		return f, err
+	}
+	if f.Types, err = set("types"); err != nil {
+		return f, err
+	}
+	for typ := range f.Types {
+		if !slices.Contains(eventTypes, typ) {
+			return f, fmt.Errorf("unsupported types value %q; supported: %s", typ, strings.Join(eventTypes, ", "))
+		}
+	}
+	return f, nil
+}
+
+// streamFilter parses the request's filter and checks its symbols against
+// the engine's current hello (engine --symbols is configurable, so there is
+// no fixed list). Before the first hello, or while the engine is
+// disconnected, symbols cannot be checked and the subscription simply waits
+// for the engine, like an unfiltered one: answering 503 here would make a
+// browser EventSource give up for good instead of reconnecting.
+func (s *Server) streamFilter(r *http.Request) (hub.Filter, error) {
+	f, err := parseFilter(r)
+	if err != nil || len(f.Symbols) == 0 {
+		return f, err
+	}
+	known := s.Hub.Symbols()
+	if len(known) == 0 {
+		return f, nil
+	}
+	for sym := range f.Symbols {
+		if !slices.Contains(known, sym) {
+			return f, fmt.Errorf("unknown symbols value %q; see /v1/symbols", sym)
+		}
+	}
+	return f, nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -94,9 +143,14 @@ func (s *Server) handleSymbols(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	depth, bbo, ok := s.Hub.Snapshot(r.PathValue("symbol"))
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown symbol"})
+	w.Header().Set("Cache-Control", "no-store")
+	depth, bbo, err := s.Hub.Snapshot(r.PathValue("symbol"))
+	switch {
+	case errors.Is(err, hub.ErrNotReady):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	case err != nil:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	raw := func(b []byte) json.RawMessage {
@@ -113,7 +167,7 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 
 // replaySubscription rejects malformed cursors (400) and unavailable history
 // (409). A cursor is tied to this gateway and its current engine connection.
-func (s *Server) replaySubscription(r *http.Request) (*hub.Subscriber, int) {
+func (s *Server) replaySubscription(r *http.Request, f hub.Filter) (*hub.Subscriber, int) {
 	q := r.URL.Query()
 	epoch := q.Get("epoch")
 	str := r.Header.Get("Last-Event-ID")
@@ -124,7 +178,7 @@ func (s *Server) replaySubscription(r *http.Request) (*hub.Subscriber, int) {
 	if epoch == "" || err != nil {
 		return nil, http.StatusBadRequest
 	}
-	sub, err := s.Hub.SubscribeAfter(parseFilter(r), epoch, seq)
+	sub, err := s.Hub.SubscribeAfter(f, epoch, seq)
 	if err != nil {
 		return nil, http.StatusConflict
 	}
@@ -149,24 +203,34 @@ func (s *Server) handleCursor(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
-	sub, code := s.replaySubscription(r)
+	f, err := s.streamFilter(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	sub, code := s.replaySubscription(r, f)
 	if code != 0 {
 		replayError(w, code)
 		return
 	}
-	s.streamSSE(w, r, sub)
+	s.streamSSE(w, r, f, sub)
 }
 
 // handleSSE streams events as Server-Sent Events. Each message uses the
 // event type as the SSE event name and the engine seq as its id.
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
-	s.streamSSE(w, r, nil)
+	f, err := s.streamFilter(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.streamSSE(w, r, f, nil)
 }
 
 // streamSSE streams sub, a replay subscription made before the response was
-// committed, or when sub is nil a plain snapshot subscription made once the
-// headers are flushed.
-func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *hub.Subscriber) {
+// committed, or when sub is nil a plain snapshot subscription to f made once
+// the headers are flushed.
+func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter, sub *hub.Subscriber) {
 	defer func() {
 		if sub != nil {
 			s.Hub.Unsubscribe(sub)
@@ -183,7 +247,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *hub.Subs
 		return
 	}
 	if sub == nil {
-		sub = s.Hub.Subscribe(parseFilter(r))
+		sub = s.Hub.Subscribe(f)
 	}
 
 	tick := time.NewTicker(s.heartbeat())
@@ -260,10 +324,15 @@ func jsonUint(v uint64) string {
 // handleWS streams events over WebSocket, one JSON event per text message.
 // The connection is write-only; client messages close it.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	f, err := s.streamFilter(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	var sub *hub.Subscriber
 	if _, hasEpoch := r.URL.Query()["epoch"]; hasEpoch {
 		var code int
-		sub, code = s.replaySubscription(r)
+		sub, code = s.replaySubscription(r, f)
 		if code != 0 {
 			replayError(w, code)
 			return
@@ -289,7 +358,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	ctx := conn.CloseRead(r.Context())
 	if sub == nil {
-		sub = s.Hub.Subscribe(parseFilter(r))
+		sub = s.Hub.Subscribe(f)
 	}
 
 	tick := time.NewTicker(s.heartbeat())

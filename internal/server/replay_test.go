@@ -122,3 +122,27 @@ func TestCursorUnavailableBeforeHello(t *testing.T) {
 		t.Fatalf("status %d, want 503", resp.StatusCode)
 	}
 }
+
+// Replay endpoints validate symbols/types the same way as plain streams.
+func TestReplayRejectsInvalidFilters(t *testing.T) {
+	h := hub.NewWithJournal(8, 8, 1024)
+	publishReplay(t, h, `{"seq":1,"type":"hello","symbols":["A"]}`)
+	epoch, _ := h.Cursor()
+	srv := httptest.NewServer((&Server{Hub: h}).Handler())
+	defer srv.Close()
+	for _, path := range []string{
+		"/v1/replay?epoch=" + epoch + "&after=1&symbols=NOPE",
+		"/v1/replay?epoch=" + epoch + "&after=1&types=nope",
+		"/v1/ws?epoch=" + epoch + "&after=1&symbols=NOPE",
+	} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "unsupported") && !strings.Contains(string(body), "unknown") {
+			t.Errorf("%s: %d %s, want 400 filter error", path, resp.StatusCode, body)
+		}
+	}
+}

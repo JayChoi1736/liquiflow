@@ -314,15 +314,28 @@ func (h *Hub) sortedSymbolsLocked() []string {
 	return out
 }
 
-// Snapshot returns the latest cached depth and bbo events for sym.
-func (h *Hub) Snapshot(sym string) (depth, bbo []byte, ok bool) {
+// Errors returned by Snapshot.
+var (
+	ErrNotReady      = errors.New("engine unavailable")
+	ErrUnknownSymbol = errors.New("unknown symbol")
+)
+
+// Snapshot returns the latest cached depth and bbo events for sym. It
+// returns ErrNotReady until the engine has announced hello (and again after
+// a disconnect resets the hub), and ErrUnknownSymbol for a symbol with no
+// cached book. Both are decided under one lock, so a disconnect is never
+// reported as an unknown symbol or vice versa.
+func (h *Hub) Snapshot(sym string) (depth, bbo []byte, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.hello == nil {
+		return nil, nil, ErrNotReady
+	}
 	b := h.books[sym]
 	if b == nil {
-		return nil, nil, false
+		return nil, nil, ErrUnknownSymbol
 	}
-	return b.depth, b.bbo, true
+	return b.depth, b.bbo, nil
 }
 
 // Symbols returns the symbols announced by the engine's hello event.
