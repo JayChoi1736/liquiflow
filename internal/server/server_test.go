@@ -6,10 +6,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/JayChoi1736/liquiflow/internal/hub"
 )
 
 func TestViewerDisclosesSimulatedFeed(t *testing.T) {
-	ts := httptest.NewServer((&Server{}).Handler())
+	ts := httptest.NewServer((&Server{Hub: hub.New(1)}).Handler())
 	defer ts.Close()
 
 	resp, err := http.Get(ts.URL + "/")
@@ -25,7 +27,7 @@ func TestViewerDisclosesSimulatedFeed(t *testing.T) {
 		t.Fatal(err)
 	}
 	viewer := string(body)
-	if !strings.Contains(viewer, `시뮬레이션 데이터`) || !strings.Contains(viewer, `실제 거래소 피드가 아닙니다`) {
+	if !strings.Contains(viewer, `Simulated data`) || !strings.Contains(viewer, `not a real exchange feed`) {
 		t.Fatal("viewer must disclose simulated data and distinguish it from a real exchange feed")
 	}
 }
