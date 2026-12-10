@@ -109,3 +109,16 @@ func TestReplayWSConflict(t *testing.T) {
 		t.Fatalf("dial %v %v", resp, err)
 	}
 }
+
+func TestCursorUnavailableBeforeHello(t *testing.T) {
+	srv := httptest.NewServer((&Server{Hub: hub.New(2)}).Handler())
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/v1/cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", resp.StatusCode)
+	}
+}

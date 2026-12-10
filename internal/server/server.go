@@ -142,7 +142,7 @@ func replayError(w http.ResponseWriter, code int) {
 func (s *Server) handleCursor(w http.ResponseWriter, _ *http.Request) {
 	epoch, seq := s.Hub.Cursor()
 	if epoch == "" {
-		replayError(w, http.StatusConflict)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine not ready; retry when /healthz reports engine_ready"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"epoch": epoch, "seq": seq})
@@ -160,11 +160,18 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
 // handleSSE streams events as Server-Sent Events. Each message uses the
 // event type as the SSE event name and the engine seq as its id.
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
-	s.streamSSE(w, r, s.Hub.Subscribe(parseFilter(r)))
+	s.streamSSE(w, r, nil)
 }
 
+// streamSSE streams sub, a replay subscription made before the response was
+// committed, or when sub is nil a plain snapshot subscription made once the
+// headers are flushed.
 func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *hub.Subscriber) {
-	defer s.Hub.Unsubscribe(sub)
+	defer func() {
+		if sub != nil {
+			s.Hub.Unsubscribe(sub)
+		}
+	}()
 	rc := http.NewResponseController(w)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -174,6 +181,9 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, sub *hub.Subs
 	w.WriteHeader(http.StatusOK)
 	if err := rc.Flush(); err != nil {
 		return
+	}
+	if sub == nil {
+		sub = s.Hub.Subscribe(parseFilter(r))
 	}
 
 	tick := time.NewTicker(s.heartbeat())
@@ -261,10 +271,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	} else if _, hasAfter := r.URL.Query()["after"]; hasAfter {
 		replayError(w, http.StatusBadRequest)
 		return
-	} else {
-		sub = s.Hub.Subscribe(parseFilter(r))
 	}
-	defer s.Hub.Unsubscribe(sub)
+	defer func() {
+		if sub != nil {
+			s.Hub.Unsubscribe(sub)
+		}
+	}()
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns:  s.OriginPatterns,
 		CompressionMode: websocket.CompressionContextTakeover,
@@ -276,6 +288,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 
 	ctx := conn.CloseRead(r.Context())
+	if sub == nil {
+		sub = s.Hub.Subscribe(parseFilter(r))
+	}
 
 	tick := time.NewTicker(s.heartbeat())
 	defer tick.Stop()

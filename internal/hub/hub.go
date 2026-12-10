@@ -96,9 +96,16 @@ type Hub struct {
 	lastSeq   atomic.Uint64
 }
 
-// New creates a hub whose subscribers can each buffer queueLen events.
+// Default replay journal bounds.
+const (
+	DefaultJournalEvents = 4096
+	DefaultJournalBytes  = 16 << 20
+)
+
+// New creates a hub whose subscribers can each buffer queueLen events, with
+// the default replay journal.
 func New(queueLen int) *Hub {
-	return NewWithJournal(queueLen, 4096, 16<<20)
+	return NewWithJournal(queueLen, DefaultJournalEvents, DefaultJournalBytes)
 }
 
 // NewWithJournal bounds retained history by event count and raw bytes.
@@ -168,7 +175,6 @@ func (h *Hub) Publish(ev feed.Event) {
 	if ev.Type == feed.TypeHello {
 		h.epoch = newEpoch()
 		h.clearJournalLocked()
-		h.books = make(map[string]*snapshot)
 	} else if !ev.Snapshot && (ev.Seq <= h.seq || (h.seq != 0 && ev.Seq != h.seq+1)) {
 		h.clearJournalLocked()
 		h.epoch = newEpoch()
@@ -269,7 +275,10 @@ func (h *Hub) SubscribeAfter(f Filter, epoch string, seq uint64) (*Subscriber, e
 	if n > h.queueLen {
 		return nil, ErrReplayUnavailable
 	}
-	c := make(chan []byte, h.queueLen)
+	// Room for the replay on top of the live queue, as Subscribe does for
+	// the snapshot; otherwise a near-limit replay would be dropped as slow
+	// on the first live event.
+	c := make(chan []byte, h.queueLen+n)
 	s := &Subscriber{C: c, c: c, filter: f}
 	for i := range h.journal {
 		if h.journal[i].Seq > seq && f.match(&h.journal[i]) {

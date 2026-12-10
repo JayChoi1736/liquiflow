@@ -219,3 +219,25 @@ func TestReplayByteBoundAndSlowConsumer(t *testing.T) {
 		t.Fatalf("slow subscriber: %v", s.Err())
 	}
 }
+
+// A replay that fills the live queue's worth of slots must still leave the
+// full live queue free, like a snapshot subscription.
+func TestReplayLeavesLiveQueueRoom(t *testing.T) {
+	h := NewWithJournal(2, 10, 1024)
+	h.Publish(ev(t, `{"seq":1,"type":"hello"}`))
+	epoch, _ := h.Cursor()
+	h.Publish(ev(t, `{"seq":2,"type":"trade"}`))
+	h.Publish(ev(t, `{"seq":3,"type":"trade"}`))
+	s, err := h.SubscribeAfter(Filter{}, epoch, 1) // replays 2 == queueLen
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Publish(ev(t, `{"seq":4,"type":"trade"}`))
+	h.Publish(ev(t, `{"seq":5,"type":"trade"}`))
+	if got := drain(s); len(got) != 4 {
+		t.Fatalf("got %d events, want 4 (2 replayed + 2 live): %v", len(got), got)
+	}
+	if s.Err() != nil {
+		t.Fatalf("dropped: %v", s.Err())
+	}
+}
