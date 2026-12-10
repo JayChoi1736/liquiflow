@@ -1,0 +1,11 @@
+**/.git
+.gjc
+.playwright-mcp
+bin
+engine/build
+engine/build-*
+engine/.cache
+**/__pycache__
+*.test
+*.out
+.env

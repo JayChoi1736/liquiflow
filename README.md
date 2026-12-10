@@ -36,6 +36,14 @@ websocat 'ws://localhost:8080/v1/ws?symbols=BTC-USD&types=trade,bbo'
 curl -N  'localhost:8080/v1/stream?types=trade'
 ```
 
+With Docker (no local toolchain needed; the submodule must be checked out):
+
+```sh
+docker compose up --build   # engine + gateway, viewer at http://localhost:8080
+```
+
+The engine publishes on a Unix socket in a volume shared only with the gateway, so its unauthenticated port is never on a network. The gateway is published on `127.0.0.1` only. Set `HTTP_PORT` or `ENGINE_RATE` to override the defaults (8080, 500 actions/s). `docker build --target engine` or `--target gateway` builds a single image; the gateway image also contains `lfbench`.
+
 Other setups:
 
 ```sh
