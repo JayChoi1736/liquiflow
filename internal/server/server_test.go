@@ -76,43 +76,16 @@ func TestInvalidStreamFilters(t *testing.T) {
 	}
 }
 
-func TestSymbolsUnavailableUntilEngineHello(t *testing.T) {
-	_, ts := testServer(t, false)
-	for _, endpoint := range []string{"/v1/stream", "/v1/ws"} {
-		t.Run(endpoint, func(t *testing.T) {
-			url := ts.URL + endpoint + "?symbols=BTC-USD"
-			var resp *http.Response
-			var err error
-			if endpoint == "/v1/ws" {
-				_, resp, err = websocket.Dial(context.Background(), "ws"+strings.TrimPrefix(url, "http"), nil)
-				if err == nil {
-					t.Fatal("connection should not succeed before symbols are known")
-				}
-			} else {
-				resp, err = http.Get(url)
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
-			if resp == nil {
-				t.Fatalf("no response: %v", err)
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			if resp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "engine not ready") {
-				t.Fatalf("status=%d body=%s", resp.StatusCode, body)
-			}
-		})
-	}
-}
-
-func TestUnfilteredStreamsCanWaitForEngine(t *testing.T) {
-	for _, endpoint := range []string{"/v1/stream", "/v1/ws"} {
-		t.Run(endpoint, func(t *testing.T) {
+// Before the first hello symbols cannot be checked, so both unfiltered and
+// symbol-filtered subscriptions are accepted and wait for the engine.
+func TestStreamsWaitForEngine(t *testing.T) {
+	for _, path := range []string{"/v1/stream", "/v1/ws", "/v1/stream?symbols=BTC-USD", "/v1/ws?symbols=BTC-USD"} {
+		t.Run(path, func(t *testing.T) {
 			h, ts := testServer(t, false)
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			url := ts.URL + endpoint
+			url := ts.URL + path
+			endpoint, _, _ := strings.Cut(path, "?")
 			if endpoint == "/v1/ws" {
 				conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(url, "http"), nil)
 				if err != nil {

@@ -12,11 +12,13 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 )
 
@@ -54,63 +56,68 @@ func (s *Server) heartbeat() time.Duration {
 	return 15 * time.Second
 }
 
-// parseFilter reads ?symbols=A,B&types=trade,bbo.
-func parseFilter(r *http.Request) hub.Filter {
-	set := func(v string) map[string]bool {
-		if v == "" {
-			return nil
+// eventTypes are the values accepted by ?types=.
+var eventTypes = []string{feed.TypeHello, feed.TypeOrder, feed.TypeTrade, feed.TypeBBO, feed.TypeDepth}
+
+// parseFilter reads ?symbols=A,B&types=trade,bbo. An omitted or empty
+// parameter matches everything; repeated parameters, empty list items and
+// unknown types are rejected.
+func parseFilter(r *http.Request) (hub.Filter, error) {
+	q := r.URL.Query()
+	set := func(field string) (map[string]bool, error) {
+		switch vs := q[field]; {
+		case len(vs) > 1:
+			return nil, fmt.Errorf("multiple %s parameters; use one comma-separated list", field)
+		case len(vs) == 0 || vs[0] == "":
+			return nil, nil
 		}
 		m := make(map[string]bool)
-		for p := range strings.SplitSeq(v, ",") {
-			if p = strings.TrimSpace(p); p != "" {
-				m[p] = true
+		for p := range strings.SplitSeq(q.Get(field), ",") {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				return nil, fmt.Errorf("empty %s value in comma-separated list", field)
 			}
+			m[p] = true
 		}
-		return m
+		return m, nil
 	}
-	q := r.URL.Query()
-	return hub.Filter{Symbols: set(q.Get("symbols")), Types: set(q.Get("types"))}
+	var f hub.Filter
+	var err error
+	if f.Symbols, err = set("symbols"); err != nil {
+		return f, err
+	}
+	if f.Types, err = set("types"); err != nil {
+		return f, err
+	}
+	for typ := range f.Types {
+		if !slices.Contains(eventTypes, typ) {
+			return f, fmt.Errorf("unsupported types value %q; supported: %s", typ, strings.Join(eventTypes, ", "))
+		}
+	}
+	return f, nil
 }
 
-// checkedFilter validates types and symbols from the engine's current hello.
-// Engine --symbols is configurable, so a fixed symbol list would be incorrect.
-func (s *Server) checkedFilter(r *http.Request) (hub.Filter, int, string) {
-	q := r.URL.Query()
-	for _, field := range []string{"symbols", "types"} {
-		if len(q[field]) > 1 {
-			return hub.Filter{}, http.StatusBadRequest, fmt.Sprintf("multiple %s parameters; use one comma-separated list", field)
-		}
-		if len(q[field]) == 1 && q[field][0] != "" {
-			for _, item := range strings.Split(q[field][0], ",") {
-				if strings.TrimSpace(item) == "" {
-					return hub.Filter{}, http.StatusBadRequest, fmt.Sprintf("empty %s value in comma-separated list", field)
-				}
-			}
+// streamFilter parses the request's filter and checks its symbols against
+// the engine's current hello (engine --symbols is configurable, so there is
+// no fixed list). Before the first hello, or while the engine is
+// disconnected, symbols cannot be checked and the subscription simply waits
+// for the engine, like an unfiltered one: answering 503 here would make a
+// browser EventSource give up for good instead of reconnecting.
+func (s *Server) streamFilter(r *http.Request) (hub.Filter, error) {
+	f, err := parseFilter(r)
+	if err != nil || len(f.Symbols) == 0 {
+		return f, err
+	}
+	known := s.Hub.Symbols()
+	if len(known) == 0 {
+		return f, nil
+	}
+	for sym := range f.Symbols {
+		if !slices.Contains(known, sym) {
+			return f, fmt.Errorf("unknown symbols value %q; see /v1/symbols", sym)
 		}
 	}
-	f := parseFilter(r)
-	for typ := range f.Types {
-		switch typ {
-		case "hello", "order", "trade", "bbo", "depth":
-		default:
-			return f, http.StatusBadRequest, fmt.Sprintf("unsupported types value %q; supported: hello, order, trade, bbo, depth", typ)
-		}
-	}
-	if len(f.Symbols) > 0 {
-		if !s.Hub.Stats().EngineReady {
-			return f, http.StatusServiceUnavailable, "cannot validate symbols: engine not ready; retry after /healthz reports engine_ready"
-		}
-		known := make(map[string]bool)
-		for _, sym := range s.Hub.Symbols() {
-			known[sym] = true
-		}
-		for sym := range f.Symbols {
-			if !known[sym] {
-				return f, http.StatusBadRequest, fmt.Sprintf("unknown symbols value %q; see /v1/symbols", sym)
-			}
-		}
-	}
-	return f, 0, ""
+	return f, nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -153,9 +160,9 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 // handleSSE streams events as Server-Sent Events. Each message uses the
 // event type as the SSE event name and the engine seq as its id.
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
-	f, code, message := s.checkedFilter(r)
-	if code != 0 {
-		writeJSON(w, code, map[string]string{"error": message})
+	f, err := s.streamFilter(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	rc := http.NewResponseController(w)
@@ -246,9 +253,9 @@ func jsonUint(v uint64) string {
 // handleWS streams events over WebSocket, one JSON event per text message.
 // The connection is write-only; client messages close it.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	f, code, message := s.checkedFilter(r)
-	if code != 0 {
-		writeJSON(w, code, map[string]string{"error": message})
+	f, err := s.streamFilter(r)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
