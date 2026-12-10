@@ -5,7 +5,7 @@ ENGINE_ARGS  ?= --rate 500
 ENGINE_ADDR  ?= 127.0.0.1:9100
 HTTP_ADDR    ?= :8080
 
-.PHONY: all submodules engine gateway run run-engine run-gateway test bench clean
+.PHONY: all submodules engine gateway run run-engine run-gateway test bench isolation-test clean
 
 all: engine gateway
 
@@ -34,11 +34,18 @@ run-gateway: gateway
 	$(GATEWAY_BIN) -addr $(HTTP_ADDR) -connect $(ENGINE_ADDR)
 
 test: engine
+	ctest --test-dir $(ENGINE_BUILD) --output-on-failure
+	ENGINE_BIN=$(ENGINE_BIN) python3 -m unittest discover -s engine/tests -p 'test_bind_safety.py' -v
 	go vet ./...
 	go test -race ./...
+	@if command -v node >/dev/null; then node --test internal/server/viewer.test.cjs; \
+	  else echo "viewer: skipped (node not found)"; fi
 	$(ENGINE_BIN) --rate 0 --max-actions 100000 --seed 1 \
 	  | grep -c '"event":"cancel_reject"' | grep -qx 0 \
 	  && echo "engine: ok (no cancel_reject)"
+
+isolation-test: engine gateway
+	ENGINE_BIN=$(ENGINE_BIN) scripts/isolation.sh
 
 # Throughput / latency table (see README "성능").
 bench: all

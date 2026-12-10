@@ -165,6 +165,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	dur := fs.Duration("d", 10*time.Second, "measurement duration")
 	warmup := fs.Duration("warmup", time.Second, "time to discard before measuring")
 	rate := fs.Int("rate", -1, "engine's configured order rate, recorded in the report (0 = unthrottled; omit if unknown)")
+	isolation := fs.Bool("isolation", false, "check that a paused engine consumer disconnects while a fast peer continues")
+	hold := fs.Duration("hold", time.Second, "time the slow isolation peer does not read")
+	timeout := fs.Duration("timeout", 15*time.Second, "isolation test deadline (includes hold and drain)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -172,6 +175,27 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
+	}
+	if *isolation {
+		if *engine == "" || *hold <= 0 || *timeout <= *hold {
+			fmt.Fprintln(stderr, "isolation requires -engine, positive -hold and -timeout greater than -hold")
+			return 2
+		}
+		network, addr := "tcp", *engine
+		if p, ok := strings.CutPrefix(addr, "unix:"); ok {
+			network, addr = "unix", p
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+		defer cancel()
+		result, err := runIsolation(ctx, network, addr, *hold)
+		fmt.Fprintf(stdout, "isolation fast_events=%d fast_seq=%d..%d slow_events=%d slow_last_seq=%d\n",
+			result.FastEvents, result.FastFirstSeq, result.FastLastSeq, result.SlowEvents, result.SlowLastSeq)
+		if err != nil {
+			fmt.Fprintln(stderr, "isolation FAIL:", err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "isolation PASS: slow EOF and fast live seq continuity before and after")
+		return 0
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *warmup+*dur)
