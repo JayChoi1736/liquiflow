@@ -44,7 +44,7 @@ func TestRunContextRejectsUnknownAndInvalidConditions(t *testing.T) {
 		rate       int
 		d, warmup  time.Duration
 	}{
-		{"localhost:1", "", -1, time.Second, 0},
+		{"localhost:1", "", -2, time.Second, 0},
 		{"localhost:1", "", 1, 0, 0},
 		{"localhost:1", "", 1, time.Second, -time.Second},
 		{"", "", 1, time.Second, 0},
@@ -53,5 +53,17 @@ func TestRunContextRejectsUnknownAndInvalidConditions(t *testing.T) {
 		if _, err := newRunContext(tc.engine, tc.ws, tc.rate, tc.d, tc.warmup); err == nil {
 			t.Errorf("accepted %+v", tc)
 		}
+	}
+}
+
+func TestRunContextRateOptional(t *testing.T) {
+	c, err := newRunContext("127.0.0.1:9100", "", -1, time.Second, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	c.report(&out, time.Second)
+	if !strings.Contains(out.String(), "rate          unknown (-rate not given)") {
+		t.Errorf("unexpected context %q", out.String())
 	}
 }

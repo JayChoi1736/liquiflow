@@ -1,10 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -28,15 +28,11 @@ func TestLocalWebSocketRunReportsGatewayTransport(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	binary := t.TempDir() + "/lfbench"
-	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v: %s", err, out)
+	var out bytes.Buffer
+	if code := run([]string{"-ws", strings.Replace(server.URL, "http://", "ws://", 1), "-rate", "200", "-d", "100ms", "-warmup", "10ms"}, &out, &out); code != 0 {
+		t.Fatalf("WebSocket run: exit %d: %s", code, out.String())
 	}
-	out, err := exec.Command(binary, "-ws", strings.Replace(server.URL, "http://", "ws://", 1), "-rate", "200", "-d", "100ms", "-warmup", "10ms").CombinedOutput()
-	if err != nil {
-		t.Fatalf("WebSocket run: %v: %s", err, out)
-	}
-	text := string(out)
+	text := out.String()
 	t.Logf("local synthetic WebSocket run:\n%s", text)
 	for _, mark := range []string{"transport     gateway WebSocket", "rate          200 orders/s (configured)", "connections   1", "duration      100ms requested;", "scope         client receive after warmup", "events      ", "latency     "} {
 		if !strings.Contains(text, mark) {

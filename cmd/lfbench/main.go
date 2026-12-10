@@ -2,8 +2,11 @@
 // event stream, either straight from the engine socket or through the
 // gateway's WebSocket endpoint.
 //
-//	lfbench -engine 127.0.0.1:9100 -d 10s
-//	lfbench -ws ws://127.0.0.1:8080/v1/ws -d 10s
+//	lfbench -engine 127.0.0.1:9100 -rate 2000 -d 10s
+//	lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -d 10s
+//
+// -rate only labels the report with the engine's configured order rate;
+// lfbench cannot observe it. Omit it when unknown.
 //
 // Latency is receive time minus the event's engine `ts`, so it is only
 // meaningful when both run on the same host (or with synchronized clocks).
@@ -42,7 +45,8 @@ type stats struct {
 // Configured load cannot be inferred from received events (which may drop).
 type runContext struct {
 	transport        string
-	rate             int
+	rate             int // -1 = not given
+	connections      int
 	duration, warmup time.Duration
 }
 
@@ -50,8 +54,8 @@ func newRunContext(engine, ws string, rate int, duration, warmup time.Duration) 
 	if (engine == "") == (ws == "") {
 		return runContext{}, fmt.Errorf("give exactly one of -engine or -ws")
 	}
-	if rate < 0 {
-		return runContext{}, fmt.Errorf("give -rate with the configured event rate (0 for unthrottled)")
+	if rate < -1 {
+		return runContext{}, fmt.Errorf("-rate must be 0 (unthrottled) or positive")
 	}
 	if duration <= 0 || warmup < 0 {
 		return runContext{}, fmt.Errorf("-d must be positive and -warmup nonnegative")
@@ -63,16 +67,19 @@ func newRunContext(engine, ws string, rate int, duration, warmup time.Duration) 
 			transport = "engine Unix socket"
 		}
 	}
-	return runContext{transport, rate, duration, warmup}, nil
+	return runContext{transport: transport, rate: rate, connections: 1, duration: duration, warmup: warmup}, nil
 }
 
 func (c runContext) report(w io.Writer, measured time.Duration) {
 	rate := fmt.Sprintf("%d orders/s (configured)", c.rate)
-	if c.rate == 0 {
+	switch c.rate {
+	case 0:
 		rate = "unthrottled (configured)"
+	case -1:
+		rate = "unknown (-rate not given)"
 	}
-	fmt.Fprintf(w, "transport     %s\nrate          %s\nconnections   1\nduration      %s requested; %s measured\nwarmup        %s\nscope         client receive after warmup; throughput includes snapshots; latency engine ts to client receive excludes snapshots\n",
-		c.transport, rate, c.duration, measured, c.warmup)
+	fmt.Fprintf(w, "transport     %s\nrate          %s\nconnections   %d\nduration      %s requested; %s measured\nwarmup        %s\nscope         client receive after warmup; throughput includes snapshots; latency engine ts to client receive excludes snapshots\n",
+		c.transport, rate, c.connections, c.duration, measured, c.warmup)
 }
 
 func (s *stats) add(line []byte, now int64) {
@@ -129,11 +136,11 @@ func parseUint(b []byte) (uint64, []byte, bool) {
 	return v, b[i:], i > 0
 }
 
-func (s *stats) report(elapsed time.Duration) {
+func (s *stats) report(out io.Writer, elapsed time.Duration) {
 	sec := elapsed.Seconds()
-	fmt.Printf("events      %d (%.0f/s)\n", s.events, float64(s.events)/sec)
-	fmt.Printf("throughput  %.1f MB/s\n", float64(s.bytes)/sec/1e6)
-	fmt.Printf("seq gaps    %d\n", s.gaps)
+	fmt.Fprintf(out, "events      %d (%.0f/s)\n", s.events, float64(s.events)/sec)
+	fmt.Fprintf(out, "throughput  %.1f MB/s\n", float64(s.bytes)/sec/1e6)
+	fmt.Fprintf(out, "seq gaps    %d\n", s.gaps)
 	if len(s.lat) == 0 {
 		return
 	}
@@ -141,21 +148,30 @@ func (s *stats) report(elapsed time.Duration) {
 	q := func(p float64) time.Duration {
 		return time.Duration(s.lat[min(len(s.lat)-1, int(p*float64(len(s.lat))))])
 	}
-	fmt.Printf("latency     p50 %v  p99 %v  p99.9 %v  max %v\n",
+	fmt.Fprintf(out, "latency     p50 %v  p99 %v  p99.9 %v  max %v\n",
 		q(0.50), q(0.99), q(0.999), time.Duration(s.lat[len(s.lat)-1]))
 }
 
 func main() {
-	engine := flag.String("engine", "", "engine address (host:port or unix:/path)")
-	wsURL := flag.String("ws", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws")
-	dur := flag.Duration("d", 10*time.Second, "measurement duration")
-	warmup := flag.Duration("warmup", time.Second, "time to discard before measuring")
-	rate := flag.Int("rate", -1, "configured engine order rate (0 for unthrottled); required")
-	flag.Parse()
-	run, err := newRunContext(*engine, *wsURL, *rate, *dur, *warmup)
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// run is main without process globals, so tests can call it in-process.
+func run(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("lfbench", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	engine := fs.String("engine", "", "engine address (host:port or unix:/path)")
+	wsURL := fs.String("ws", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws")
+	dur := fs.Duration("d", 10*time.Second, "measurement duration")
+	warmup := fs.Duration("warmup", time.Second, "time to discard before measuring")
+	rate := fs.Int("rate", -1, "engine's configured order rate, recorded in the report (0 = unthrottled; omit if unknown)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	rc, err := newRunContext(*engine, *wsURL, *rate, *dur, *warmup)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
+		fmt.Fprintln(stderr, err)
+		return 2
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *warmup+*dur)
@@ -169,9 +185,10 @@ func main() {
 		}
 		conn, err := net.Dial(network, addr)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fmt.Fprintln(stderr, err)
+			return 1
 		}
+		defer conn.Close()
 		context.AfterFunc(ctx, func() { conn.Close() })
 		sc := bufio.NewScanner(conn)
 		sc.Buffer(make([]byte, 1<<20), 1<<20)
@@ -187,8 +204,8 @@ func main() {
 	} else {
 		c, _, err := websocket.Dial(ctx, *wsURL, nil)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			fmt.Fprintln(stderr, err)
+			return 1
 		}
 		defer c.CloseNow()
 		c.SetReadLimit(1 << 20)
@@ -216,9 +233,10 @@ func main() {
 	}
 	elapsed := time.Since(measureFrom)
 	if !measuring || elapsed <= 0 {
-		fmt.Fprintln(os.Stderr, "stream ended before measurement started")
-		os.Exit(1)
+		fmt.Fprintln(stderr, "stream ended before measurement started")
+		return 1
 	}
-	run.report(os.Stdout, elapsed)
-	s.report(elapsed)
+	rc.report(stdout, elapsed)
+	s.report(stdout, elapsed)
+	return 0
 }
