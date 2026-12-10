@@ -140,9 +140,14 @@ func (s *Server) handleSymbols(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	depth, bbo, ok := s.Hub.Snapshot(r.PathValue("symbol"))
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "unknown symbol"})
+	w.Header().Set("Cache-Control", "no-store")
+	depth, bbo, err := s.Hub.Snapshot(r.PathValue("symbol"))
+	switch {
+	case errors.Is(err, hub.ErrNotReady):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	case err != nil:
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	raw := func(b []byte) json.RawMessage {

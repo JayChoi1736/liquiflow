@@ -35,7 +35,10 @@ void usage(const char* argv0) {
       "  --max-actions N    stop after N actions, 0 = forever (default 0)\n"
       "  --seed N           RNG seed, 0 = random (default 0)\n"
       "  --listen ADDR      publish to clients on host:port or unix:/path\n"
-      "                     instead of stdout\n"
+      "                     instead of stdout (default: stdout); a non-loopback\n"
+      "                     host:port also needs --allow-external-bind\n"
+      "  --allow-external-bind  permit a non-loopback TCP bind; the port has no\n"
+      "                     authentication or encryption\n"
       "  --max-backlog-mb N disconnect a client whose unsent backlog exceeds\n"
       "                     N MiB (default 64)\n",
       argv0);
@@ -62,6 +65,7 @@ int main(int argc, char** argv) {
   liquiflow::SimConfig cfg;
   std::string symbols = "BTC-USD:6500000,ETH-USD:350000,SOL-USD:15000";
   std::string listen;
+  bool allow_external_bind = false;
   size_t max_backlog_mb = 64;
 
   for (int i = 1; i < argc; ++i) {
@@ -78,6 +82,7 @@ int main(int argc, char** argv) {
     else if (arg("--max-actions")) cfg.max_actions = std::strtoull(argv[++i], nullptr, 10);
     else if (arg("--seed")) cfg.seed = std::strtoull(argv[++i], nullptr, 10);
     else if (arg("--listen")) listen = argv[++i];
+    else if (std::strcmp(argv[i], "--allow-external-bind") == 0) allow_external_bind = true;
     else if (arg("--max-backlog-mb")) max_backlog_mb = std::strtoull(argv[++i], nullptr, 10);
     else {
       usage(argv[0]);
@@ -101,7 +106,7 @@ int main(int argc, char** argv) {
   } else {
     try {
       auto p = std::make_unique<liquiflow::SocketPublisher>(
-          listen, max_backlog_mb << 20);
+          listen, max_backlog_mb << 20, allow_external_bind);
       publisher = p.get();
       out = std::move(p);
     } catch (const std::exception& e) {

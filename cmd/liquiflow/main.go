@@ -82,7 +82,7 @@ func main() {
 			feedDone <- err
 			return
 		}
-		p := &feed.Process{Path: *engine, Args: flag.Args(), OnStart: h.Reset}
+		p := &feed.Process{Path: *engine, Args: flag.Args(), OnStart: h.Reset, OnDisconnect: h.Reset}
 		feedDone <- p.Run(ctx, h.Publish)
 	}()
 
