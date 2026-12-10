@@ -19,6 +19,7 @@ The goal is a commercial-grade market data platform: real domestic (KRX, Nextrad
 - **Gateway**: stateless, so you can run as many as you need. It caches the latest book state and fans events out to clients.
 - **Consistency**: every event carries a monotonic `seq` and a nanosecond `ts`. Consumers get a snapshot first, then incremental updates, so gaps can be detected.
 - **Isolation**: a consumer that falls behind is disconnected instead of slowing down the rest. It recovers from a fresh snapshot when it reconnects.
+- **Event log**: `lfbridge` copies the engine stream into Kafka. Gateways can read that log instead of the engine (`-kafka`), so a client can resume its cursor on any gateway, and ClickHouse loads history from it.
 
 ## Quick start
 
@@ -42,7 +43,7 @@ With Docker (no local toolchain needed; the submodule must be checked out):
 docker compose up --build   # viewer at http://localhost:8080
 ```
 
-This starts the engine, the gateway and the history pipeline: `lfbridge` copies every engine event into Kafka (topic `md.events`), ClickHouse loads trades, BBO and depth from that topic, and the gateway serves them at `/v1/candles` and `/v1/trades`. The engine publishes on a Unix socket in a volume shared only with the gateway and the bridge, so its unauthenticated port is never on a network. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
+This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles` and `/v1/trades`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so its unauthenticated port is never on a network. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
 
 Other setups:
 
@@ -98,7 +99,9 @@ Subscription `symbols` must match names announced by the engine's current `hello
 
 **Bounded replay contract.** Plain snapshot subscriptions remain unchanged. A replay client stores the `epoch` from the *same gateway* `/v1/cursor` and passes its last fully processed `seq` as `after`. For initial state, fetch `/v1/cursor`, subscribe to a snapshot via `/v1/stream` or `/v1/ws`, then recheck that epoch and retry from a snapshot if it changed. Replay sends missed events without a snapshot; registration and journal copying are atomic and preserve original JSON/order. `symbols`/`types` filters apply to both replay and live delivery, but changing filters cannot restore events omitted by the prior filter. SSE numeric `id` remains the sequence; `Last-Event-ID` takes precedence over the initial `after` query on automatic EventSource reconnection.
 
-The journal is per-gateway **volatile memory**, bounded by `-journal-events` (4096 default) and `-journal-mb` (16 MiB default); zero disables retention. Replay also fails if its queued events exceed `-queue`. Expired/future cursors, different epochs after engine/feed/gateway restart, feed sequence gaps and queue overflow yield JSON **409** with snapshot-recovery guidance; malformed input yields **400**. Reconnect to the same gateway. A fresh snapshot after 409 restores current book state, **not** missed trades/orders. A `hello` on a replay connection means the epoch is gone: close the connection yourself (an `EventSource` would otherwise reconnect with the old epoch, get 409 and stop), reset state, and start over from `/v1/cursor` and a snapshot. Slow consumers remain subject to queue/write disconnection.
+The journal is per-gateway **volatile memory**, bounded by `-journal-events` (4096 default) and `-journal-mb` (16 MiB default); zero disables retention. Replay also fails if its queued events exceed `-queue`. Expired/future cursors, different epochs after engine/feed/gateway restart, feed sequence gaps and queue overflow yield JSON **409** with snapshot-recovery guidance; malformed input yields **400**. Without `-kafka`, reconnect to the same gateway.
+
+**Resume from the Kafka event log (`-kafka`).** A gateway started with `-kafka` reads the log `lfbridge` writes instead of an engine, and takes the epoch from the log, so every such gateway agrees on cursors: a client can resume on another gateway, or on the same one after it restarts, for as long as Kafka retains the events (7 days in compose). A cursor older than the in-memory journal is located in the log (binary search over `(epoch, seq)`), streamed from there, then handed over to live delivery without a gap or duplicate; at most 32 such replays run per gateway at once (**503** beyond that, or while Kafka is unreachable). A cursor up to 2 s ahead of this gateway (including one from an epoch it has not read yet) waits for it to catch up, then gets **503** if it still has not. Nothing is ever skipped silently: if retention removes events a replay still needs, the stream ends, and a gateway whose checkpoint no longer continues the retained log stays unready until the bridge writes a newer one. Events from the log carry an extra `"epoch"` field. The epoch changes whenever the bridge reconnects to the engine (engine or bridge restart); events while the bridge was down are lost and old-epoch cursors get **409**, as before. While the bridge is disconnected, gateways report the engine as unavailable. On start, a gateway restores the latest checkpoint the bridge writes every 10 s (`md.checkpoints`, compacted) and reads the log from there. The epoch format changed to sortable timestamps in this release: run `docker compose down -v` once to drop an older log. A fresh snapshot after 409 restores current book state, **not** missed trades/orders. A `hello` on a replay connection means the epoch is gone: close the connection yourself (an `EventSource` would otherwise reconnect with the old epoch, get 409 and stop), reset state, and start over from `/v1/cursor` and a snapshot. Slow consumers remain subject to queue/write disconnection.
 
 ## Configuration
 
@@ -116,12 +119,16 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `-queue` | 8192 | per-client queue length before disconnect |
 | `-clickhouse URL` | — | ClickHouse HTTP URL for history; password from `$LIQUIFLOW_CLICKHOUSE_PASSWORD` |
 | `-clickhouse-user` | `default` | ClickHouse user |
+| `-kafka LIST` | — | read the `lfbridge` event log from these brokers instead of an engine; serve old replay cursors from it |
+| `-kafka-topic`, `-kafka-checkpoint-topic` | `md.events`, `md.checkpoints` | event log and checkpoint topics |
 
 | Bridge (`lfbridge`) | Default | |
 |---|---|---|
 | `-connect ADDR` | — | engine address |
 | `-brokers LIST` | `127.0.0.1:9092` | Kafka seed brokers |
-| `-topic` | `md.events` | Kafka topic |
+| `-topic` | `md.events` | Kafka topic (created with one partition) |
+| `-checkpoint-topic` | `md.checkpoints` | compacted topic for gateway checkpoints |
+| `-checkpoint-interval` | 10s | how often to write a checkpoint |
 
 ## Roadmap
 
@@ -133,7 +140,7 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | Data types | Orders, trades, BBO, top-10 depth | Full depth and order-by-order, auctions, market status, reference, corporate and derived data |
 | Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot, candles and trades | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
 | Storage | Latest snapshot in memory and a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`); engine events recorded to Kafka, with trades, BBO and depth loaded into ClickHouse (`/v1/candles`, `/v1/trades`) | Order-by-order and reference data, precomputed candles, retention tiers, point-in-time datasets |
-| Recovery | Fresh snapshot on reconnect; short-gap replay from the same gateway while its engine connection lasts | Resume from any gateway across restarts; gap fill from the data provider |
+| Recovery | Fresh snapshot on reconnect; with `-kafka`, cursor resume on any gateway and across gateway restarts within Kafka retention (not across engine or bridge restarts) | Resume across bridge restarts with redundant bridges; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
 | Users | Anonymous, single region | Auth, entitlements, plans, rate limits, metering, many concurrent connections across regions |
 | Operations | Logs, `/healthz`, `lfbench` throughput / latency / concurrent-subscriber probes, slow-consumer isolation check | Metrics, tracing, alerting, SLOs, data-quality monitoring, status page |
@@ -245,9 +252,10 @@ P7 work starts alongside P1 and runs throughout; the phase marks when it is comp
 engine/            C++ engine: books, simulator, encoding, socket publisher
 cmd/liquiflow/     gateway
 cmd/lfbench/       throughput/latency probe for the event stream
-cmd/lfbridge/      engine events -> Kafka
+cmd/lfbridge/      engine events -> Kafka event log, checkpoints
 internal/          feed (ingest, reconnect), hub (fan-out), server (HTTP),
-                   bridge (Kafka producer), history (ClickHouse queries)
+                   bridge (Kafka producer), kafkalog (log reader, checkpoints,
+                   archive replay), history (ClickHouse queries)
 deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)
 third_party/       liquibook (submodule)
 ```

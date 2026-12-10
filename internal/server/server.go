@@ -13,8 +13,8 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -36,6 +36,12 @@ type Server struct {
 	Heartbeat time.Duration
 	// History serves /v1/candles and /v1/trades; nil answers them with 503.
 	History History
+	// Archive serves replay cursors older than the hub's journal; nil
+	// answers them with 409.
+	Archive Archive
+
+	archiveOnce sync.Once
+	archiveSem  chan struct{}
 }
 
 // Handler returns the HTTP routes.
@@ -169,28 +175,10 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// replaySubscription rejects malformed cursors (400) and unavailable history
-// (409). A cursor is tied to this gateway and its current engine connection.
-func (s *Server) replaySubscription(r *http.Request, f hub.Filter) (*hub.Subscriber, int) {
-	q := r.URL.Query()
-	epoch := q.Get("epoch")
-	str := r.Header.Get("Last-Event-ID")
-	if str == "" {
-		str = q.Get("after")
-	}
-	seq, err := strconv.ParseUint(str, 10, 64)
-	if epoch == "" || err != nil {
-		return nil, http.StatusBadRequest
-	}
-	sub, err := s.Hub.SubscribeAfter(f, epoch, seq)
-	if err != nil {
-		return nil, http.StatusConflict
-	}
-	return sub, 0
-}
-
 func replayError(w http.ResponseWriter, code int) {
-	if code == http.StatusConflict {
+	if code == http.StatusServiceUnavailable {
+		writeJSON(w, code, map[string]string{"error": "event log replay unavailable; retry shortly"})
+	} else if code == http.StatusConflict {
 		writeJSON(w, code, map[string]string{"error": "replay unavailable", "recovery": "reconnect to /v1/stream without cursor for a fresh snapshot; historical trades cannot be restored"})
 	} else {
 		writeJSON(w, code, map[string]string{"error": "epoch and nonnegative after seq required"})
@@ -212,12 +200,12 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	sub, code := s.replaySubscription(r, f)
+	rp, code := s.replayFrom(r, f)
 	if code != 0 {
 		replayError(w, code)
 		return
 	}
-	s.streamSSE(w, r, f, sub)
+	s.streamSSE(w, r, f, rp)
 }
 
 // handleSSE streams events as Server-Sent Events. Each message uses the
@@ -231,15 +219,11 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	s.streamSSE(w, r, f, nil)
 }
 
-// streamSSE streams sub, a replay subscription made before the response was
-// committed, or when sub is nil a plain snapshot subscription to f made once
+// streamSSE streams rp, a replay resolved before the response was
+// committed, or when rp is nil a plain snapshot subscription to f made once
 // the headers are flushed.
-func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter, sub *hub.Subscriber) {
-	defer func() {
-		if sub != nil {
-			s.Hub.Unsubscribe(sub)
-		}
-	}()
+func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter, rp *replay) {
+	defer rp.close(s.Hub)
 	rc := http.NewResponseController(w)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
@@ -250,14 +234,31 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 	if err := rc.Flush(); err != nil {
 		return
 	}
-	if sub == nil {
+	var buf bytes.Buffer
+	var sub *hub.Subscriber
+	switch {
+	case rp == nil:
 		sub = s.Hub.Subscribe(f)
+		defer s.Hub.Unsubscribe(sub)
+	case rp.reader != nil:
+		err := s.catchUp(r.Context(), rp, f, func(msg []byte) error {
+			buf.Reset()
+			writeSSE(&buf, msg)
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			_, err := w.Write(buf.Bytes())
+			return err
+		}, rc.Flush)
+		if err != nil {
+			return // the client reconnects with its last id; an ended epoch then gets 409
+		}
+		sub = rp.sub
+	default:
+		sub = rp.sub
 	}
 
 	tick := time.NewTicker(s.heartbeat())
 	defer tick.Stop()
 
-	var buf bytes.Buffer
 	for {
 		select {
 		case <-r.Context().Done():
@@ -333,10 +334,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	var sub *hub.Subscriber
+	var rp *replay
 	if _, hasEpoch := r.URL.Query()["epoch"]; hasEpoch {
 		var code int
-		sub, code = s.replaySubscription(r, f)
+		rp, code = s.replayFrom(r, f)
 		if code != 0 {
 			replayError(w, code)
 			return
@@ -345,11 +346,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		replayError(w, http.StatusBadRequest)
 		return
 	}
-	defer func() {
-		if sub != nil {
-			s.Hub.Unsubscribe(sub)
-		}
-	}()
+	defer rp.close(s.Hub)
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns:  s.OriginPatterns,
 		CompressionMode: websocket.CompressionContextTakeover,
@@ -361,8 +358,24 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 
 	ctx := conn.CloseRead(r.Context())
-	if sub == nil {
+	var sub *hub.Subscriber
+	switch {
+	case rp == nil:
 		sub = s.Hub.Subscribe(f)
+		defer s.Hub.Unsubscribe(sub)
+	case rp.reader != nil:
+		err := s.catchUp(ctx, rp, f, func(msg []byte) error {
+			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			return conn.Write(wctx, websocket.MessageText, msg)
+		}, func() error { return nil })
+		if err != nil {
+			conn.Close(websocket.StatusGoingAway, "replay epoch ended")
+			return
+		}
+		sub = rp.sub
+	default:
+		sub = rp.sub
 	}
 
 	tick := time.NewTicker(s.heartbeat())

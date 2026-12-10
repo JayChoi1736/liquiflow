@@ -1,5 +1,5 @@
-# Local stack: simulated engine, gateway, and the history pipeline
-# (engine -> lfbridge -> Kafka -> ClickHouse -> gateway /v1/candles, /v1/trades).
+# Local stack: engine -> lfbridge -> Kafka event log, read by the gateway
+# (live streams, replay) and by ClickHouse (history: /v1/candles, /v1/trades).
 #   docker compose up --build
 #   open http://localhost:8080
 # Only the gateway (and ClickHouse's HTTP port, for ad-hoc queries) are
@@ -18,24 +18,38 @@ services:
       - engine-socket:/run/liquiflow
     restart: unless-stopped
 
+  # Reads the Kafka event log (not the engine): any gateway can resume any
+  # client's cursor, and a restarted gateway restores from a checkpoint.
   gateway:
     build:
       context: .
       target: gateway
     image: liquiflow-gateway
-    command: ["-addr", ":8080", "-connect", "unix:/run/liquiflow/engine.sock",
+    command: &gateway-command ["-addr", ":8080", "-kafka", "kafka:9092",
               "-clickhouse", "http://clickhouse:8123", "-clickhouse-user", "liquiflow"]
-    environment:
+    environment: &gateway-env
       LIQUIFLOW_CLICKHOUSE_PASSWORD: *clickhouse-password
-    volumes:
-      - engine-socket:/run/liquiflow
     ports:
       - "127.0.0.1:${HTTP_PORT:-8080}:8080"
-    depends_on:
-      - engine
+    depends_on: &gateway-deps
+      kafka:
+        condition: service_healthy
     restart: unless-stopped
 
-  # Copies every engine event into Kafka (topic md.events), stamped with an epoch.
+  # A second gateway on the same log, to try cross-gateway resume:
+  #   docker compose --profile multi-gateway up -d
+  gateway-b:
+    profiles: ["multi-gateway"]
+    image: liquiflow-gateway
+    command: *gateway-command
+    environment: *gateway-env
+    ports:
+      - "127.0.0.1:${HTTP_PORT_B:-8081}:8080"
+    depends_on: *gateway-deps
+    restart: unless-stopped
+
+  # Copies every engine event into Kafka (topic md.events), stamped with an
+  # epoch, and writes gateway checkpoints to md.checkpoints.
   bridge:
     build:
       context: .
