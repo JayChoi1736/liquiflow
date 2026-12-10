@@ -30,3 +30,9 @@ add_executable(liquiflow-engine
 target_include_directories(liquiflow-engine PRIVATE src)
 target_link_libraries(liquiflow-engine PRIVATE liquibook)
 target_compile_options(liquiflow-engine PRIVATE -Wall -Wextra)
+
+enable_testing()
+add_executable(bind-policy-test tests/bind_policy.cpp src/output.cpp)
+target_include_directories(bind-policy-test PRIVATE src)
+target_compile_options(bind-policy-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME bind-policy COMMAND bind-policy-test)
