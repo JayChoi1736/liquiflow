@@ -100,11 +100,21 @@ func (s *stats) report(out io.Writer, elapsed time.Duration) {
 		return
 	}
 	slices.Sort(s.lat)
-	q := func(p float64) time.Duration {
-		return time.Duration(s.lat[min(len(s.lat)-1, int(p*float64(len(s.lat))))])
-	}
 	fmt.Fprintf(out, "latency     p50 %v  p99 %v  p99.9 %v  max %v\n",
-		q(0.50), q(0.99), q(0.999), time.Duration(s.lat[len(s.lat)-1]))
+		s.quantile(0.50), s.quantile(0.99), s.quantile(0.999), time.Duration(s.lat[len(s.lat)-1]))
+}
+
+// quantile expects s.lat to be sorted.
+func (s *stats) quantile(p float64) time.Duration {
+	if len(s.lat) == 0 {
+		return 0
+	}
+	return time.Duration(s.lat[min(len(s.lat)-1, int(p*float64(len(s.lat))))])
+}
+
+func (s *stats) p99() time.Duration {
+	slices.Sort(s.lat)
+	return s.quantile(0.99)
 }
 
 func main() {
@@ -128,7 +138,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		reportSubscribers(os.Stdout, results, *dur)
+		reportSubscribers(os.Stdout, results)
+		if n := earlyCloses(results); n > 0 {
+			fmt.Fprintf(os.Stderr, "%d of %d subscribers closed before the measurement ended\n", n, len(results))
+			os.Exit(1)
+		}
 		return
 	}
 

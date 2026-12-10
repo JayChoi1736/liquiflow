@@ -74,10 +74,10 @@ func TestSubscribersCountUnexpectedClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closed := 0
-	for _, result := range results {
-		if result.closed {
-			closed++
+	closed := earlyCloses(results)
+	for _, r := range results {
+		if r.closed && r.measured >= 80*time.Millisecond {
+			t.Errorf("early-closed subscriber measured %v, want less than the window", r.measured)
 		}
 	}
 	if closed != 1 {
@@ -101,8 +101,11 @@ func TestSubscribersRejectInvalidInput(t *testing.T) {
 
 func TestSubscriberReportIncludesEveryConnectionAndCloseTotal(t *testing.T) {
 	var out bytes.Buffer
-	reportSubscribers(&out, []subscriberResult{{stats: stats{events: 3, lat: []int64{100}}}, {closed: true, closeReason: "peer closed"}}, time.Second)
-	for _, want := range []string{"subscriber 1", "events      3", "latency", "subscriber 2", "closed      true", "peer closed", "early closes 1/2"} {
+	reportSubscribers(&out, []subscriberResult{
+		{stats: stats{events: 4, lat: []int64{100}}, measured: time.Second},
+		{stats: stats{events: 1}, closed: true, closeReason: "peer closed", measured: 500 * time.Millisecond},
+	})
+	for _, want := range []string{"subscriber 1", "events      4 (4/s)", "latency", "subscriber 2", "events      1 (2/s)", "closed      true", "peer closed (after 500ms", "total       2 subscribers, 5 events (5/s), worst p99 100ns, early closes 1/2"} {
 		if !bytes.Contains(out.Bytes(), []byte(want)) {
 			t.Errorf("missing %q in %s", want, out.String())
 		}

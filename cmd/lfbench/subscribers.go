@@ -16,21 +16,49 @@ type subscriberResult struct {
 	stats
 	closed      bool
 	closeReason string
+	// measured is how long this subscriber was in the measurement window:
+	// the full duration, or less if it closed early.
+	measured time.Duration
 }
 
-func reportSubscribers(out io.Writer, results []subscriberResult, duration time.Duration) {
-	closes := 0
+// earlyCloses counts subscribers that the peer closed before the window ended.
+func earlyCloses(results []subscriberResult) int {
+	n := 0
+	for i := range results {
+		if results[i].closed {
+			n++
+		}
+	}
+	return n
+}
+
+func reportSubscribers(out io.Writer, results []subscriberResult) {
+	var events uint64
+	var worstP99 time.Duration
 	for i := range results {
 		r := &results[i]
 		fmt.Fprintf(out, "subscriber %d\n", i+1)
-		r.stats.report(out, duration)
+		if r.measured > 0 {
+			r.stats.report(out, r.measured)
+		}
 		fmt.Fprintf(out, "closed      %t\n", r.closed)
 		if r.closed {
-			closes++
-			fmt.Fprintf(out, "close error %s\n", r.closeReason)
+			fmt.Fprintf(out, "close error %s (after %v of measurement)\n", r.closeReason, r.measured)
+		}
+		events += r.events
+		if p := r.p99(); p > worstP99 {
+			worstP99 = p
 		}
 	}
-	fmt.Fprintf(out, "early closes %d/%d\n", closes, len(results))
+	var sec, rate float64
+	for i := range results {
+		sec = max(sec, results[i].measured.Seconds())
+	}
+	if sec > 0 {
+		rate = float64(events) / sec
+	}
+	fmt.Fprintf(out, "total       %d subscribers, %d events (%.0f/s), worst p99 %v, early closes %d/%d\n",
+		len(results), events, rate, worstP99, earlyCloses(results), len(results))
 }
 
 func runSubscribers(parent context.Context, url string, count int, warmup, duration time.Duration) ([]subscriberResult, error) {
@@ -40,7 +68,9 @@ func runSubscribers(parent context.Context, url string, count int, warmup, durat
 	connections := make([]*websocket.Conn, 0, count)
 	// Establish every subscriber before starting the common measurement clock.
 	for i := 0; i < count; i++ {
-		c, _, err := websocket.Dial(parent, url, nil)
+		dctx, cancelDial := context.WithTimeout(parent, 10*time.Second)
+		c, _, err := websocket.Dial(dctx, url, nil)
+		cancelDial()
 		if err != nil {
 			for _, opened := range connections {
 				opened.CloseNow()
@@ -67,9 +97,11 @@ func runSubscribers(parent context.Context, url string, count int, warmup, durat
 				_, line, err := c.Read(ctx)
 				now := time.Now()
 				if err != nil {
+					result.measured = duration
 					if now.Before(end) && ctx.Err() == nil {
 						result.closed = true
 						result.closeReason = err.Error()
+						result.measured = max(0, now.Sub(measureFrom))
 					}
 					return
 				}

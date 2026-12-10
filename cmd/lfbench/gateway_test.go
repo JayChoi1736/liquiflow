@@ -59,7 +59,7 @@ func TestGatewaySubscriberScenarios(t *testing.T) {
 				t.Errorf("gateway retained %d subscribers", h.Stats().Subscribers)
 			}
 			var text strings.Builder
-			reportSubscribers(&text, results, 250*time.Millisecond)
+			reportSubscribers(&text, results)
 			t.Logf("fixed synthetic 200 publish attempts/s, gateway queue 8192, warmup 50ms, duration 250ms:\n%s", text.String())
 		})
 	}
