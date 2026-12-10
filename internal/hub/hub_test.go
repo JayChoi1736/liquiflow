@@ -276,3 +276,50 @@ func TestReplayLeavesLiveQueueRoom(t *testing.T) {
 		t.Fatalf("dropped: %v", s.Err())
 	}
 }
+
+// A gateway reading the Kafka log takes the epoch from the events, so every
+// gateway on the same log agrees on cursors; Restore loads a checkpoint.
+func TestEpochFromLogAndRestore(t *testing.T) {
+	h := NewWithJournal(8, 4, 1<<20)
+	h.Publish(ev(t, `{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`))
+	if epoch, _ := h.Cursor(); epoch != "e1" {
+		t.Fatalf("epoch %q, want e1 from the hello", epoch)
+	}
+
+	h.Restore("e2", 50, []feed.Event{
+		ev(t, `{"epoch":"e2","seq":40,"type":"hello","snapshot":true,"symbols":["A"]}`),
+		ev(t, `{"epoch":"e2","seq":48,"type":"bbo","sym":"A"}`),
+	})
+	if epoch, seq := h.Cursor(); epoch != "e2" || seq != 50 {
+		t.Fatalf("cursor after restore = %s %d", epoch, seq)
+	}
+	if _, bbo, err := h.Snapshot("A"); err != nil || string(bbo) != `{"epoch":"e2","seq":48,"type":"bbo","sym":"A"}` {
+		t.Fatalf("snapshot after restore: %s %v", bbo, err)
+	}
+	// Live events continue the restored seq without being treated as a gap.
+	for i := 51; i <= 56; i++ {
+		h.Publish(ev(t, fmt.Sprintf(`{"epoch":"e2","seq":%d,"type":"trade","sym":"A"}`, i)))
+	}
+	for _, tc := range []struct {
+		epoch string
+		seq   uint64
+		want  error
+	}{
+		{"e1", 55, ErrEpochMismatch},
+		{"e2", 57, ErrCursorAhead},
+		{"e2", 50, ErrCursorExpired}, // journal holds 53..56
+	} {
+		if _, err := h.SubscribeAfter(Filter{}, tc.epoch, tc.seq); !errors.Is(err, tc.want) || !errors.Is(err, ErrReplayUnavailable) {
+			t.Errorf("SubscribeAfter(%s, %d) = %v, want %v", tc.epoch, tc.seq, err, tc.want)
+		}
+	}
+	s, err := h.SubscribeAfter(Filter{}, "e2", 54)
+	if err != nil || len(drain(s)) != 2 {
+		t.Fatalf("in-journal replay: %v", err)
+	}
+
+	h.Restore("e3", 7, nil) // bridge was disconnected at the checkpoint
+	if st := h.Stats(); st.EngineReady {
+		t.Fatal("a checkpoint without hello must not report ready")
+	}
+}

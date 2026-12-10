@@ -7,6 +7,7 @@
 //	liquiflow -connect unix:/tmp/lf.sock
 //	liquiflow -engine ./engine/build/liquiflow-engine -- --rate 500   # spawn it
 //	liquiflow-engine ... | liquiflow -stdin
+//	liquiflow -kafka kafka:9092                 # read the lfbridge event log
 //
 // Arguments after "--" are passed to a spawned engine.
 package main
@@ -23,9 +24,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/history"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
+	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
 	"github.com/JayChoi1736/liquiflow/internal/server"
 )
 
@@ -35,6 +39,9 @@ func main() {
 		engine        = flag.String("engine", "./engine/build/liquiflow-engine", "path to the liquiflow-engine binary")
 		connect       = flag.String("connect", "", "connect to an engine started with --listen (host:port or unix:/path) instead of spawning one")
 		stdin         = flag.Bool("stdin", false, "read engine events from stdin instead of spawning the engine")
+		kafka         = flag.String("kafka", "", "comma-separated Kafka brokers: read the lfbridge event log instead of an engine, and serve old replay cursors from it")
+		kafkaTopic    = flag.String("kafka-topic", kafkalog.DefaultTopic, "event log topic")
+		kafkaCPTopic  = flag.String("kafka-checkpoint-topic", kafkalog.DefaultCheckpointTopic, "checkpoint topic")
 		queue         = flag.Int("queue", 8192, "per-subscriber queue length before it is dropped as slow")
 		journalEvents = flag.Int("journal-events", hub.DefaultJournalEvents, "maximum retained live events for replay")
 		journalMB     = flag.Int("journal-mb", hub.DefaultJournalBytes>>20, "maximum retained raw event MiB for replay")
@@ -52,8 +59,14 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
 
-	if *connect != "" && *stdin {
-		slog.Error("-connect and -stdin are mutually exclusive")
+	sources := 0
+	for _, set := range []bool{*connect != "", *stdin, *kafka != ""} {
+		if set {
+			sources++
+		}
+	}
+	if sources > 1 {
+		slog.Error("-connect, -stdin and -kafka are mutually exclusive")
 		os.Exit(2)
 	}
 
@@ -78,6 +91,11 @@ func main() {
 	if *origins != "" {
 		srv.OriginPatterns = strings.Split(*origins, ",")
 	}
+	var kafkaOpts []kgo.Opt
+	if *kafka != "" {
+		kafkaOpts = []kgo.Opt{kgo.SeedBrokers(strings.Split(*kafka, ",")...)}
+		srv.Archive = server.KafkaArchive{Archive: &kafkalog.Archive{Opts: kafkaOpts, Topic: *kafkaTopic}}
+	}
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -86,6 +104,14 @@ func main() {
 
 	feedDone := make(chan error, 1)
 	go func() {
+		if *kafka != "" {
+			src := &kafkalog.Source{
+				Opts: kafkaOpts, Topic: *kafkaTopic, CheckpointTopic: *kafkaCPTopic,
+				OnRestore: h.Restore, OnDisconnect: h.Reset,
+			}
+			feedDone <- src.Run(ctx, h.Publish)
+			return
+		}
 		if *connect != "" {
 			r := &feed.Remote{Addr: *connect, OnConnect: h.Reset, OnDisconnect: h.Reset}
 			feedDone <- r.Run(ctx, h.Publish)

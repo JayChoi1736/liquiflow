@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"log/slog"
 	"os"
@@ -21,13 +22,16 @@ import (
 
 	"github.com/JayChoi1736/liquiflow/internal/bridge"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
+	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
 )
 
 func main() {
 	var (
 		connect  = flag.String("connect", "", "engine address (host:port or unix:/path)")
 		brokers  = flag.String("brokers", "127.0.0.1:9092", "comma-separated Kafka seed brokers")
-		topic    = flag.String("topic", "md.events", "Kafka topic for engine events")
+		topic    = flag.String("topic", kafkalog.DefaultTopic, "Kafka topic for engine events (one partition)")
+		cpTopic  = flag.String("checkpoint-topic", kafkalog.DefaultCheckpointTopic, "compacted Kafka topic for gateway checkpoints")
+		cpEvery  = flag.Duration("checkpoint-interval", 10*time.Second, "how often to write a checkpoint")
 		logLevel = flag.String("log-level", "info", "debug, info, warn or error")
 	)
 	flag.Parse()
@@ -38,10 +42,10 @@ func main() {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
 
+	seeds := kgo.SeedBrokers(strings.Split(*brokers, ",")...)
 	client, err := kgo.NewClient(
-		kgo.SeedBrokers(strings.Split(*brokers, ",")...),
+		seeds,
 		kgo.DefaultProduceTopic(*topic),
-		kgo.AllowAutoTopicCreation(),
 		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
 	)
 	if err != nil {
@@ -53,23 +57,50 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Topics, and the latest epoch so new epochs sort after it.
+	var prevEpoch string
+	for backoff := 250 * time.Millisecond; ; backoff = min(backoff*2, 5*time.Second) {
+		err := kafkalog.EnsureTopics(ctx, client, *topic, *cpTopic)
+		if err == nil {
+			var cp kafkalog.Checkpoint
+			cp, _, err = kafkalog.LatestCheckpoint(ctx, []kgo.Opt{seeds}, *cpTopic, *topic)
+			prevEpoch = cp.Epoch
+		}
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			os.Exit(1)
+		}
+		slog.Warn("kafka not ready; retrying", "err", err, "in", backoff)
+		time.Sleep(backoff)
+	}
+
 	b := &bridge.Bridge{Producer: client}
 	go func() {
-		tick := time.NewTicker(30 * time.Second)
-		defer tick.Stop()
+		stats := time.NewTicker(30 * time.Second)
+		defer stats.Stop()
+		cps := time.NewTicker(*cpEvery)
+		defer cps.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-tick.C:
+			case <-stats.C:
 				produced, failed := b.Stats()
 				slog.Info("stats", "epoch", b.Epoch(), "produced", produced, "failed", failed)
+			case <-cps.C:
+				writeCheckpoint(client, b, *cpTopic, *topic)
 			}
 		}
 	}()
 
-	slog.Info("bridging", "engine", *connect, "brokers", *brokers, "topic", *topic)
-	r := &feed.Remote{Addr: *connect, OnConnect: b.NewEpoch}
+	slog.Info("bridging", "engine", *connect, "brokers", *brokers, "topic", *topic, "after_epoch", prevEpoch)
+	r := &feed.Remote{
+		Addr:         *connect,
+		OnConnect:    func() { b.NewEpoch(prevEpoch) },
+		OnDisconnect: b.Disconnect,
+	}
 	_ = r.Run(ctx, b.Emit)
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -77,6 +108,28 @@ func main() {
 	if err := client.Flush(flushCtx); err != nil {
 		slog.Warn("flush on shutdown incomplete", "err", err)
 	}
+	writeCheckpoint(client, b, *cpTopic, *topic)
+	if err := client.Flush(flushCtx); err != nil {
+		slog.Warn("checkpoint flush on shutdown incomplete", "err", err)
+	}
 	produced, failed := b.Stats()
 	slog.Info("stopped", "produced", produced, "failed", failed)
+}
+
+func writeCheckpoint(client *kgo.Client, b *bridge.Bridge, cpTopic, topic string) {
+	cp, ok := b.Checkpoint()
+	if !ok {
+		return
+	}
+	value, err := json.Marshal(cp)
+	if err != nil {
+		slog.Error("encode checkpoint", "err", err)
+		return
+	}
+	client.Produce(context.Background(), &kgo.Record{Topic: cpTopic, Key: kafkalog.Key(topic), Value: value},
+		func(_ *kgo.Record, err error) {
+			if err != nil {
+				slog.Warn("checkpoint write failed", "err", err)
+			}
+		})
 }
