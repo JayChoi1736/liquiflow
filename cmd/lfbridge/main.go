@@ -65,6 +65,12 @@ func main() {
 			var cp kafkalog.Checkpoint
 			cp, _, err = kafkalog.LatestCheckpoint(ctx, []kgo.Opt{seeds}, *cpTopic, *topic)
 			prevEpoch = cp.Epoch
+			// The log may hold a later epoch than the last checkpoint.
+			var last string
+			if err == nil {
+				last, err = kafkalog.LastEpoch(ctx, []kgo.Opt{seeds}, *topic)
+			}
+			prevEpoch = max(prevEpoch, last)
 		}
 		if err == nil {
 			break
@@ -101,7 +107,14 @@ func main() {
 		OnConnect:    func() { b.NewEpoch(prevEpoch) },
 		OnDisconnect: b.Disconnect,
 	}
-	_ = r.Run(ctx, b.Emit)
+	// A record Kafka finally rejected ends the connection: the reconnect
+	// starts a new epoch with a fresh engine snapshot.
+	for ctx.Err() == nil {
+		connCtx, cancel := context.WithCancel(ctx)
+		b.OnFailure(cancel)
+		_ = r.Run(connCtx, b.Emit)
+		cancel()
+	}
 
 	flushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -129,7 +142,9 @@ func writeCheckpoint(client *kgo.Client, b *bridge.Bridge, cpTopic, topic string
 	client.Produce(context.Background(), &kgo.Record{Topic: cpTopic, Key: kafkalog.Key(topic), Value: value},
 		func(_ *kgo.Record, err error) {
 			if err != nil {
-				slog.Warn("checkpoint write failed", "err", err)
+				slog.Warn("checkpoint write failed; retrying next interval", "err", err)
+				return
 			}
+			b.CheckpointWritten(cp.Offset)
 		})
 }

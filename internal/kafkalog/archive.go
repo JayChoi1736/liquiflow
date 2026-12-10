@@ -23,13 +23,28 @@ type Archive struct {
 	Topic string
 }
 
-// Reader returns events in log order.
+// Reader returns events in log order, from consecutive offsets.
 type Reader struct {
-	cl  *kgo.Client
-	buf []*kgo.Record
+	cl   *kgo.Client
+	buf  []*kgo.Record
+	next int64 // offset the next record must have
 }
 
-// Next returns the next event. It blocks until one is available or ctx ends.
+func newReader(opts []kgo.Opt, topic string, offset int64) (*Reader, error) {
+	cl, err := kgo.NewClient(append(opts,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {Partition: kgo.NewOffset().At(offset)}}),
+		// Never jump elsewhere if offset is (or becomes) out of range.
+		kgo.ConsumeResetOffset(kgo.NoResetOffset()),
+	)...)
+	if err != nil {
+		return nil, err
+	}
+	return &Reader{cl: cl, next: offset}, nil
+}
+
+// Next returns the next event. It blocks until one is available or ctx
+// ends, and returns ctx's error only in that case. Any other error (an
+// offset removed by retention, a malformed record) is final: stop reading.
 func (r *Reader) Next(ctx context.Context) (feed.Event, error) {
 	for len(r.buf) == 0 {
 		fetches := r.cl.PollFetches(ctx)
@@ -37,13 +52,21 @@ func (r *Reader) Next(ctx context.Context) (feed.Event, error) {
 			return feed.Event{}, err
 		}
 		if err := firstErr(fetches); err != nil {
-			return feed.Event{}, err
+			return feed.Event{}, fmt.Errorf("%w: %v", ErrNotRetained, err.Error())
 		}
 		r.buf = fetches.Records()
 	}
 	rec := r.buf[0]
 	r.buf = r.buf[1:]
-	return feed.Parse(rec.Value)
+	if rec.Offset != r.next {
+		return feed.Event{}, fmt.Errorf("%w: expected offset %d, got %d", ErrNotRetained, r.next, rec.Offset)
+	}
+	r.next++
+	ev, err := feed.Parse(rec.Value)
+	if err != nil {
+		return feed.Event{}, fmt.Errorf("event log offset %d: %v", rec.Offset, err.Error())
+	}
+	return ev, nil
 }
 
 // Close releases the reader.
@@ -93,22 +116,21 @@ func (a *Archive) Open(ctx context.Context, epoch string, after uint64) (*Reader
 	} else if prev.epoch != epoch {
 		return nil, ErrNotRetained // epoch unknown, or its start was deleted
 	}
-	cl, err := kgo.NewClient(append(a.Opts, kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
-		a.Topic: {Partition: kgo.NewOffset().At(lo)},
-	}))...)
-	if err != nil {
-		return nil, err
-	}
-	return &Reader{cl: cl}, nil
+	return newReader(a.Opts, a.Topic, lo)
 }
 
 // keyAt reads the record at offset. A fresh client per probe keeps reads
 // exact (no buffered fetch from an earlier position); a search costs about
 // log2(log size) probes and runs only for cursors the journal cannot serve.
 func (a *Archive) keyAt(ctx context.Context, offset int64) (key, error) {
-	cl, err := kgo.NewClient(append(a.Opts, kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{
-		a.Topic: {Partition: kgo.NewOffset().At(offset)},
-	}))...)
+	return keyAt(ctx, a.Opts, a.Topic, offset)
+}
+
+func keyAt(ctx context.Context, opts []kgo.Opt, topic string, offset int64) (key, error) {
+	cl, err := kgo.NewClient(append(opts,
+		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {Partition: kgo.NewOffset().At(offset)}}),
+		kgo.ConsumeResetOffset(kgo.NoResetOffset()),
+	)...)
 	if err != nil {
 		return key{}, err
 	}
@@ -122,8 +144,8 @@ func (a *Archive) keyAt(ctx context.Context, offset int64) (key, error) {
 			return key{}, err
 		}
 		for _, r := range fetches.Records() {
-			if r.Offset < offset {
-				continue
+			if r.Offset != offset {
+				return key{}, fmt.Errorf("%w: expected offset %d, got %d", ErrNotRetained, offset, r.Offset)
 			}
 			ev, err := feed.Parse(r.Value)
 			if err != nil {
@@ -142,4 +164,16 @@ func firstErr(fetches kgo.Fetches) error {
 		}
 	})
 	return err
+}
+
+// LastEpoch returns the epoch of the newest record in the events topic, ""
+// if it is empty. A restarted bridge issues epochs after it even if the
+// clock went backwards.
+func LastEpoch(ctx context.Context, opts []kgo.Opt, topic string) (string, error) {
+	start, end, err := bounds(ctx, opts, topic)
+	if err != nil || end <= start {
+		return "", err
+	}
+	k, err := keyAt(ctx, opts, topic, end-1)
+	return k.epoch, err
 }

@@ -175,3 +175,60 @@ func TestWSReplayFromArchiveEndsWithEpoch(t *testing.T) {
 		t.Fatalf("after epoch change: %s", msg)
 	}
 }
+
+// A gap in the archive (e.g. retention overtook the reader) ends the replay:
+// the client must not receive later events as if nothing was missed.
+func TestReplayFromArchiveStopsAtGap(t *testing.T) {
+	h := hub.NewWithJournal(64, 4, 1<<20)
+	arch := &memArchive{}
+	for seq := 1; seq <= 40; seq++ {
+		line := fmt.Sprintf(`{"epoch":"e1","seq":%d,"type":"trade","sym":"A"}`, seq)
+		if seq == 1 {
+			line = `{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`
+		}
+		e := logEvent(t, line)
+		h.Publish(e)
+		if seq != 10 {
+			arch.add(e)
+		}
+	}
+	srv := httptest.NewServer((&Server{Hub: h, Archive: arch}).Handler())
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + "/v1/replay?epoch=e1&after=5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var ids []string
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		if id, ok := strings.CutPrefix(sc.Text(), "id: "); ok {
+			ids = append(ids, id)
+		}
+	}
+	if fmt.Sprint(ids) != "[6 7 8 9]" {
+		t.Fatalf("ids %v, want [6 7 8 9] then the end of the stream", ids)
+	}
+}
+
+// A cursor from an epoch this gateway has not read yet waits for it rather
+// than failing with 409.
+func TestReplayWaitsForLaterEpoch(t *testing.T) {
+	h := hub.NewWithJournal(64, 16, 1<<20)
+	h.Publish(logEvent(t, `{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`))
+	s := &Server{Hub: h, Archive: &memArchive{}}
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		h.Publish(logEvent(t, `{"epoch":"e2","seq":1,"type":"hello","symbols":["A"]}`))
+		h.Publish(logEvent(t, `{"epoch":"e2","seq":2,"type":"trade","sym":"A"}`))
+	}()
+	rp, code := s.replayFrom(httptest.NewRequest("GET", "/v1/replay?epoch=e2&after=2", nil), hub.Filter{})
+	if code != 0 || rp.sub == nil {
+		t.Fatalf("status %d, want a live subscription", code)
+	}
+	rp.close(h)
+	// An older epoch is really gone: 409 at once.
+	if _, code := s.replayFrom(httptest.NewRequest("GET", "/v1/replay?epoch=e0&after=2", nil), hub.Filter{}); code != http.StatusConflict {
+		t.Fatalf("old epoch: %d, want 409", code)
+	}
+}

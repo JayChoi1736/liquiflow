@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -75,8 +76,12 @@ func TestBridgeProducesInOrderWithEpochs(t *testing.T) {
 	if !ok || cp.Epoch != second || cp.Offset != 4 || cp.Seq != 1 || len(cp.Events) != 2 {
 		t.Fatalf("checkpoint = %+v, %v", cp, ok)
 	}
+	if _, ok := b.Checkpoint(); !ok {
+		t.Fatal("an unacknowledged checkpoint must be offered again")
+	}
+	b.CheckpointWritten(cp.Offset)
 	if _, ok := b.Checkpoint(); ok {
-		t.Fatal("unchanged state must not produce a second checkpoint")
+		t.Fatal("a stored checkpoint must not be offered again")
 	}
 
 	consumer, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...), kgo.ConsumeTopics(topic),
@@ -108,5 +113,52 @@ func TestBridgeProducesInOrderWithEpochs(t *testing.T) {
 		if v.Epoch != want[i].epoch || v.Seq != want[i].seq || string(r.Key) != want[i].key {
 			t.Errorf("record %d = epoch %s seq %d key %q, want %+v", i, v.Epoch, v.Seq, r.Key, want[i])
 		}
+	}
+}
+
+// fakeProducer acknowledges records with consecutive offsets, failing the
+// ones whose seq is listed.
+type fakeProducer struct {
+	offset int64
+	fail   map[uint64]bool
+}
+
+func (p *fakeProducer) Produce(_ context.Context, r *kgo.Record, promise func(*kgo.Record, error)) {
+	ev := r.Context.Value(eventKey{}).(feed.Event)
+	if p.fail[ev.Seq] && ev.Type != feed.TypeDisconnect {
+		promise(r, errors.New("record lost"))
+		return
+	}
+	r.Offset = p.offset
+	p.offset++
+	promise(r, nil)
+}
+
+// After a lost record, later records of the epoch must not advance the
+// checkpoint, and the bridge asks for a reconnect (new epoch + snapshot).
+func TestLostRecordFreezesCheckpointAndReconnects(t *testing.T) {
+	p := &fakeProducer{fail: map[uint64]bool{3: true}}
+	b := &Bridge{Producer: p}
+	reconnects := 0
+	b.OnFailure(func() { reconnects++ })
+	b.NewEpoch("")
+	b.Emit(parse(t, `{"seq":1,"type":"hello","symbols":["A"]}`))
+	b.Emit(parse(t, `{"seq":2,"type":"bbo","sym":"A"}`))
+	b.Emit(parse(t, `{"seq":3,"type":"bbo","sym":"A"}`)) // lost
+	b.Emit(parse(t, `{"seq":4,"type":"trade","sym":"A"}`))
+	b.Emit(parse(t, `{"seq":5,"type":"trade","sym":"A"}`))
+	cp, ok := b.Checkpoint()
+	if !ok || cp.Seq != 2 || cp.Offset != 1 {
+		t.Fatalf("checkpoint after loss = %+v, want seq 2 at offset 1", cp)
+	}
+	if reconnects != 1 {
+		t.Fatalf("reconnects = %d, want 1", reconnects)
+	}
+	b.Disconnect() // the forced reconnect writes the marker...
+	b.NewEpoch("")
+	b.Emit(parse(t, `{"seq":5,"type":"hello","snapshot":true,"symbols":["A"]}`)) // ...and a new snapshot
+	b.Emit(parse(t, `{"seq":6,"type":"trade","sym":"A"}`))
+	if cp, _ := b.Checkpoint(); cp.Epoch != b.Epoch() || cp.Seq != 6 || len(cp.Events) != 1 {
+		t.Fatalf("checkpoint in the new epoch = %+v", cp)
 	}
 }

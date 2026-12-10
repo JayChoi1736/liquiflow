@@ -159,7 +159,9 @@ func (h *Hub) Reset() {
 
 // Restore replaces cached state with a checkpoint: hello and the latest
 // depth/bbo events, at epoch and seq. The journal starts empty, so cursors
-// before seq are served from the archive, not the hub.
+// before seq are served from the archive, not the hub. Subscribers that
+// connected while the hub was empty get the restored snapshot first, as if
+// they had subscribed now.
 func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -181,6 +183,42 @@ func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 			h.book(ev.Sym).bbo = ev.Raw
 		}
 	}
+	for sub := range h.subs {
+		for _, msg := range h.snapshotLocked(sub.filter) {
+			select {
+			case sub.c <- msg:
+			default:
+				h.dropped.Add(1)
+				h.removeLocked(sub, ErrSlowConsumer)
+			}
+			if _, ok := h.subs[sub]; !ok {
+				break
+			}
+		}
+	}
+}
+
+// snapshotLocked returns the cached state matching f: hello, then depth
+// and bbo per symbol in symbol order.
+func (h *Hub) snapshotLocked(f Filter) [][]byte {
+	var out [][]byte
+	if h.hello == nil {
+		return nil
+	}
+	out = append(out, h.hello)
+	for _, sym := range h.sortedSymbolsLocked() {
+		if len(f.Symbols) > 0 && !f.Symbols[sym] {
+			continue
+		}
+		b := h.books[sym]
+		if b.depth != nil && (len(f.Types) == 0 || f.Types[feed.TypeDepth]) {
+			out = append(out, b.depth)
+		}
+		if b.bbo != nil && (len(f.Types) == 0 || f.Types[feed.TypeBBO]) {
+			out = append(out, b.bbo)
+		}
+	}
+	return out
 }
 
 func (h *Hub) clearJournalLocked() {
@@ -219,6 +257,10 @@ func (h *Hub) Publish(ev feed.Event) {
 			h.epoch = newEpoch()
 		}
 		h.clearJournalLocked()
+		// A new epoch's snapshot follows its hello; books from an earlier
+		// epoch (e.g. after a bridge crash with no disconnect marker) must
+		// not survive it.
+		h.books = make(map[string]*snapshot)
 	} else if !ev.Snapshot && (ev.Seq <= h.seq || (h.seq != 0 && ev.Seq != h.seq+1)) {
 		h.clearJournalLocked()
 		h.epoch = newEpoch()
@@ -282,20 +324,8 @@ func (h *Hub) Subscribe(f Filter) *Subscriber {
 	c := make(chan []byte, h.queueLen+1+2*len(h.books))
 	s := &Subscriber{C: c, c: c, filter: f}
 
-	if h.hello != nil {
-		c <- h.hello
-	}
-	for _, sym := range h.sortedSymbolsLocked() {
-		if len(f.Symbols) > 0 && !f.Symbols[sym] {
-			continue
-		}
-		b := h.books[sym]
-		if b.depth != nil && (len(f.Types) == 0 || f.Types[feed.TypeDepth]) {
-			c <- b.depth
-		}
-		if b.bbo != nil && (len(f.Types) == 0 || f.Types[feed.TypeBBO]) {
-			c <- b.bbo
-		}
+	for _, msg := range h.snapshotLocked(f) {
+		c <- msg
 	}
 	h.subs[s] = struct{}{}
 	return s

@@ -42,9 +42,21 @@ type Bridge struct {
 	lastSeq          uint64
 	produced, failed atomic.Uint64
 
-	mu      sync.Mutex
-	state   *kafkalog.State // acknowledged events, for checkpoints
-	written int64           // offset of the last checkpoint written
+	mu          sync.Mutex
+	state       *kafkalog.State // acknowledged events, for checkpoints
+	written     int64           // events offset of the last checkpoint Kafka acknowledged
+	failedEpoch string          // epoch in which a record was lost
+	onFailure   func()
+}
+
+// OnFailure sets f to be called (once per epoch, from a Kafka client
+// goroutine) when a record could not be written. The caller must then
+// reconnect to the engine: the new epoch and its snapshot replace the
+// state that the lost record leaves incomplete.
+func (b *Bridge) OnFailure(f func()) {
+	b.mu.Lock()
+	b.onFailure = f
+	b.mu.Unlock()
 }
 
 type eventKey struct{}
@@ -107,35 +119,54 @@ func (b *Bridge) Disconnect() {
 }
 
 func (b *Bridge) done(r *kgo.Record, err error) {
+	ev, _ := r.Context.Value(eventKey{}).(feed.Event)
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if err != nil {
 		if n := b.failed.Add(1); n == 1 || n%1000 == 0 {
 			slog.Error("kafka produce failed", "err", err, "failed_total", n)
+		}
+		if ev.Epoch != "" && ev.Epoch != b.failedEpoch {
+			b.failedEpoch = ev.Epoch
+			slog.Error("event lost from the log; reconnecting to the engine for a new epoch", "epoch", ev.Epoch, "seq", ev.Seq)
+			if b.onFailure != nil {
+				b.onFailure()
+			}
 		}
 		return
 	}
 	b.produced.Add(1)
 	// Promises for one partition run in produce order, so the state
-	// follows the log.
-	if ev, ok := r.Context.Value(eventKey{}).(feed.Event); ok {
-		b.mu.Lock()
-		if b.state == nil {
-			b.state, b.written = kafkalog.NewState(), -1
-		}
-		b.state.Apply(ev, r.Offset)
-		b.mu.Unlock()
+	// follows the log. After a loss the epoch's state would be incomplete:
+	// it stops advancing (checkpoints stay at the last complete point)
+	// until the epoch's disconnect marker clears it.
+	if ev.Type == "" || (ev.Epoch == b.failedEpoch && ev.Type != feed.TypeDisconnect) {
+		return
 	}
+	if b.state == nil {
+		b.state, b.written = kafkalog.NewState(), -1
+	}
+	b.state.Apply(ev, r.Offset)
 }
 
 // Checkpoint returns the state as of the last acknowledged event, and false
-// if nothing was acknowledged since the previous call that returned true.
+// if a checkpoint at that offset is already stored (see CheckpointWritten).
 func (b *Bridge) Checkpoint() (kafkalog.Checkpoint, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.state == nil || b.state.Offset() == b.written {
+	if b.state == nil || b.state.Offset() <= b.written {
 		return kafkalog.Checkpoint{}, false
 	}
-	b.written = b.state.Offset()
 	return b.state.Checkpoint(), true
+}
+
+// CheckpointWritten records that Kafka acknowledged the checkpoint at
+// offset. Until then, Checkpoint keeps returning it, so a failed write is
+// retried on the next interval.
+func (b *Bridge) CheckpointWritten(offset int64) {
+	b.mu.Lock()
+	b.written = max(b.written, offset)
+	b.mu.Unlock()
 }
 
 // Stats returns records acknowledged by Kafka and records that failed.

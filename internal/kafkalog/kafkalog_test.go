@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 
@@ -218,5 +220,65 @@ func TestArchiveOpen(t *testing.T) {
 		if _, err := a.Open(ctx, tc.epoch, tc.after); !errors.Is(err, kafkalog.ErrNotRetained) {
 			t.Errorf("Open(%s, %d) err = %v, want ErrNotRetained", tc.epoch, tc.after, err)
 		}
+	}
+}
+
+func deleteBefore(t *testing.T, ctx context.Context, opts []kgo.Opt, offset int64) {
+	t.Helper()
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	var os kadm.Offsets
+	os.Add(kadm.Offset{Topic: kafkalog.DefaultTopic, Partition: 0, At: offset})
+	res, err := kadm.NewClient(cl).DeleteRecords(ctx, os)
+	if err == nil {
+		err = res.Error()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// If retention removed the events right after the checkpoint, the gateway
+// must not restore it (its state would miss those events) and stays unready.
+func TestSourceRefusesCheckpointBeforeRetainedLog(t *testing.T) {
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	deleteBefore(t, ctx, fx.opts, 15) // the checkpoint is at offset 11
+	var restored, emitted atomic.Int32
+	src := &kafkalog.Source{
+		Opts: fx.opts, Topic: kafkalog.DefaultTopic, CheckpointTopic: kafkalog.DefaultCheckpointTopic,
+		OnRestore:     func(string, uint64, []feed.Event) { restored.Add(1) },
+		RetryInterval: 20 * time.Millisecond,
+	}
+	runCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer stop()
+	_ = src.Run(runCtx, func(feed.Event) { emitted.Add(1) })
+	if restored.Load() != 0 || emitted.Load() != 0 {
+		t.Fatalf("restored %d times, emitted %d events from a broken log", restored.Load(), emitted.Load())
+	}
+}
+
+func TestLastEpoch(t *testing.T) {
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if got, err := kafkalog.LastEpoch(ctx, fx.opts, kafkalog.DefaultTopic); err != nil || got != fx.epoch2 {
+		t.Fatalf("LastEpoch = %q, %v; want %q", got, err, fx.epoch2)
+	}
+}
+
+// A reader whose next offset was deleted fails instead of jumping ahead.
+func TestReaderFailsOnDeletedOffsets(t *testing.T) {
+	fx := newFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	a := &kafkalog.Archive{Opts: fx.opts, Topic: kafkalog.DefaultTopic}
+	deleteBefore(t, ctx, fx.opts, 15)
+	if _, err := a.Open(ctx, fx.epoch1, 12); !errors.Is(err, kafkalog.ErrNotRetained) {
+		t.Fatalf("Open after deletion: %v, want ErrNotRetained", err)
 	}
 }

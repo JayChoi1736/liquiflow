@@ -79,10 +79,11 @@ func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 	deadline := time.Now().Add(cursorWait)
 	for {
 		sub, err := s.Hub.SubscribeAfter(f, epoch, seq)
+		behind := s.Archive != nil && s.behind(err, epoch)
 		switch {
 		case err == nil:
 			return &replay{sub: sub}, 0
-		case s.Archive != nil && errors.Is(err, hub.ErrCursorAhead) && time.Now().Before(deadline):
+		case behind && time.Now().Before(deadline):
 			// Another gateway is further along the same log; let this one catch up.
 			select {
 			case <-r.Context().Done():
@@ -90,6 +91,17 @@ func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 			case <-time.After(20 * time.Millisecond):
 			}
 			continue
+		case behind:
+			// Still behind: 503 (retry) if the log holds the cursor, else 409.
+			rd, err := s.Archive.Open(r.Context(), epoch, seq)
+			if err != nil {
+				if errors.Is(err, kafkalog.ErrNotRetained) {
+					return nil, http.StatusConflict
+				}
+				return nil, http.StatusServiceUnavailable
+			}
+			rd.Close()
+			return nil, http.StatusServiceUnavailable
 		case s.Archive != nil && errors.Is(err, hub.ErrCursorExpired):
 			select {
 			case s.archiveSlots() <- struct{}{}:
@@ -111,6 +123,21 @@ func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 	}
 }
 
+// behind reports whether a SubscribeAfter failure may only mean that this
+// gateway has not yet read as far as the cursor: the cursor is ahead in the
+// current epoch, or from a later epoch (log epochs sort by time), or the hub
+// has no state yet (starting, or between epochs).
+func (s *Server) behind(err error, epoch string) bool {
+	if errors.Is(err, hub.ErrCursorAhead) {
+		return true
+	}
+	if !errors.Is(err, hub.ErrEpochMismatch) {
+		return false
+	}
+	current, _ := s.Hub.Cursor()
+	return current == "" || current < epoch
+}
+
 func (s *Server) archiveSlots() chan struct{} {
 	s.archiveOnce.Do(func() { s.archiveSem = make(chan struct{}, maxArchiveReplays) })
 	return s.archiveSem
@@ -127,7 +154,10 @@ func (r slotReader) Close() {
 	<-r.slots
 }
 
-var errEpochEnded = errors.New("epoch ended")
+var (
+	errEpochEnded = errors.New("epoch ended")
+	errLogGap     = errors.New("event log replay skipped events")
+)
 
 // catchUp sends logged events after rp's cursor until the hub's journal
 // covers the position, then returns a live subscription that continues
@@ -157,18 +187,27 @@ func (s *Server) catchUp(ctx context.Context, rp *replay, f hub.Filter, send fun
 		for i := 0; i < 1024; i++ {
 			ev, err := rp.reader.Next(bctx)
 			if err != nil {
+				cancel()
 				if ctx.Err() != nil {
-					cancel()
 					return ctx.Err()
 				}
-				break // idle: retry the hub
+				if errors.Is(err, context.DeadlineExceeded) && bctx.Err() != nil {
+					break // idle reader: retry the hub
+				}
+				return err // retention gap or malformed record: never skip silently
 			}
 			if ev.Epoch != rp.epoch || ev.Type == feed.TypeDisconnect || ev.Type == feed.TypeHello {
 				cancel()
 				return errEpochEnded
 			}
-			if ev.Snapshot || ev.Seq <= last {
+			if ev.Snapshot {
 				continue
+			}
+			// Check continuity on the unfiltered log, before the filter.
+			if ev.Seq != last+1 {
+				cancel()
+				slog.Warn("event log replay gap", "epoch", rp.epoch, "expected_seq", last+1, "seq", ev.Seq)
+				return errLogGap
 			}
 			last = ev.Seq
 			if f.Match(&ev) {

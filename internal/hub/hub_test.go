@@ -3,6 +3,7 @@ package hub
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
@@ -321,5 +322,33 @@ func TestEpochFromLogAndRestore(t *testing.T) {
 	h.Restore("e3", 7, nil) // bridge was disconnected at the checkpoint
 	if st := h.Stats(); st.EngineReady {
 		t.Fatal("a checkpoint without hello must not report ready")
+	}
+}
+
+// A subscriber that connected before the checkpoint was restored gets the
+// restored snapshot before any live event.
+func TestRestoreSendsSnapshotToEarlySubscribers(t *testing.T) {
+	h := NewWithJournal(8, 4, 1<<20)
+	s := h.Subscribe(Filter{})
+	h.Restore("e1", 2, []feed.Event{
+		ev(t, `{"epoch":"e1","seq":1,"type":"hello","snapshot":true,"symbols":["A"]}`),
+		ev(t, `{"epoch":"e1","seq":2,"type":"depth","sym":"A"}`),
+	})
+	h.Publish(ev(t, `{"epoch":"e1","seq":3,"type":"trade","sym":"A"}`))
+	got := drain(s)
+	if len(got) != 3 || !strings.Contains(got[0], "hello") || !strings.Contains(got[1], "depth") || !strings.Contains(got[2], "trade") {
+		t.Fatalf("subscriber got %v, want hello, depth, trade", got)
+	}
+}
+
+// A new epoch's hello drops books from the previous epoch, even without a
+// disconnect marker in between (the bridge crashed).
+func TestHelloDropsOldEpochBooks(t *testing.T) {
+	h := New(8)
+	h.Publish(ev(t, `{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`))
+	h.Publish(ev(t, `{"epoch":"e1","seq":2,"type":"depth","sym":"A"}`))
+	h.Publish(ev(t, `{"epoch":"e2","seq":1,"type":"hello","snapshot":true,"symbols":["B"]}`))
+	if depth, _, err := h.Snapshot("A"); err == nil && depth != nil {
+		t.Fatalf("A still served from the old epoch: %s", depth)
 	}
 }
