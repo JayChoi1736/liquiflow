@@ -40,8 +40,8 @@ test: engine
 	  | grep -c '"event":"cancel_reject"' | grep -qx 0 \
 	  && echo "engine: ok (no cancel_reject)"
 
-isolation-test: engine
-	ENGINE_BIN=$(ENGINE_BIN) bash scripts/isolation.sh
+isolation-test: engine gateway
+	ENGINE_BIN=$(ENGINE_BIN) scripts/isolation.sh
 
 # Throughput / latency table (see README "성능").
 bench: all

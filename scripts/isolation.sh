@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end Unix-socket isolation check using the production engine and lfbench.
-# Requires a built engine (or ENGINE_BIN=...), Go, and a writable TMPDIR.
+# Requires a built engine and lfbench (make engine gateway, or ENGINE_BIN=/LFBENCH_BIN=)
+# and a writable TMPDIR.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 engine=${ENGINE_BIN:-engine/build/liquiflow-engine}
+lfbench=${LFBENCH_BIN:-bin/lfbench}
 rate=${RATE:-20000}
 backlog=${BACKLOG_MB:-1}
 hold=${HOLD:-4s}
@@ -25,10 +27,11 @@ for _ in {1..100}; do
 done
 [[ -S "$socket" ]] || { echo 'engine socket not ready' >&2; exit 1; }
 echo "engine: unix socket, rate=$rate actions/s, backlog=$backlog MiB, hold=$hold, timeout=$timeout"
-if ! go run ./cmd/lfbench -engine "unix:$socket" -isolation -hold "$hold" -timeout "$timeout"; then
+if ! "$lfbench" -engine "unix:$socket" -isolation -hold "$hold" -timeout "$timeout"; then
   cat "$tmp/engine.stderr"
   exit 1
 fi
+# Must match SocketPublisher::write in engine/src/output.cpp.
 drops=$(grep -c 'disconnected: slow consumer (backlog limit exceeded)' "$tmp/engine.stderr" || true)
 if [[ "$drops" != 1 ]]; then
   cat "$tmp/engine.stderr"

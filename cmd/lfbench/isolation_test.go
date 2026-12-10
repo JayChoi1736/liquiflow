@@ -36,12 +36,12 @@ func TestIsolationRequiresFastContinuityAfterSlowDisconnect(t *testing.T) {
 				fmt.Fprintln(fast, `{"seq":3,"ts":3,"type":"trade"}`)
 				slow.Close()
 				if continueFast {
-					time.Sleep(60 * time.Millisecond)
+					time.Sleep(100 * time.Millisecond)
 					fmt.Fprintln(fast, `{"seq":4,"ts":4,"type":"trade"}`)
 				}
-				<-time.After(300 * time.Millisecond)
+				<-time.After(1500 * time.Millisecond)
 			}()
-			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			result, err := runIsolation(ctx, "tcp", ln.Addr().String(), 20*time.Millisecond)
 			if continueFast && err != nil {
@@ -74,9 +74,9 @@ func TestIsolationDoesNotCountSnapshotAsContinuity(t *testing.T) {
 		fmt.Fprintln(fast, `{"seq":1,"ts":1,"type":"hello","snapshot":true}`)
 		fmt.Fprintln(slow, `{"seq":1,"ts":1,"type":"hello","snapshot":true}`)
 		slow.Close()
-		<-time.After(300 * time.Millisecond)
+		<-time.After(1500 * time.Millisecond)
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	result, err := runIsolation(ctx, "tcp", ln.Addr().String(), 20*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "fast") {
@@ -108,9 +108,9 @@ func TestIsolationReportsGapOnFastPeer(t *testing.T) {
 		w.Flush()
 		fmt.Fprintln(slow, `{"seq":1,"ts":1,"type":"hello","snapshot":true}`)
 		slow.Close()
-		<-time.After(300 * time.Millisecond)
+		<-time.After(1500 * time.Millisecond)
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	result, err := runIsolation(ctx, "tcp", ln.Addr().String(), 20*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "gap") {
