@@ -178,6 +178,7 @@ void SocketPublisher::write(const std::string& line) {
     if (c.dead) continue;
     if (c.pending() + line.size() > max_pending_) {
       c.dead = true;
+      // scripts/isolation.sh greps for this text; keep them in sync.
       c.why = "slow consumer (backlog limit exceeded)";
       continue;
     }

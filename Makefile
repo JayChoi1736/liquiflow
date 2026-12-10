@@ -5,7 +5,7 @@ ENGINE_ARGS  ?= --rate 500
 ENGINE_ADDR  ?= 127.0.0.1:9100
 HTTP_ADDR    ?= :8080
 
-.PHONY: all submodules engine gateway run run-engine run-gateway test bench clean
+.PHONY: all submodules engine gateway run run-engine run-gateway test bench isolation-test clean
 
 all: engine gateway
 
@@ -43,6 +43,9 @@ test: engine
 	$(ENGINE_BIN) --rate 0 --max-actions 100000 --seed 1 \
 	  | grep -c '"event":"cancel_reject"' | grep -qx 0 \
 	  && echo "engine: ok (no cancel_reject)"
+
+isolation-test: engine gateway
+	ENGINE_BIN=$(ENGINE_BIN) scripts/isolation.sh
 
 # Throughput / latency table (see README "성능").
 bench: all
