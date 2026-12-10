@@ -60,6 +60,8 @@ NDJSON, one event per line. Prices are integer ticks. The demo viewer displays t
 
 **Snapshot, then increments.** When you connect, you get `hello` and then the current `depth` and `bbo` for each symbol. These snapshot events are marked `"snapshot":true` and reuse the current `seq`. Live events follow from `seq+1` with no gaps. When you receive `hello`, reset your state; `seq` may restart after an engine restart.
 
+Subscription `symbols` must match names announced by the engine's current `hello` (check `/v1/symbols`); `--symbols` can change this list. `types` accepts comma-separated `hello`, `order`, `trade`, `bbo`, and `depth`. `hello` is always delivered regardless of the type filter. An omitted or empty filter means all symbols/types. Unknown symbols or types, empty list items and repeated parameters get a JSON HTTP 400 before SSE starts or the WebSocket upgrades. While the engine is not connected (before its first `hello`, or after a disconnect) symbols cannot be checked, so the subscription is accepted and waits for the engine.
+
 ## Gateway API
 
 | Endpoint | |
