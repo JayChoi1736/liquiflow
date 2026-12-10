@@ -22,7 +22,7 @@ The goal is a commercial-grade market data service: real domestic (KRX) and inte
 
 ## Quick start
 
-Requires CMake ≥ 3.16, a C++17 compiler and Go ≥ 1.25.
+Requires CMake ≥ 3.16, a C++17 compiler and Go ≥ 1.25. `make test` also needs Python 3.
 
 ```sh
 git clone --recursive https://github.com/JayChoi1736/liquiflow.git && cd liquiflow
@@ -44,7 +44,7 @@ bin/liquiflow -connect unix:/run/liquiflow.sock
 make run                                                          # gateway spawns the engine (dev)
 ```
 
-The engine port has no authentication. It binds to `127.0.0.1` by default; keep it on a private network.
+The engine TCP port has **no authentication or encryption**. `--listen` accepts loopback addresses (`127.0.0.0/8`, `::1`) and Unix sockets; any other host, including `0.0.0.0`, `[::]` and `::ffff:127.0.0.1`, is refused unless you also pass `--allow-external-bind`. That flag is not a security control: use it only on a restricted private network or behind an authenticated tunnel.
 
 ## Events
 

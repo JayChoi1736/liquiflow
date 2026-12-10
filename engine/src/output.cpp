@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 
@@ -46,6 +47,18 @@ constexpr int kSendFlags = MSG_NOSIGNAL;
 constexpr int kSendFlags = 0;
 #endif
 
+bool is_loopback(const sockaddr* addr) {
+  if (addr->sa_family == AF_INET) {
+    auto* in = reinterpret_cast<const sockaddr_in*>(addr);
+    return (ntohl(in->sin_addr.s_addr) >> 24) == 127;
+  }
+  if (addr->sa_family == AF_INET6) {
+    auto* in = reinterpret_cast<const sockaddr_in6*>(addr);
+    return IN6_IS_ADDR_LOOPBACK(&in->sin6_addr);
+  }
+  return false;  // Unknown address families must never bypass the gate.
+}
+
 std::string peer_name(const sockaddr_storage& ss) {
   char host[INET6_ADDRSTRLEN] = "?";
   int port = 0;
@@ -65,6 +78,11 @@ std::string peer_name(const sockaddr_storage& ss) {
 
 }  // namespace
 
+bool bind_address_permitted(const sockaddr* addr, bool allow_external_bind) {
+  if (addr->sa_family != AF_INET && addr->sa_family != AF_INET6) return false;
+  return is_loopback(addr) || allow_external_bind;
+}
+
 // ------------------------------------------------------------ StdioOutput
 
 void StdioOutput::wait_until(SteadyTime deadline) {
@@ -74,7 +92,8 @@ void StdioOutput::wait_until(SteadyTime deadline) {
 
 // -------------------------------------------------------- SocketPublisher
 
-SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending)
+SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending,
+                                 bool allow_external_bind)
     : addr_(addr), max_pending_(max_pending) {
   if (addr.rfind("unix:", 0) == 0) {
     unix_path_ = addr.substr(5);
@@ -110,6 +129,23 @@ SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending)
     if (rc != 0) {
       throw std::runtime_error("resolve " + addr + ": " + gai_strerror(rc));
     }
+    std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> resolved(res, ::freeaddrinfo);
+    bool external = false;
+    // Validate *all* resolution candidates before trying any bind. A hostname
+    // with mixed local/nonlocal answers must not silently select a local one.
+    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+      if (!bind_address_permitted(ai->ai_addr, allow_external_bind)) {
+        throw std::runtime_error("refusing non-loopback bind " + addr +
+            ": engine TCP port has no authentication or encryption; "
+            "pass --allow-external-bind only on a restricted private network "
+            "or behind an authenticated tunnel");
+      }
+      if (!is_loopback(ai->ai_addr)) external = true;
+    }
+    if (external) {
+      std::fprintf(stderr, "liquiflow-engine: WARNING: non-loopback bind %s; "
+                   "engine TCP port has no authentication or encryption\n", addr.c_str());
+    }
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
       int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
       if (fd < 0) continue;
@@ -121,7 +157,7 @@ SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending)
       }
       ::close(fd);
     }
-    ::freeaddrinfo(res);
+
     if (listen_fd_ < 0) fail("bind " + addr);
   }
   if (::listen(listen_fd_, 64) < 0) fail("listen " + addr);

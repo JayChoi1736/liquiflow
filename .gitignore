@@ -36,4 +36,7 @@ go.work.sum
 # liquiflow build outputs
 /bin/
 /engine/build/
+/engine/build-*/
+/engine/.cache/
+__pycache__/
 .playwright-mcp/
