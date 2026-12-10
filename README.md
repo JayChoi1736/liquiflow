@@ -4,7 +4,7 @@ A platform for processing and distributing real-time market data at high volume 
 
 A matching engine generates order, trade and book events. liquiflow streams them to many consumers in order, without gaps, and as fast as possible.
 
-The goal is a commercial-grade market data service: real domestic (KRX) and international equity feeds, persistent storage and caching, binary delivery, and capacity for a large number of concurrent users. The core pipeline below is working today; the rest is planned in the [roadmap](#roadmap).
+The goal is a commercial-grade market data platform: real domestic (KRX, Nextrade) and international feeds, history and analytics, binary delivery, and capacity for a large number of concurrent users. The core pipeline below is working today; the rest is planned in the [roadmap](#roadmap).
 
 ```
 ┌──────────────────────────┐   NDJSON over    ┌──────────────────────┐
@@ -109,69 +109,115 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 
 | Area | Today | Target |
 |---|---|---|
-| Data sources | Simulated order flow into a matching engine | Real-time KRX and US/global equity feeds through pluggable adapters |
-| Delivery | JSON over WebSocket / SSE | JSON plus binary (Protobuf / SBE), compression, client SDKs |
-| Storage | In-memory latest snapshot only | Tick and candle history in a time-series DB, durable event log with replay |
+| Data sources | Simulated order flow into a matching engine (demo symbols) | Real-time KRX, Nextrade, US and other markets through pluggable adapters; equities, derivatives, indices, FX |
+| Data types | Orders, trades, BBO, top-10 depth | Full depth and order-by-order, auctions, market status, reference, corporate and derived data |
+| Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
+| Storage | Latest snapshot in memory, plus a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`) that is lost on restart | Durable event log, tick and candle history in a time-series DB, point-in-time datasets |
+| Recovery | Fresh snapshot on reconnect; short-gap replay from the same gateway while its engine connection lasts | Resume from any gateway across restarts; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
-| Users | Anonymous, single region | Auth, entitlements, rate limits, metering, many concurrent connections across regions |
-| Operations | Logs and `/healthz` | Metrics, tracing, alerting, SLOs |
+| Users | Anonymous, single region | Auth, entitlements, plans, rate limits, metering, many concurrent connections across regions |
+| Operations | Logs, `/healthz`, `lfbench` throughput / latency / concurrent-subscriber probes, slow-consumer isolation check | Metrics, tracing, alerting, SLOs, data-quality monitoring, status page |
 
 ### Target architecture
 
 ```
- sources                    core                          storage / cache             edge                     clients
-┌──────────────┐     ┌──────────────────────┐        ┌──────────────────────┐   ┌────────────────────┐
-│ KRX adapter  │──┐  │ normalizer           │        │ event log            │   │ gateway × N        │──► Web / mobile
-│ US adapter   │──┼─►│  instrument master   │──┬────►│ (Kafka / JetStream)  │──►│  auth, entitlements│──► Trading systems
-│ vendor APIs  │──┤  │  sequencing, ts      │  │     │ time-series DB       │   │  JSON / binary     │──► SDKs (TS, Py, Go)
-│ engine (sim) │──┘  │  book building       │  ├────►│ (ticks, candles)     │   │  conflation        │
-└──────────────┘     └──────────────────────┘  │     │ PostgreSQL (meta)    │   └────────────────────┘
-                                               └────►│ Redis (hot cache)    │──► REST history API
-                                                     └──────────────────────┘
+ sources                core                     storage / cache          services                 edge                    clients
+┌──────────────┐   ┌──────────────────┐     ┌────────────────────┐   ┌──────────────────┐   ┌───────────────────┐
+│ KRX / NXT    │─┐ │ normalizer       │     │ event log          │   │ candles, VWAP    │   │ gateway × N       │──► Web terminal / mobile
+│ US / global  │─┼►│  instrument map  │──┬─►│ (Kafka/JetStream)  │──►│ indicators       │──►│  auth, entitle.   │──► Trading / risk systems
+│ vendor APIs  │─┤ │  sequencing, ts  │  │  │ time-series DB     │   │ rankings, screens│   │  JSON / binary    │──► SDKs, Excel, notebooks
+│ news / DART  │─┤ │  book building   │  ├─►│ PostgreSQL (ref)   │   │ alerts, webhooks │   │  conflation, delay│──► FIX / gRPC
+│ engine (sim) │─┘ │  quality checks  │  │  │ Redis (hot cache)  │   └──────────────────┘   └───────────────────┘
+└──────────────┘   └──────────────────┘  └─►│ object store (S3)  │──► history API, bulk files, replay
+                                            └────────────────────┘
 ```
 
-### Phase 1: Persistence and caching
+### Feature catalog
 
-- **Durable event log** (Kafka or NATS JetStream): every normalized event is written once and can be replayed. Consumers can resume from a given `seq` instead of re-snapshotting.
-- **Time-series store** (TimescaleDB or ClickHouse): trades, quotes and order book snapshots, plus OHLCV candles aggregated at several intervals (1s, 1m, 1h, 1d).
-- **Relational store** (PostgreSQL): instruments, exchanges, trading calendars, users, API keys and entitlements.
-- **Hot cache** (Redis): latest snapshot per symbol, recent candles and reference data, shared by all gateways so new gateways start warm.
-- **History API**: REST endpoints for candles, trades and snapshots at a point in time.
+Each item is tagged with the phase that delivers it (see [phases](#phases)).
 
-### Phase 2: Binary delivery and SDKs
+**Market coverage**
+- Korea: KOSPI, KOSDAQ and KONEX equities, ETFs / ETNs, ELWs; KRX and Nextrade (NXT) quotes side by side with a consolidated best bid and offer. `P4`
+- Korean derivatives: KOSPI 200 futures and options, single-stock futures and options. `P4`
+- US: consolidated (SIP) and exchange direct feeds or a vendor API, plus OPRA options. `P4`
+- Other equity markets (Japan, Hong Kong, Europe) as further adapters. `P6`
+- Indices (domestic, sector and global), ETF iNAV, FX rates, commodities and crypto. `P4`–`P6`
 
-- **Binary encodings**: Protobuf for broad compatibility, SBE for the lowest latency. Clients choose an encoding through the WebSocket subprotocol; JSON stays available.
-- **Compression and batching**: per-message deflate and batching several events into one frame.
-- **Client SDKs** for TypeScript, Python and Go. They handle reconnects, snapshot plus increment, gap detection and decoding.
-- **Versioned schemas** so producers and consumers can evolve independently.
+**Market microstructure**
+- L1 quotes, full depth (L2) and order-by-order (L3) where the venue publishes it; selectable depth per subscription. `P2`
+- Time and sales with trade conditions: regular, block, odd-lot, after-hours, cancels and corrections. `P4`
+- Auctions: indicative price and volume during opening and closing auctions, US imbalance messages. `P4`
+- Market status: session phases, trading halts, volatility interruptions (VI), circuit breakers, sidecars, daily price limits, short-sale restrictions, investment warning designations. `P4`
+- Extended hours: KRX pre-market and after-hours sessions, NXT pre- and after-market, US pre- and post-market. `P4`
 
-### Phase 3: Large-scale users
+**Korean market data**
+- Trading by investor type (individual, foreign, institutional), foreign ownership and limits. `P4`
+- Program trading, short-selling volume and balances, securities lending, margin balances. `P4`
+- Disclosures (DART) linked to instruments, with real-time push. `P5`
 
-- **Authentication**: API keys for servers, JWT/OAuth for end users.
-- **Entitlements**: access per exchange, per data type (trades, L1, L2) and per delay (real-time or delayed), as exchange licenses require.
-- **Limits and fairness**: per-user connection, subscription and message rate limits.
-- **Conflation**: slow clients get the latest state at a lower rate instead of being disconnected (best for UI clients).
-- **Fan-out at scale**: per-symbol subscription index, shared encoding across subscribers, gateways spread across regions behind a load balancer.
-- **Usage metering** for billing and license reporting.
+**Derived data and analytics**
+- Candles from tick to month, adjusted and unadjusted for corporate actions. `P1`
+- Session statistics: VWAP, TWAP, cumulative volume and value, turnover, change from previous close, 52-week high and low. `P1`
+- Server-side indicators (moving averages, RSI, MACD, Bollinger bands) streamed with the candles. `P5`
+- Rankings and screeners: top gainers and losers, volume and value leaders, new highs, unusual volume, plus user-defined condition searches with streaming results. `P5`
+- Market breadth, sector and theme heatmaps, fund flows by sector. `P5`
+- Order book analytics: spread, imbalance, depth-weighted mid price. `P5`
+- Options analytics: greeks, implied volatility surfaces, put/call ratios. `P5`
 
-### Phase 4: Real market data (domestic and international)
+**Reference and fundamental data**
+- Instrument master: one ID across ISIN, KRX short codes, local tickers, FIGI and MIC; listings, delistings, ticker changes and mergers over time. `P4`
+- Market rules: tick size tables, lot sizes, price limits, trading calendars, holidays and time zones per market. `P4`
+- Corporate actions: splits, dividends, rights issues, spin-offs, with adjustment factors. `P4`
+- Fundamentals: financial statements, valuation ratios, consensus estimates (licensed vendor). `P5`
+- News from licensed providers and filings (DART, SEC EDGAR), tagged by instrument. `P5`
 
-- **Feed adapters** that turn each source's protocol into the common event model:
-  - **Korea**: KRX equities and derivatives (KOSPI, KOSDAQ), received through a licensed data provider.
-  - **US**: consolidated feeds (SIP) and exchange direct feeds, or a market data vendor's API.
-  - **Other markets** added as further adapters.
-- **Instrument master**: one ID per instrument across ISIN, local tickers and exchange codes (MIC), with currency, tick size tables and lot sizes.
-- **Market rules**: trading sessions, holidays, time zones, auctions, trading halts and price limits per market.
-- **Corporate actions**: splits and dividends applied to historical data.
-- **Feed resilience**: redundant feed lines with arbitration, gap recovery from the provider, and automatic failover.
-- **Licensing and compliance**: redistributing exchange data requires agreements with each exchange or vendor. Usage reporting, delayed-data rules and display vs. non-display terms are enforced through the entitlement system.
+**Delivery and access**
+- Streaming over WebSocket, SSE and gRPC; JSON, Protobuf and SBE encodings; compression and batching. `P2`
+- FIX / FAST market data sessions for institutional clients. `P6`
+- Wildcard subscriptions by market, sector or index constituents. `P2`
+- Conflation tiers: tick-by-tick, throttled (for example 250 ms) for UIs, delayed (15 or 20 minutes) for free use, end of day. `P2`
+- Alerts and webhooks: price crosses, percentage moves, volume spikes, VI triggers, new disclosures; mobile push. `P5`
+- Server-side watchlists and portfolios synced across devices. `P5`
+- History API (REST) for candles, trades, quotes and snapshots at a point in time. `P1`
+- Bulk downloads (CSV, Parquet) to object storage. `P6`
+- Historical replay through the live API, at original or accelerated speed. `P6`
+- Client SDKs (TypeScript, Python, Go, Java), spreadsheet add-ins and notebook (pandas) integration. `P2`, `P6`
 
-### Phase 5: Production operations
+**Applications**
+- Web terminal: interactive charts, order book ladder, depth chart, time and sales, watchlists, multi-panel layouts. `P5`
+- Developer portal: API keys, documentation, usage dashboards, and a sandbox driven by today's simulated engine. `P3`
 
-- Prometheus metrics (throughput, end-to-end latency, queue depth, disconnects), OpenTelemetry tracing, alerting.
-- Kubernetes deployment, rolling upgrades without dropping sessions, multi-region failover.
-- Ongoing performance work: multi-core engine sharded by symbol, allocation-free hot path, cheaper parsing and batched writes in the gateway.
-- TLS everywhere, audit logs, tenant isolation.
+**Research and backtesting**
+- Point-in-time, survivorship-bias-free datasets, including delisted instruments. `P6`
+- Tick-level history with order book reconstruction for any timestamp. `P6`
+- Backtests replayed through the same API that serves live data. `P6`
+
+**Data quality**
+- Validation: price spikes, crossed or locked books, stale symbols, sequence gaps, out-of-order timestamps. `P7`
+- Reconciliation against a second source and against official closing prices. `P7`
+- Corrections and late trades propagated to streams, history and candles. `P4`
+- Redundant feed lines with arbitration, provider gap fill and automatic failover. `P4`
+
+**Commercial and compliance**
+- Authentication: API keys for servers, OAuth / JWT for end users. `P3`
+- Entitlements per exchange, data type (trades, L1, L2), delay and use (display or non-display); professional and non-professional subscriber classification. `P3`
+- Plans (free delayed, retail real-time, professional, enterprise), connection and message limits, usage metering and billing. `P3`
+- Exchange usage reporting and audit logs. `P3`
+- Multi-tenant, white-label delivery for brokers and fintech apps. `P6`
+
+### Phases
+
+| Phase | Focus | Done when |
+|---|---|---|
+| P1: Persistence and history | Durable event log, time-series store, PostgreSQL reference store, shared Redis cache, candles and session statistics, history API | A client can resume from any gateway after a restart, and charts load from stored candles |
+| P2: Delivery | Binary encodings, compression, conflation and delay tiers, depth selection, wildcard subscriptions, first SDKs | Web, mobile and server clients each get a suitable rate and encoding from one stream |
+| P3: Users and commercial | Auth, entitlements, plans, rate limits, metering, developer portal and sandbox | External developers can sign up, get a key and use the sandbox under a plan |
+| P4: Real market data | KRX, NXT and US adapters, instrument master, market rules, corporate actions, auctions, market status, Korean investor and short-selling data, feed redundancy | Licensed real-time data flows end to end for Korean and US equities |
+| P5: Analytics and applications | Indicators, rankings and screeners, options analytics, alerts and webhooks, news and disclosures, web terminal | The web terminal covers daily retail trading use without another data source |
+| P6: Enterprise and research | FIX / gRPC sessions, bulk files, historical replay, point-in-time datasets, more markets, white-label | Institutions and quant teams can backtest and integrate without custom work |
+| P7: Production operations | Prometheus metrics, OpenTelemetry tracing, alerting and SLOs, data-quality monitoring, status page, Kubernetes with rolling upgrades and multi-region failover, TLS everywhere, tenant isolation; ongoing engine and gateway performance work | Published SLOs are met and data-quality incidents are detected before customers report them |
+
+P7 work starts alongside P1 and runs throughout; the phase marks when it is complete.
 
 ## Development
 
