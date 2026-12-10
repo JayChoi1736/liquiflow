@@ -90,6 +90,41 @@ func TestSlowConsumerDropped(t *testing.T) {
 	h.Unsubscribe(s) // must not panic on double removal
 }
 
+// Cached state is replayed in symbol order with the seqs it was published
+// with, ahead of live events, and live events for other symbols/types skip
+// seqs on a filtered subscriber.
+func TestFilteredSubscribeCachedOrderAndSkips(t *testing.T) {
+	h := New(32)
+	for _, line := range []string{
+		`{"seq":1,"type":"hello","symbols":["A","B","C"]}`,
+		`{"seq":2,"type":"bbo","sym":"B"}`,
+		`{"seq":3,"type":"bbo","sym":"A"}`,
+		`{"seq":4,"type":"depth","sym":"A"}`,
+		`{"seq":5,"type":"trade","sym":"B"}`,
+	} {
+		h.Publish(ev(t, line))
+	}
+	s := h.Subscribe(Filter{Symbols: map[string]bool{"A": true, "B": true}, Types: map[string]bool{"trade": true, "bbo": true}})
+	defer h.Unsubscribe(s)
+	for _, line := range []string{
+		`{"seq":6,"type":"order","sym":"A"}`,
+		`{"seq":7,"type":"trade","sym":"C"}`,
+		`{"seq":8,"type":"trade","sym":"A"}`,
+		`{"seq":9,"type":"bbo","sym":"B"}`,
+		`{"seq":10,"type":"trade","sym":"B"}`,
+	} {
+		h.Publish(ev(t, line))
+	}
+	var got []uint64
+	for _, raw := range drain(s) {
+		got = append(got, ev(t, raw).Seq)
+	}
+	want := []uint64{1, 3, 2, 8, 9, 10} // hello, cached A then B bbo, live
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("seqs %v, want %v", got, want)
+	}
+}
+
 func TestReplayOrderedAndAtomic(t *testing.T) {
 	h := NewWithJournal(3, 8, 1024)
 	h.Publish(ev(t, `{"seq":1,"type":"hello","symbols":["A","B"]}`))

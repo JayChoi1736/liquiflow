@@ -58,7 +58,14 @@ NDJSON, one event per line. Prices are integer ticks. The demo viewer displays t
 {"seq":…,"type":"depth","sym":"SOL-USD","bids":[[15008,150,3],…],"asks":[…]}   // [px, qty, orders], top 10
 ```
 
-**Snapshot, then increments.** When you connect, you get `hello` and then the current `depth` and `bbo` for each symbol. These snapshot events are marked `"snapshot":true` and reuse the current `seq`. Live events follow from `seq+1` with no gaps. When you receive `hello`, reset your state; `seq` may restart after an engine restart.
+**Snapshot, then increments.** When you subscribe you first get `hello`, then the gateway's cached latest `depth` and `bbo` for each matching symbol, then live events. When you receive `hello`, reset your state; `seq` may restart after an engine restart.
+
+- **Cached state is not a sequenced snapshot.** The cached events are the last ones the gateway saw: they may lack `"snapshot":true`, carry older `seq` values, and arrive in symbol order rather than `seq` order. Do not use them for gap detection.
+- **Unfiltered live events are contiguous.** On a subscription without `symbols`/`types`, live events follow one another as `seq+1`, so a jump means loss.
+- **Filtered streams skip.** `seq` (and the SSE `id`) is engine-global. A filtered stream legitimately skips other symbols and types, so `8 → 12` alone does not prove loss, and a filtered client cannot tell skips from loss.
+- **Recovery.** A plain `/v1/stream` or `/v1/ws` subscription does not resume from `Last-Event-ID`. After an error or a closed stream, discard local state and resubscribe for a fresh `hello` and cached state. `/v1/snapshot/{symbol}` returns the latest depth/bbo, not a position in the stream. To resume after a short break instead, use `/v1/replay` or `/v1/ws?epoch=…&after=…` (see the bounded replay contract below). Lossless history needs an unfiltered feed and durable storage.
+
+[`examples/filtered-consumer`](examples/filtered-consumer/main.go) is a small SSE client that follows these rules: `go run ./examples/filtered-consumer 'http://localhost:8080/v1/stream?symbols=BTC-USD&types=trade,bbo'`.
 
 Subscription `symbols` must match names announced by the engine's current `hello` (check `/v1/symbols`); `--symbols` can change this list. `types` accepts comma-separated `hello`, `order`, `trade`, `bbo`, and `depth`. `hello` is always delivered regardless of the type filter. An omitted or empty filter means all symbols/types. Unknown symbols or types, empty list items and repeated parameters get a JSON HTTP 400 before SSE starts or the WebSocket upgrades. While the engine is not connected (before its first `hello`, or after a disconnect) symbols cannot be checked, so the subscription is accepted and waits for the engine.
 
