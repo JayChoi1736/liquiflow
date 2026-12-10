@@ -4,6 +4,7 @@
 //
 //	lfbench -engine 127.0.0.1:9100 -rate 2000 -d 10s
 //	lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -d 10s
+//	lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -subscribers 10
 //
 // -rate only labels the report with the engine's configured order rate;
 // lfbench cannot observe it. Omit it when unknown.
@@ -26,8 +27,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/coder/websocket"
 )
 
 type header struct {
@@ -145,11 +144,21 @@ func (s *stats) report(out io.Writer, elapsed time.Duration) {
 		return
 	}
 	slices.Sort(s.lat)
-	q := func(p float64) time.Duration {
-		return time.Duration(s.lat[min(len(s.lat)-1, int(p*float64(len(s.lat))))])
-	}
 	fmt.Fprintf(out, "latency     p50 %v  p99 %v  p99.9 %v  max %v\n",
-		q(0.50), q(0.99), q(0.999), time.Duration(s.lat[len(s.lat)-1]))
+		s.quantile(0.50), s.quantile(0.99), s.quantile(0.999), time.Duration(s.lat[len(s.lat)-1]))
+}
+
+// quantile expects s.lat to be sorted.
+func (s *stats) quantile(p float64) time.Duration {
+	if len(s.lat) == 0 {
+		return 0
+	}
+	return time.Duration(s.lat[min(len(s.lat)-1, int(p*float64(len(s.lat))))])
+}
+
+func (s *stats) p99() time.Duration {
+	slices.Sort(s.lat)
+	return s.quantile(0.99)
 }
 
 func main() {
@@ -168,6 +177,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	isolation := fs.Bool("isolation", false, "check that a paused engine consumer disconnects while a fast peer continues")
 	hold := fs.Duration("hold", time.Second, "time the slow isolation peer does not read")
 	timeout := fs.Duration("timeout", 15*time.Second, "isolation test deadline (includes hold and drain)")
+	subscribers := fs.Int("subscribers", 1, "number of concurrent WebSocket subscribers")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -197,6 +207,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "isolation PASS: slow EOF and fast live seq continuity before and after")
 		return 0
 	}
+	if *subscribers < 1 || (*engine != "" && *subscribers != 1) {
+		fmt.Fprintln(stderr, "require positive -subscribers; -subscribers > 1 requires -ws")
+		return 2
+	}
+	rc.connections = *subscribers
+	if *wsURL != "" {
+		results, err := runSubscribers(context.Background(), *wsURL, *subscribers, *warmup, *dur)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		var measured time.Duration
+		for _, r := range results {
+			measured = max(measured, r.measured)
+		}
+		rc.report(stdout, measured)
+		reportSubscribers(stdout, results)
+		if n := earlyCloses(results); n > 0 {
+			fmt.Fprintf(stderr, "%d of %d subscribers closed before the measurement ended\n", n, len(results))
+			return 1
+		}
+		return 0
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), *warmup+*dur)
 	defer cancel()
@@ -224,18 +257,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return nil, err
 			}
 			return nil, fmt.Errorf("eof")
-		}
-	} else {
-		c, _, err := websocket.Dial(ctx, *wsURL, nil)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		defer c.CloseNow()
-		c.SetReadLimit(1 << 20)
-		next = func() ([]byte, error) {
-			_, b, err := c.Read(ctx)
-			return b, err
 		}
 	}
 
