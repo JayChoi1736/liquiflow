@@ -68,11 +68,18 @@ Subscription `symbols` must match names announced by the engine's current `hello
 |---|---|
 | `GET /v1/ws?symbols=A,B&types=trade,bbo` | WebSocket, one event per text message |
 | `GET /v1/stream?symbols=…&types=…` | Server-Sent Events (`event:` = type, `id:` = seq) |
+| `GET /v1/cursor` | current gateway `{epoch,seq}`; 503 if engine not ready |
+| `GET /v1/replay?epoch=E&after=N` | bounded SSE replay after N, then live (also accepts `Last-Event-ID`) |
+| `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
 | `GET /v1/symbols` | symbols announced by the engine |
 | `GET /healthz` | stats; returns 503 while disconnected from the engine |
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
+
+**Bounded replay contract.** Plain snapshot subscriptions remain unchanged. A replay client stores the `epoch` from the *same gateway* `/v1/cursor` and passes its last fully processed `seq` as `after`. For initial state, fetch `/v1/cursor`, subscribe to a snapshot via `/v1/stream` or `/v1/ws`, then recheck that epoch and retry from a snapshot if it changed. Replay sends missed events without a snapshot; registration and journal copying are atomic and preserve original JSON/order. `symbols`/`types` filters apply to both replay and live delivery, but changing filters cannot restore events omitted by the prior filter. SSE numeric `id` remains the sequence; `Last-Event-ID` takes precedence over the initial `after` query on automatic EventSource reconnection.
+
+The journal is per-gateway **volatile memory**, bounded by `-journal-events` (4096 default) and `-journal-mb` (16 MiB default); zero disables retention. Replay also fails if its queued events exceed `-queue`. Expired/future cursors, different epochs after engine/feed/gateway restart, feed sequence gaps and queue overflow yield JSON **409** with snapshot-recovery guidance; malformed input yields **400**. Reconnect to the same gateway. A fresh snapshot after 409 restores current book state, **not** missed trades/orders. A `hello` on a replay connection means the epoch is gone: close the connection yourself (an `EventSource` would otherwise reconnect with the old epoch, get 409 and stop), reset state, and start over from `/v1/cursor` and a snapshot. Slow consumers remain subject to queue/write disconnection.
 
 ## Configuration
 

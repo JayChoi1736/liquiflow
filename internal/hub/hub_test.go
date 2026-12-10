@@ -2,6 +2,7 @@ package hub
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
@@ -87,4 +88,156 @@ func TestSlowConsumerDropped(t *testing.T) {
 		t.Fatalf("stats = %+v", st)
 	}
 	h.Unsubscribe(s) // must not panic on double removal
+}
+
+func TestReplayOrderedAndAtomic(t *testing.T) {
+	h := NewWithJournal(3, 8, 1024)
+	h.Publish(ev(t, `{"seq":1,"type":"hello","symbols":["A","B"]}`))
+	epoch, _ := h.Cursor()
+	for i := 2; i <= 4; i++ {
+		h.Publish(ev(t, fmt.Sprintf(`{"seq":%d,"type":"trade","sym":"A"}`, i)))
+	}
+	s, err := h.SubscribeAfter(Filter{Types: map[string]bool{"trade": true}}, epoch, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Publish(ev(t, `{"seq":5,"type":"trade","sym":"A"}`))
+	got := drain(s)
+	if len(got) != 3 || got[0] != `{"seq":3,"type":"trade","sym":"A"}` || got[1] != `{"seq":4,"type":"trade","sym":"A"}` || got[2] != `{"seq":5,"type":"trade","sym":"A"}` {
+		t.Fatalf("replay = %v", got)
+	}
+}
+
+func TestReplayEvictionRestartAndCapacity(t *testing.T) {
+	h := NewWithJournal(2, 3, 120)
+	h.Publish(ev(t, `{"seq":1,"type":"hello","symbols":["A"]}`))
+	epoch, _ := h.Cursor()
+	for i := 2; i <= 5; i++ {
+		h.Publish(ev(t, fmt.Sprintf(`{"seq":%d,"type":"trade","sym":"A","padding":"xxxxxxxx"}`, i)))
+	}
+	if _, err := h.SubscribeAfter(Filter{}, epoch, 1); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("evicted: %v", err)
+	}
+	if _, err := h.SubscribeAfter(Filter{}, epoch, 2); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("queue capacity: %v", err)
+	}
+	s, err := h.SubscribeAfter(Filter{}, epoch, 4)
+	if err != nil || len(drain(s)) != 1 {
+		t.Fatalf("in range: %v", err)
+	}
+	h.Reset()
+	h.Publish(ev(t, `{"seq":1,"type":"hello","symbols":["A"]}`))
+	if _, err := h.SubscribeAfter(Filter{}, epoch, 4); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("restart: %v", err)
+	}
+}
+
+func TestReplayCapacityAndFilter(t *testing.T) {
+	h := NewWithJournal(2, 10, 1024)
+	h.Publish(ev(t, `{"seq":1,"type":"hello"}`))
+	epoch, _ := h.Cursor()
+	for i := 2; i <= 5; i++ {
+		h.Publish(ev(t, fmt.Sprintf(`{"seq":%d,"type":"trade","sym":"A"}`, i)))
+	}
+	if _, err := h.SubscribeAfter(Filter{}, epoch, 1); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("capacity: %v", err)
+	}
+	s, err := h.SubscribeAfter(Filter{Symbols: map[string]bool{"B": true}}, epoch, 1)
+	if err != nil || len(drain(s)) != 0 {
+		t.Fatalf("filtered replay: %v", err)
+	}
+	h.Publish(ev(t, `{"seq":6,"type":"trade","sym":"B"}`))
+	if len(drain(s)) != 1 {
+		t.Fatal("filtered subscriber missed live event")
+	}
+}
+
+func TestReplaySnapshotHelloHighSeq(t *testing.T) {
+	h := NewWithJournal(2, 10, 1024)
+	h.Publish(ev(t, `{"seq":100,"type":"hello","snapshot":true}`))
+	epoch, seq := h.Cursor()
+	if seq != 100 {
+		t.Fatalf("snapshot hello seq = %d", seq)
+	}
+	h.Publish(ev(t, `{"seq":101,"type":"trade"}`))
+	s, err := h.SubscribeAfter(Filter{}, epoch, 100)
+	if err != nil || len(drain(s)) != 1 {
+		t.Fatalf("replay after snapshot: %v", err)
+	}
+}
+
+func TestReplayGapInvalidatesOldEpoch(t *testing.T) {
+	h := NewWithJournal(8, 8, 1024)
+	h.Publish(ev(t, `{"seq":1,"type":"hello"}`))
+	old, _ := h.Cursor()
+	h.Publish(ev(t, `{"seq":2,"type":"trade"}`))
+	h.Publish(ev(t, `{"seq":4,"type":"trade"}`))
+	if _, err := h.SubscribeAfter(Filter{}, old, 2); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("gap: %v", err)
+	}
+	fresh, _ := h.Cursor()
+	if old == fresh {
+		t.Fatal("gap retained epoch")
+	}
+}
+
+func TestReplayOversizedEventBreaksContinuity(t *testing.T) {
+	h := NewWithJournal(8, 8, 40)
+	h.Publish(ev(t, `{"seq":1,"type":"hello"}`))
+	epoch, _ := h.Cursor()
+	h.Publish(ev(t, `{"seq":2,"type":"trade"}`))
+	h.Publish(ev(t, `{"seq":3,"type":"trade","padding":"long-event-exceeds-the-limit"}`))
+	if n, b := h.JournalUsage(); n != 0 || b != 0 {
+		t.Fatalf("oversized journal %d %d", n, b)
+	}
+	if _, err := h.SubscribeAfter(Filter{}, epoch, 2); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("oversized gap: %v", err)
+	}
+}
+
+func TestReplayByteBoundAndSlowConsumer(t *testing.T) {
+	h := NewWithJournal(2, 100, 75)
+	h.Publish(ev(t, `{"seq":1,"type":"hello"}`))
+	epoch, _ := h.Cursor()
+	for i := 2; i <= 20; i++ {
+		h.Publish(ev(t, fmt.Sprintf(`{"seq":%d,"type":"trade"}`, i)))
+	}
+	if n, bytes := h.JournalUsage(); n > 3 || bytes > 75 {
+		t.Fatalf("journal usage: %d %d", n, bytes)
+	}
+	if _, err := h.SubscribeAfter(Filter{}, epoch, 2); !errors.Is(err, ErrReplayUnavailable) {
+		t.Fatalf("old cursor: %v", err)
+	}
+	s, err := h.SubscribeAfter(Filter{}, epoch, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 21; i <= 24; i++ {
+		h.Publish(ev(t, fmt.Sprintf(`{"seq":%d,"type":"trade"}`, i)))
+	}
+	if !errors.Is(s.Err(), ErrSlowConsumer) {
+		t.Fatalf("slow subscriber: %v", s.Err())
+	}
+}
+
+// A replay that fills the live queue's worth of slots must still leave the
+// full live queue free, like a snapshot subscription.
+func TestReplayLeavesLiveQueueRoom(t *testing.T) {
+	h := NewWithJournal(2, 10, 1024)
+	h.Publish(ev(t, `{"seq":1,"type":"hello"}`))
+	epoch, _ := h.Cursor()
+	h.Publish(ev(t, `{"seq":2,"type":"trade"}`))
+	h.Publish(ev(t, `{"seq":3,"type":"trade"}`))
+	s, err := h.SubscribeAfter(Filter{}, epoch, 1) // replays 2 == queueLen
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Publish(ev(t, `{"seq":4,"type":"trade"}`))
+	h.Publish(ev(t, `{"seq":5,"type":"trade"}`))
+	if got := drain(s); len(got) != 4 {
+		t.Fatalf("got %d events, want 4 (2 replayed + 2 live): %v", len(got), got)
+	}
+	if s.Err() != nil {
+		t.Fatalf("dropped: %v", s.Err())
+	}
 }

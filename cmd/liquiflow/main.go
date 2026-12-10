@@ -30,13 +30,15 @@ import (
 
 func main() {
 	var (
-		addr     = flag.String("addr", ":8080", "HTTP listen address")
-		engine   = flag.String("engine", "./engine/build/liquiflow-engine", "path to the liquiflow-engine binary")
-		connect  = flag.String("connect", "", "connect to an engine started with --listen (host:port or unix:/path) instead of spawning one")
-		stdin    = flag.Bool("stdin", false, "read engine events from stdin instead of spawning the engine")
-		queue    = flag.Int("queue", 8192, "per-subscriber queue length before it is dropped as slow")
-		origins  = flag.String("ws-origins", "", "comma-separated extra WebSocket origin patterns (\"*\" for any)")
-		logLevel = flag.String("log-level", "info", "debug, info, warn or error")
+		addr          = flag.String("addr", ":8080", "HTTP listen address")
+		engine        = flag.String("engine", "./engine/build/liquiflow-engine", "path to the liquiflow-engine binary")
+		connect       = flag.String("connect", "", "connect to an engine started with --listen (host:port or unix:/path) instead of spawning one")
+		stdin         = flag.Bool("stdin", false, "read engine events from stdin instead of spawning the engine")
+		queue         = flag.Int("queue", 8192, "per-subscriber queue length before it is dropped as slow")
+		journalEvents = flag.Int("journal-events", hub.DefaultJournalEvents, "maximum retained live events for replay")
+		journalMB     = flag.Int("journal-mb", hub.DefaultJournalBytes>>20, "maximum retained raw event MiB for replay")
+		origins       = flag.String("ws-origins", "", "comma-separated extra WebSocket origin patterns (\"*\" for any)")
+		logLevel      = flag.String("log-level", "info", "debug, info, warn or error")
 	)
 	flag.Parse()
 
@@ -55,7 +57,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	h := hub.New(*queue)
+	if *journalEvents < 0 || *journalMB < 0 || *journalMB > int(^uint(0)>>1)/(1<<20) {
+		slog.Error("invalid journal limits")
+		os.Exit(2)
+	}
+	h := hub.NewWithJournal(*queue, *journalEvents, *journalMB<<20)
 
 	srv := &server.Server{Hub: h}
 	if *origins != "" {
