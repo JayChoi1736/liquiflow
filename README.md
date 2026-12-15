@@ -130,6 +130,32 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `-checkpoint-topic` | `md.checkpoints` | compacted topic for gateway checkpoints |
 | `-checkpoint-interval` | 10s | how often to write a checkpoint |
 
+### Feed state logs
+
+The gateway (and `lfbridge`, which uses the same engine client) logs every feed state transition as one record with message `feed <state>`. Logs go to stderr in `key=value` form (`-log-level` sets the threshold), so `grep 'state=retrying'` or `grep 'err_kind=refused'` finds them. Example of an engine restart under `-connect`:
+
+```
+level=WARN msg="feed disconnected" feed=tcp state=disconnected addr=127.0.0.1:9100 attempt=0 was_ready=true err_kind=eof err="read: engine closed the connection"
+level=WARN msg="feed retrying" feed=tcp state=retrying addr=127.0.0.1:9100 attempt=1 backoff=250ms err_kind=eof err="read: engine closed the connection"
+level=WARN msg="feed retrying" feed=tcp state=retrying addr=127.0.0.1:9100 attempt=2 backoff=500ms err_kind=refused err="dial tcp 127.0.0.1:9100: connect: connection refused"
+level=INFO msg="feed connected" feed=tcp state=connected addr=127.0.0.1:9100 attempt=2
+level=INFO msg="feed ready" feed=tcp state=ready addr=127.0.0.1:9100 attempt=2 seq=1
+```
+
+| Field | Meaning |
+|---|---|
+| `feed` | connection mode: `tcp` / `unix` (`-connect`), `process` (spawned engine), `kafka` (`-kafka`). `-stdin` has no reconnect and logs no states |
+| `state` | `connected`: transport up, not serving yet. `ready`: state complete, `/healthz` turns 200 (engine `hello`, or a Kafka `hello` / checkpoint). `disconnected`: the engine connection or process ended. `unready` (Kafka only): cached state dropped while the log is still being read. `retrying`: waiting `backoff` before the next attempt |
+| `attempt` | `tcp`/`unix`/`process`: retries since the feed was last `ready` (0 on a first connect). A feed that connects but never sends `hello` keeps counting up. `kafka`: consecutive failed tries of the same step (startup reads, fetches) |
+| `err_kind` | why the feed left or could not reach `ready`. Engine feeds: `eof` (engine closed), `refused`, `reset`, `timeout`, `dns`, `not_found` (missing Unix socket or engine binary), `permission`, `exit` (engine process exited), `line_too_long`, `other`. Kafka: `no_checkpoint`, `disconnect_marker` (bridge lost the engine; normal, INFO), `seq_gap`, `offset_gap`, `epoch_changed`, `snapshot_seq`, `malformed`, or an engine-feed kind for broker errors |
+| `err` | the error text. `reason` (Kafka): the same cause in words |
+| `backoff` | delay before the next attempt (`retrying`) |
+| `was_ready` | on `disconnected`: whether that connection had reached `ready` |
+| `addr`, `path`, `args`, `pid`, `topic` | which endpoint: engine address, engine binary, its arguments and PID, or Kafka topic |
+| `seq`, `epoch`, `offset`, `source` | on `ready`: the `hello` seq (and Kafka epoch/offset; `source` is `hello` or `checkpoint`). On Kafka `unready`: the offset where sync was lost |
+
+Credentials never appear in these records: the userinfo of an address (`user:pw@host:port`) is logged as `REDACTED@host:port`, in `addr` and in `err`, and in engine `args` the value of any flag whose name contains `pass`, `secret`, `token`, `credential`, `api-key` or `auth` is replaced with `REDACTED`. Feed connections carry no credentials today; this keeps future ones out of the logs.
+
 ## Roadmap
 
 ### Status
