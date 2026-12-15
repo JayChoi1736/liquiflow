@@ -3,7 +3,7 @@
 //
 // The engine's events can be consumed three ways:
 //
-//	liquiflow -connect 127.0.0.1:9100        # engine runs separately (--listen)
+//	liquiflow -connect 127.0.0.1:9100 -engine-token-file engine.token   # engine runs separately (--listen)
 //	liquiflow -connect unix:/tmp/lf.sock
 //	liquiflow -engine ./engine/build/liquiflow-engine -- --rate 500   # spawn it
 //	liquiflow-engine ... | liquiflow -stdin
@@ -38,6 +38,7 @@ func main() {
 		addr          = flag.String("addr", ":8080", "HTTP listen address")
 		engine        = flag.String("engine", "./engine/build/liquiflow-engine", "path to the liquiflow-engine binary")
 		connect       = flag.String("connect", "", "connect to an engine started with --listen (host:port or unix:/path) instead of spawning one")
+		tokenFile     = flag.String("engine-token-file", "", "file with the token for a TCP -connect (the engine's --auth-token-file format; first token is used, re-read on every reconnect)")
 		stdin         = flag.Bool("stdin", false, "read engine events from stdin instead of spawning the engine")
 		kafka         = flag.String("kafka", "", "comma-separated Kafka brokers: read the lfbridge event log instead of an engine, and serve old replay cursors from it")
 		kafkaTopic    = flag.String("kafka-topic", kafkalog.DefaultTopic, "event log topic")
@@ -114,7 +115,7 @@ func main() {
 			return
 		}
 		if *connect != "" {
-			r := &feed.Remote{Addr: *connect, OnConnect: h.Reset, OnDisconnect: h.Reset}
+			r := &feed.Remote{Addr: *connect, TokenFile: *tokenFile, OnConnect: h.Reset, OnDisconnect: h.Reset}
 			feedDone <- r.Run(ctx, h.Publish)
 			return
 		}

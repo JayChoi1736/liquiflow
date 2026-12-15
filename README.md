@@ -28,8 +28,8 @@ Requires CMake ≥ 3.16, a C++17 compiler and Go ≥ 1.26. `make test` also need
 ```sh
 git clone --recursive https://github.com/JayChoi1736/liquiflow.git && cd liquiflow
 make                 # build engine + gateway
-make run-engine      # engine publishes on 127.0.0.1:9100
-make run-gateway     # gateway serves on :8080 (viewer at http://localhost:8080)
+make run-engine      # engine publishes on 127.0.0.1:9100 (creates .liquiflow-dev/engine.token on first use)
+make run-gateway     # gateway authenticates with that token, serves on :8080 (viewer at http://localhost:8080)
 ```
 
 ```sh
@@ -43,7 +43,7 @@ With Docker (no local toolchain needed; the submodule must be checked out):
 docker compose up --build   # viewer at http://localhost:8080
 ```
 
-This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles` and `/v1/trades`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so its unauthenticated port is never on a network. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
+This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles` and `/v1/trades`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
 
 Other setups:
 
@@ -53,7 +53,32 @@ bin/liquiflow -connect unix:/run/liquiflow.sock
 make run                                                          # gateway spawns the engine (dev)
 ```
 
-The engine TCP port has **no authentication or encryption**. `--listen` accepts loopback addresses (`127.0.0.0/8`, `::1`) and Unix sockets; any other host, including `0.0.0.0`, `[::]` and `::ffff:127.0.0.1`, is refused unless you also pass `--allow-external-bind`. That flag is not a security control: use it only on a restricted private network or behind an authenticated tunnel.
+### Engine port authentication
+
+Consumers (gateways, `lfbridge`, `lfbench`, your own services) reach the engine over a Unix socket or TCP.
+
+- **Unix socket** (`--listen unix:/path`): no token. The socket file's permissions and directory control access. Compose uses this.
+- **TCP** (`--listen host:port`): the engine refuses to start without `--auth-token-file PATH`. A client must send `AUTH <token>\n` as its first line within 5 s, and receives nothing before that, not even the snapshot. A missing, wrong or malformed token gets one line, `{"type":"error","error":"authentication failed"}` (or `"authentication timeout"`), and the connection is closed. The engine logs why, without the token: `client 10.0.0.7:51234 disconnected: authentication failed: invalid token`. The gateway and `lfbridge` log `engine refused authentication` with the reason and keep retrying with backoff (up to 5 s); the gateway's `/healthz` stays 503 meanwhile.
+
+```sh
+openssl rand -hex 32 > engine.token && chmod 600 engine.token
+engine/build/liquiflow-engine --listen 127.0.0.1:9100 --auth-token-file engine.token
+bin/liquiflow -connect 127.0.0.1:9100 -engine-token-file engine.token
+bin/lfbridge  -connect 127.0.0.1:9100 -engine-token-file engine.token -brokers kafka:9092
+bin/lfbench   -engine  127.0.0.1:9100 -engine-token-file engine.token
+```
+
+**Token file.** One token per line, 32 to 256 printable ASCII characters without spaces; blank lines and `#` comments are ignored. The engine accepts every token in the file; clients send the first one and ignore the file for `unix:` addresses. Keep the file `chmod 600`, owned by the service user, and out of the repository, images and command lines (`make run-engine` keeps its development token in the git-ignored `.liquiflow-dev/`). The engine fails closed: it does not start with an unreadable, empty or invalid file, and if the file later becomes unusable it refuses new connections (authenticated ones continue).
+
+**Rotation without restart.** The engine re-reads its file for every new connection, and clients re-read theirs on every reconnect.
+
+1. Add the new token as a second line in the engine's file. Write a temporary file and rename it over the old one, so the engine never reads a half-written file.
+2. Put the new token in each client's file and restart or reconnect the clients.
+3. Remove the old line from the engine's file.
+
+Connections stay open through a rotation. To also cut off sessions that used a leaked token, restart the engine after step 3.
+
+**Limits.** The token authenticates clients; it encrypts nothing. Over TCP the token and every event cross the network in plaintext, so anyone who can observe that traffic can read the stream and reuse the token. `--listen` therefore still accepts only loopback addresses (`127.0.0.0/8`, `::1`); any other host, including `0.0.0.0`, `[::]` and `::ffff:127.0.0.1`, also needs `--allow-external-bind`. Pass it only on a restricted private network or behind an encrypted tunnel (WireGuard, SSH, or a TLS proxy). All tokens grant the same access (the full stream); there is no per-client identity, no rate limit on failed attempts, and revocation means removing a line.
 
 ## Events
 
@@ -108,6 +133,8 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | Engine (`liquiflow-engine`) | Default | |
 |---|---|---|
 | `--listen ADDR` | stdout | `host:port` or `unix:/path` |
+| `--auth-token-file PATH` | — | required with a TCP `--listen`; tokens clients must present ([authentication](#engine-port-authentication)) |
+| `--allow-external-bind` | off | permit a non-loopback TCP bind (traffic is not encrypted) |
 | `--symbols LIST` | 3 demo symbols | `SYMBOL:START_TICKS,…` |
 | `--rate N` | 200 | order actions/s; `0` = unthrottled |
 | `--max-backlog-mb N` | 64 | per-consumer backlog limit before disconnect |
@@ -115,6 +142,7 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | Gateway (`liquiflow`) | Default | |
 |---|---|---|
 | `-connect ADDR` | — | engine address (reconnects automatically) |
+| `-engine-token-file PATH` | — | token for a TCP `-connect` (re-read on every reconnect) |
 | `-addr` | `:8080` | HTTP listen address |
 | `-queue` | 8192 | per-client queue length before disconnect |
 | `-clickhouse URL` | — | ClickHouse HTTP URL for history; password from `$LIQUIFLOW_CLICKHOUSE_PASSWORD` |
@@ -125,6 +153,7 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | Bridge (`lfbridge`) | Default | |
 |---|---|---|
 | `-connect ADDR` | — | engine address |
+| `-engine-token-file PATH` | — | token for a TCP `-connect` (re-read on every reconnect) |
 | `-brokers LIST` | `127.0.0.1:9092` | Kafka seed brokers |
 | `-topic` | `md.events` | Kafka topic (created with one partition) |
 | `-checkpoint-topic` | `md.checkpoints` | compacted topic for gateway checkpoints |

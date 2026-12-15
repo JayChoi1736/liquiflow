@@ -1,15 +1,22 @@
 """CLI bind-safety checks; never open a non-loopback interface."""
 import os
+import secrets
 import subprocess
 import tempfile
 import unittest
 
 ENGINE = os.environ.get("ENGINE_BIN", "engine/build/liquiflow-engine")
+_TOKEN_DIR = tempfile.TemporaryDirectory()
+TOKEN_FILE = os.path.join(_TOKEN_DIR.name, "engine.token")
+with open(TOKEN_FILE, "w") as f:  # ephemeral mock token
+    f.write(secrets.token_hex(32) + "\n")
 
 
 def run_engine(*args):
+    # TCP needs a token file (test_engine_auth.py covers its absence).
+    auth = [] if args[0].startswith("unix:") else ["--auth-token-file", TOKEN_FILE]
     return subprocess.run(
-        [ENGINE, "--rate", "0", "--max-actions", "2", "--listen", *args],
+        [ENGINE, "--rate", "0", "--max-actions", "2", "--listen", *args, *auth],
         capture_output=True, text=True, timeout=10,
     )
 

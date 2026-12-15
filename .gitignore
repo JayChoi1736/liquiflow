@@ -38,5 +38,7 @@ go.work.sum
 /engine/build/
 /engine/build-*/
 /engine/.cache/
+/.liquiflow-dev/
+*.token
 __pycache__/
 .playwright-mcp/

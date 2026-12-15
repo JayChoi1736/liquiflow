@@ -27,17 +27,18 @@ import (
 
 func main() {
 	var (
-		connect  = flag.String("connect", "", "engine address (host:port or unix:/path)")
-		brokers  = flag.String("brokers", "127.0.0.1:9092", "comma-separated Kafka seed brokers")
-		topic    = flag.String("topic", kafkalog.DefaultTopic, "Kafka topic for engine events (one partition)")
-		cpTopic  = flag.String("checkpoint-topic", kafkalog.DefaultCheckpointTopic, "compacted Kafka topic for gateway checkpoints")
-		cpEvery  = flag.Duration("checkpoint-interval", 10*time.Second, "how often to write a checkpoint")
-		logLevel = flag.String("log-level", "info", "debug, info, warn or error")
+		connect   = flag.String("connect", "", "engine address (host:port or unix:/path)")
+		tokenFile = flag.String("engine-token-file", "", "file with the token for a TCP -connect (the engine's --auth-token-file format; first token is used, re-read on every reconnect)")
+		brokers   = flag.String("brokers", "127.0.0.1:9092", "comma-separated Kafka seed brokers")
+		topic     = flag.String("topic", kafkalog.DefaultTopic, "Kafka topic for engine events (one partition)")
+		cpTopic   = flag.String("checkpoint-topic", kafkalog.DefaultCheckpointTopic, "compacted Kafka topic for gateway checkpoints")
+		cpEvery   = flag.Duration("checkpoint-interval", 10*time.Second, "how often to write a checkpoint")
+		logLevel  = flag.String("log-level", "info", "debug, info, warn or error")
 	)
 	flag.Parse()
 	var lvl slog.Level
 	if err := lvl.UnmarshalText([]byte(*logLevel)); err != nil || *connect == "" {
-		slog.Error("usage: lfbridge -connect ADDR [-brokers LIST] [-topic NAME]")
+		slog.Error("usage: lfbridge -connect ADDR [-engine-token-file PATH] [-brokers LIST] [-topic NAME]")
 		os.Exit(2)
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lvl})))
@@ -104,6 +105,7 @@ func main() {
 	slog.Info("bridging", "engine", *connect, "brokers", *brokers, "topic", *topic, "after_epoch", prevEpoch)
 	r := &feed.Remote{
 		Addr:         *connect,
+		TokenFile:    *tokenFile,
 		OnConnect:    func() { b.NewEpoch(prevEpoch) },
 		OnDisconnect: b.Disconnect,
 	}

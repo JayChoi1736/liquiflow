@@ -2,7 +2,7 @@
 // event stream, either straight from the engine socket or through the
 // gateway's WebSocket endpoint.
 //
-//	lfbench -engine 127.0.0.1:9100 -rate 2000 -d 10s
+//	lfbench -engine 127.0.0.1:9100 -engine-token-file engine.token -rate 2000 -d 10s
 //	lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -d 10s
 //	lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -subscribers 10
 //
@@ -22,11 +22,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/JayChoi1736/liquiflow/internal/feed"
 )
 
 type header struct {
@@ -170,6 +171,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("lfbench", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	engine := fs.String("engine", "", "engine address (host:port or unix:/path)")
+	tokenFile := fs.String("engine-token-file", "", "file with the token for a TCP -engine (the engine's --auth-token-file format)")
 	wsURL := fs.String("ws", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws")
 	dur := fs.Duration("d", 10*time.Second, "measurement duration")
 	warmup := fs.Duration("warmup", time.Second, "time to discard before measuring")
@@ -185,6 +187,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
+	}
+	if *engine != "" && !strings.HasPrefix(*engine, "unix:") && *tokenFile == "" {
+		fmt.Fprintln(stderr, "warning: TCP -engine without -engine-token-file; an engine with --auth-token-file will refuse the connection")
 	}
 	if *isolation {
 		if *engine == "" || *hold <= 0 || *timeout <= *hold {
@@ -236,18 +241,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	var next func() ([]byte, error)
 	if *engine != "" {
-		network, addr := "tcp", *engine
-		if p, ok := strings.CutPrefix(addr, "unix:"); ok {
-			network, addr = "unix", p
-		}
-		conn, err := net.Dial(network, addr)
+		conn, stream, err := feed.Dial(ctx, *engine, *tokenFile)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		defer conn.Close()
 		context.AfterFunc(ctx, func() { conn.Close() })
-		sc := bufio.NewScanner(conn)
+		sc := bufio.NewScanner(stream)
 		sc.Buffer(make([]byte, 1<<20), 1<<20)
 		next = func() ([]byte, error) {
 			if sc.Scan() {

@@ -3,9 +3,10 @@
 Build with `make all bench` after initializing the `third_party/liquibook` submodule. Start the engine and gateway on loopback (separate terminals):
 
 ```sh
-engine/build/liquiflow-engine --listen 127.0.0.1:19100 --rate 2000
+make .liquiflow-dev/engine.token   # once: a random token for the engine's TCP port
+engine/build/liquiflow-engine --listen 127.0.0.1:19100 --auth-token-file .liquiflow-dev/engine.token --rate 2000
 # in another terminal:
-bin/liquiflow -addr 127.0.0.1:19180 -connect 127.0.0.1:19100 -queue 1000000
+bin/liquiflow -addr 127.0.0.1:19180 -connect 127.0.0.1:19100 -engine-token-file .liquiflow-dev/engine.token -queue 1000000
 ```
 
 Then run **sequentially**, against the same configured engine rate:
