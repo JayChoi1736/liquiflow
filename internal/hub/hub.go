@@ -108,6 +108,11 @@ type Hub struct {
 	journal      []feed.Event
 	journalBytes int
 
+	// Readiness transitions since process start; see noteReadinessLocked.
+	everReady   bool
+	disconnects uint64
+	reconnects  uint64
+
 	published atomic.Uint64
 	dropped   atomic.Uint64
 	lastSeq   atomic.Uint64
@@ -151,6 +156,7 @@ func NewWithJournal(queueLen, events, bytes int) *Hub {
 func (h *Hub) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	defer h.noteReadinessLocked(h.hello != nil)
 	h.hello = nil
 	h.notReadyLocked()
 	h.symbols = nil
@@ -169,6 +175,7 @@ func (h *Hub) Reset() {
 func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	defer h.noteReadinessLocked(h.hello != nil)
 	h.hello = nil
 	h.notReadyLocked()
 	h.symbols = nil
@@ -256,6 +263,7 @@ func (h *Hub) Publish(ev feed.Event) {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	defer h.noteReadinessLocked(h.hello != nil)
 
 	if ev.Type == feed.TypeHello {
 		h.epoch = ev.Epoch // shared by every gateway reading the same Kafka log
@@ -348,6 +356,21 @@ func (h *Hub) SubscribeReady(ctx context.Context, f Filter) (*Subscriber, error)
 			return nil, ctx.Err()
 		case <-ready:
 		}
+	}
+}
+
+// noteReadinessLocked counts the change from was, the readiness before the
+// caller's update, to the current readiness. A Restore that replaces ready
+// state with ready state therefore counts nothing.
+func (h *Hub) noteReadinessLocked(was bool) {
+	switch now := h.hello != nil; {
+	case was && !now:
+		h.disconnects++
+	case !was && now:
+		if h.everReady {
+			h.reconnects++
+		}
+		h.everReady = true
 	}
 }
 
@@ -480,18 +503,26 @@ type Stats struct {
 	Dropped     uint64 `json:"dropped_subscribers"`
 	LastSeq     uint64 `json:"last_seq"`
 	EngineReady bool   `json:"engine_ready"`
+	// FeedDisconnects counts ready -> not ready transitions, FeedReconnects
+	// not ready -> ready transitions after the first ready. Both start at 0
+	// when the process starts.
+	FeedDisconnects uint64 `json:"feed_disconnects"`
+	FeedReconnects  uint64 `json:"feed_reconnects"`
 }
 
 func (h *Hub) Stats() Stats {
 	h.mu.Lock()
 	n := len(h.subs)
 	ready := h.hello != nil
+	disconnects, reconnects := h.disconnects, h.reconnects
 	h.mu.Unlock()
 	return Stats{
-		Subscribers: n,
-		Published:   h.published.Load(),
-		Dropped:     h.dropped.Load(),
-		LastSeq:     h.lastSeq.Load(),
-		EngineReady: ready,
+		Subscribers:     n,
+		Published:       h.published.Load(),
+		Dropped:         h.dropped.Load(),
+		LastSeq:         h.lastSeq.Load(),
+		EngineReady:     ready,
+		FeedDisconnects: disconnects,
+		FeedReconnects:  reconnects,
 	}
 }
