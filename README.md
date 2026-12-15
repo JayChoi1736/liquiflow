@@ -146,10 +146,10 @@ level=INFO msg="feed ready" feed=tcp state=ready addr=127.0.0.1:9100 attempt=2 s
 |---|---|
 | `feed` | connection mode: `tcp` / `unix` (`-connect`), `process` (spawned engine), `kafka` (`-kafka`). `-stdin` has no reconnect and logs no states |
 | `state` | `connected`: transport up, not serving yet. `ready`: state complete, `/healthz` turns 200 (engine `hello`, or a Kafka `hello` / checkpoint). `disconnected`: the engine connection or process ended. `unready` (Kafka only): cached state dropped while the log is still being read. `retrying`: waiting `backoff` before the next attempt |
-| `attempt` | `tcp`/`unix`/`process`: retries since the feed was last `ready` (0 on a first connect). A feed that connects but never sends `hello` keeps counting up. `kafka`: consecutive failed tries of the same step (startup reads, fetches) |
+| `attempt` | `tcp`/`unix`/`process`: retries since the feed was last `ready` (0 on a first connect). A feed that connects but never sends `hello` keeps counting up. `kafka`: consecutive failed tries of the same step (startup reads, fetches, checkpoint reads while unready) |
 | `err_kind` | why the feed left or could not reach `ready`. Engine feeds: `eof` (engine closed), `refused`, `reset`, `timeout`, `dns`, `not_found` (missing Unix socket or engine binary), `permission`, `exit` (engine process exited), `line_too_long`, `other`. Kafka: `no_checkpoint`, `disconnect_marker` (bridge lost the engine; normal, INFO), `seq_gap`, `offset_gap`, `epoch_changed`, `snapshot_seq`, `malformed`, or an engine-feed kind for broker errors |
-| `err` | the error text. `reason` (Kafka): the same cause in words |
-| `backoff` | delay before the next attempt (`retrying`) |
+| `err` | the error text. It never quotes event content: a malformed event or checkpoint is described by its decode error or size (`event without type (58 bytes)`). `reason` (Kafka): the same cause in words |
+| `backoff` | delay before the next attempt (`retrying`). Kafka fetch retries have none: the Kafka client paces them |
 | `was_ready` | on `disconnected`: whether that connection had reached `ready` |
 | `addr`, `path`, `args`, `pid`, `topic` | which endpoint: engine address, engine binary, its arguments and PID, or Kafka topic |
 | `seq`, `epoch`, `offset`, `source` | on `ready`: the `hello` seq (and Kafka epoch/offset; `source` is `hello` or `checkpoint`). On Kafka `unready`: the offset where sync was lost |

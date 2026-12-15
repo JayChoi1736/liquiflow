@@ -167,7 +167,7 @@ func (s *Source) read(ctx context.Context, pos position, emit func(feed.Event)) 
 		pos.lostAt = max(pos.lostAt, offset+1)
 	}
 	lastCheck := time.Now()
-	fetchFails := 0
+	fetchFails, restoreFails := 0, 0
 	for {
 		pctx, cancel := ctx, context.CancelFunc(func() {})
 		if !pos.synced {
@@ -228,9 +228,12 @@ func (s *Source) read(ctx context.Context, pos position, emit func(feed.Event)) 
 		if !pos.synced && time.Since(lastCheck) >= s.retry() {
 			lastCheck = time.Now()
 			next, ok, err := s.tryRestore(ctx, pos.lostAt)
-			if err != nil && ctx.Err() == nil {
+			if err == nil {
+				restoreFails = 0
+			} else if ctx.Err() == nil {
+				restoreFails++
 				feed.LogState(ctx, slog.LevelWarn, feed.ModeKafka, feed.StateRetrying, "topic", s.Topic,
-					"reason", "reading checkpoint failed", "err", err)
+					"attempt", restoreFails, "backoff", s.retry(), "reason", "reading checkpoint failed", "err", err)
 			}
 			if ok {
 				return next, nil
