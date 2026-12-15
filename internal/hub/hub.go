@@ -7,9 +7,11 @@
 package hub
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -23,6 +25,9 @@ type Filter struct {
 	Symbols map[string]bool
 	Types   map[string]bool
 }
+
+// Match reports whether ev passes the filter.
+func (f Filter) Match(ev *feed.Event) bool { return f.match(ev) }
 
 func (f Filter) match(ev *feed.Event) bool {
 	// hello is always delivered: it marks an engine (re)start, after which
@@ -61,6 +66,17 @@ var ErrSlowConsumer error = slowConsumerError{}
 // ErrReplayUnavailable requires reconnecting without a cursor for a fresh snapshot.
 var ErrReplayUnavailable = errors.New("replay unavailable; reconnect without cursor for a fresh snapshot")
 
+// Reasons SubscribeAfter fails; each wraps ErrReplayUnavailable.
+var (
+	// ErrEpochMismatch: not ready, or the cursor is from another epoch.
+	ErrEpochMismatch = fmt.Errorf("%w (epoch is not current)", ErrReplayUnavailable)
+	// ErrCursorAhead: the cursor is past this hub's latest seq.
+	ErrCursorAhead = fmt.Errorf("%w (cursor ahead of this gateway)", ErrReplayUnavailable)
+	// ErrCursorExpired: the journal no longer holds the events after the
+	// cursor, or they would not fit the subscriber queue.
+	ErrCursorExpired = fmt.Errorf("%w (cursor older than the journal)", ErrReplayUnavailable)
+)
+
 func newEpoch() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -83,6 +99,7 @@ type Hub struct {
 
 	mu           sync.Mutex
 	subs         map[*Subscriber]struct{}
+	ready        chan struct{} // closed while hello != nil
 	hello        []byte
 	symbols      []string
 	books        map[string]*snapshot
@@ -124,6 +141,7 @@ func NewWithJournal(queueLen, events, bytes int) *Hub {
 		journalLimit:      events,
 		journalBytesLimit: bytes,
 		epoch:             newEpoch(),
+		ready:             make(chan struct{}),
 		subs:              make(map[*Subscriber]struct{}),
 		books:             make(map[string]*snapshot),
 	}
@@ -134,12 +152,79 @@ func (h *Hub) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.hello = nil
+	h.notReadyLocked()
 	h.symbols = nil
 	h.books = make(map[string]*snapshot)
 	h.clearJournalLocked()
 	h.epoch = newEpoch()
 	h.seq = 0
 	h.lastSeq.Store(0)
+}
+
+// Restore replaces cached state with a checkpoint: hello and the latest
+// depth/bbo events, at epoch and seq. The journal starts empty, so cursors
+// before seq are served from the archive, not the hub. Subscribers that
+// connected while the hub was empty get the restored snapshot first, as if
+// they had subscribed now.
+func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hello = nil
+	h.notReadyLocked()
+	h.symbols = nil
+	h.books = make(map[string]*snapshot)
+	h.clearJournalLocked()
+	h.epoch = epoch
+	h.seq = seq
+	h.lastSeq.Store(seq)
+	for _, ev := range events {
+		switch ev.Type {
+		case feed.TypeHello:
+			h.hello = ev.Raw
+			h.symbols = append([]string(nil), ev.Symbols...)
+			h.readyLocked()
+		case feed.TypeDepth:
+			h.book(ev.Sym).depth = ev.Raw
+		case feed.TypeBBO:
+			h.book(ev.Sym).bbo = ev.Raw
+		}
+	}
+	for sub := range h.subs {
+		for _, msg := range h.snapshotLocked(sub.filter) {
+			select {
+			case sub.c <- msg:
+			default:
+				h.dropped.Add(1)
+				h.removeLocked(sub, ErrSlowConsumer)
+			}
+			if _, ok := h.subs[sub]; !ok {
+				break
+			}
+		}
+	}
+}
+
+// snapshotLocked returns the cached state matching f: hello, then depth
+// and bbo per symbol in symbol order.
+func (h *Hub) snapshotLocked(f Filter) [][]byte {
+	var out [][]byte
+	if h.hello == nil {
+		return nil
+	}
+	out = append(out, h.hello)
+	for _, sym := range h.sortedSymbolsLocked() {
+		if len(f.Symbols) > 0 && !f.Symbols[sym] {
+			continue
+		}
+		b := h.books[sym]
+		if b.depth != nil && (len(f.Types) == 0 || f.Types[feed.TypeDepth]) {
+			out = append(out, b.depth)
+		}
+		if b.bbo != nil && (len(f.Types) == 0 || f.Types[feed.TypeBBO]) {
+			out = append(out, b.bbo)
+		}
+	}
+	return out
 }
 
 func (h *Hub) clearJournalLocked() {
@@ -173,8 +258,15 @@ func (h *Hub) Publish(ev feed.Event) {
 	defer h.mu.Unlock()
 
 	if ev.Type == feed.TypeHello {
-		h.epoch = newEpoch()
+		h.epoch = ev.Epoch // shared by every gateway reading the same Kafka log
+		if h.epoch == "" {
+			h.epoch = newEpoch()
+		}
 		h.clearJournalLocked()
+		// A new epoch's snapshot follows its hello; books from an earlier
+		// epoch (e.g. after a bridge crash with no disconnect marker) must
+		// not survive it.
+		h.books = make(map[string]*snapshot)
 	} else if !ev.Snapshot && (ev.Seq <= h.seq || (h.seq != 0 && ev.Seq != h.seq+1)) {
 		h.clearJournalLocked()
 		h.epoch = newEpoch()
@@ -199,6 +291,7 @@ func (h *Hub) Publish(ev feed.Event) {
 	case feed.TypeHello:
 		h.hello = ev.Raw
 		h.symbols = append([]string(nil), ev.Symbols...)
+		h.readyLocked()
 	case feed.TypeDepth:
 		h.book(ev.Sym).depth = ev.Raw
 	case feed.TypeBBO:
@@ -233,25 +326,56 @@ func (h *Hub) book(sym string) *snapshot {
 func (h *Hub) Subscribe(f Filter) *Subscriber {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.subscribeLocked(f)
+}
 
+// SubscribeReady is Subscribe, but first waits until the hub has state
+// (a hello, from the feed or a restored checkpoint), so the subscriber's
+// queue is sized for the whole snapshot. It returns ctx's error if ctx
+// ends first.
+func (h *Hub) SubscribeReady(ctx context.Context, f Filter) (*Subscriber, error) {
+	for {
+		h.mu.Lock()
+		if h.hello != nil {
+			s := h.subscribeLocked(f)
+			h.mu.Unlock()
+			return s, nil
+		}
+		ready := h.ready
+		h.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ready:
+		}
+	}
+}
+
+// readyLocked and notReadyLocked keep h.ready closed exactly while h.hello
+// is set.
+func (h *Hub) readyLocked() {
+	select {
+	case <-h.ready:
+	default:
+		close(h.ready)
+	}
+}
+
+func (h *Hub) notReadyLocked() {
+	select {
+	case <-h.ready:
+		h.ready = make(chan struct{})
+	default:
+	}
+}
+
+func (h *Hub) subscribeLocked(f Filter) *Subscriber {
 	// Room for the full snapshot on top of the live queue.
 	c := make(chan []byte, h.queueLen+1+2*len(h.books))
 	s := &Subscriber{C: c, c: c, filter: f}
 
-	if h.hello != nil {
-		c <- h.hello
-	}
-	for _, sym := range h.sortedSymbolsLocked() {
-		if len(f.Symbols) > 0 && !f.Symbols[sym] {
-			continue
-		}
-		b := h.books[sym]
-		if b.depth != nil && (len(f.Types) == 0 || f.Types[feed.TypeDepth]) {
-			c <- b.depth
-		}
-		if b.bbo != nil && (len(f.Types) == 0 || f.Types[feed.TypeBBO]) {
-			c <- b.bbo
-		}
+	for _, msg := range h.snapshotLocked(f) {
+		c <- msg
 	}
 	h.subs[s] = struct{}{}
 	return s
@@ -262,9 +386,13 @@ func (h *Hub) Subscribe(f Filter) *Subscriber {
 func (h *Hub) SubscribeAfter(f Filter, epoch string, seq uint64) (*Subscriber, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.hello == nil || epoch != h.epoch || seq > h.seq ||
-		(seq < h.seq && (len(h.journal) == 0 || seq < h.journal[0].Seq-1)) {
-		return nil, ErrReplayUnavailable
+	switch {
+	case h.hello == nil || epoch != h.epoch:
+		return nil, ErrEpochMismatch
+	case seq > h.seq:
+		return nil, ErrCursorAhead
+	case seq < h.seq && (len(h.journal) == 0 || seq < h.journal[0].Seq-1):
+		return nil, ErrCursorExpired
 	}
 	n := 0
 	for i := range h.journal {
@@ -273,7 +401,7 @@ func (h *Hub) SubscribeAfter(f Filter, epoch string, seq uint64) (*Subscriber, e
 		}
 	}
 	if n > h.queueLen {
-		return nil, ErrReplayUnavailable
+		return nil, ErrCursorExpired
 	}
 	// Room for the replay on top of the live queue, as Subscribe does for
 	// the snapshot; otherwise a near-limit replay would be dropped as slow

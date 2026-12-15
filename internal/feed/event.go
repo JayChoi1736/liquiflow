@@ -13,6 +13,9 @@ const (
 	TypeTrade = "trade"
 	TypeBBO   = "bbo"
 	TypeDepth = "depth"
+	// TypeDisconnect is written by lfbridge to the Kafka log when it loses
+	// the engine; it is never sent to clients.
+	TypeDisconnect = "disconnect"
 )
 
 // Event is one engine event. Raw holds the exact JSON line (without the
@@ -21,7 +24,10 @@ const (
 type Event struct {
 	Seq  uint64 `json:"seq"`
 	Type string `json:"type"`
-	Sym  string `json:"sym"`
+	// Epoch is set on events read from the Kafka log (lfbridge stamps it);
+	// it identifies the engine connection the seq belongs to.
+	Epoch string `json:"epoch,omitempty"`
+	Sym   string `json:"sym"`
 	// Snapshot marks state replayed to a newly connected consumer; it reuses
 	// the current seq instead of advancing it.
 	Snapshot bool `json:"snapshot,omitempty"`
