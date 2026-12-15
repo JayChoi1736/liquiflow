@@ -232,3 +232,27 @@ func TestReplayWaitsForLaterEpoch(t *testing.T) {
 		t.Fatalf("old epoch: %d, want 409", code)
 	}
 }
+
+// The lookup that decides 503 vs 409 for a cursor this gateway has not
+// reached counts against the archive replay limit.
+func TestBehindCursorLookupUsesReplaySlots(t *testing.T) {
+	h := hub.NewWithJournal(64, 16, 1<<20)
+	h.Publish(logEvent(t, `{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`))
+	arch := &memArchive{}
+	arch.add(logEvent(t, `{"epoch":"e2","seq":1,"type":"hello","symbols":["A"]}`))
+	s := &Server{Hub: h, Archive: arch}
+	req := func() int {
+		_, code := s.replayFrom(httptest.NewRequest("GET", "/v1/replay?epoch=e2&after=1", nil), hub.Filter{})
+		return code
+	}
+	// One free slot: the log holds the cursor, so 503 (retry), not 409.
+	if code := req(); code != http.StatusServiceUnavailable || arch.opened != 1 {
+		t.Fatalf("status %d after %d lookups; want 503 after 1", code, arch.opened)
+	}
+	for range cap(s.archiveSlots()) {
+		s.archiveSlots() <- struct{}{}
+	}
+	if code := req(); code != http.StatusServiceUnavailable || arch.opened != 1 {
+		t.Fatalf("with every slot taken: status %d after %d lookups; want 503 without a lookup", code, arch.opened)
+	}
+}

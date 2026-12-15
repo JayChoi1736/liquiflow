@@ -7,6 +7,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -98,6 +99,7 @@ type Hub struct {
 
 	mu           sync.Mutex
 	subs         map[*Subscriber]struct{}
+	ready        chan struct{} // closed while hello != nil
 	hello        []byte
 	symbols      []string
 	books        map[string]*snapshot
@@ -139,6 +141,7 @@ func NewWithJournal(queueLen, events, bytes int) *Hub {
 		journalLimit:      events,
 		journalBytesLimit: bytes,
 		epoch:             newEpoch(),
+		ready:             make(chan struct{}),
 		subs:              make(map[*Subscriber]struct{}),
 		books:             make(map[string]*snapshot),
 	}
@@ -149,6 +152,7 @@ func (h *Hub) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.hello = nil
+	h.notReadyLocked()
 	h.symbols = nil
 	h.books = make(map[string]*snapshot)
 	h.clearJournalLocked()
@@ -166,6 +170,7 @@ func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.hello = nil
+	h.notReadyLocked()
 	h.symbols = nil
 	h.books = make(map[string]*snapshot)
 	h.clearJournalLocked()
@@ -177,6 +182,7 @@ func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 		case feed.TypeHello:
 			h.hello = ev.Raw
 			h.symbols = append([]string(nil), ev.Symbols...)
+			h.readyLocked()
 		case feed.TypeDepth:
 			h.book(ev.Sym).depth = ev.Raw
 		case feed.TypeBBO:
@@ -285,6 +291,7 @@ func (h *Hub) Publish(ev feed.Event) {
 	case feed.TypeHello:
 		h.hello = ev.Raw
 		h.symbols = append([]string(nil), ev.Symbols...)
+		h.readyLocked()
 	case feed.TypeDepth:
 		h.book(ev.Sym).depth = ev.Raw
 	case feed.TypeBBO:
@@ -319,7 +326,50 @@ func (h *Hub) book(sym string) *snapshot {
 func (h *Hub) Subscribe(f Filter) *Subscriber {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.subscribeLocked(f)
+}
 
+// SubscribeReady is Subscribe, but first waits until the hub has state
+// (a hello, from the feed or a restored checkpoint), so the subscriber's
+// queue is sized for the whole snapshot. It returns ctx's error if ctx
+// ends first.
+func (h *Hub) SubscribeReady(ctx context.Context, f Filter) (*Subscriber, error) {
+	for {
+		h.mu.Lock()
+		if h.hello != nil {
+			s := h.subscribeLocked(f)
+			h.mu.Unlock()
+			return s, nil
+		}
+		ready := h.ready
+		h.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ready:
+		}
+	}
+}
+
+// readyLocked and notReadyLocked keep h.ready closed exactly while h.hello
+// is set.
+func (h *Hub) readyLocked() {
+	select {
+	case <-h.ready:
+	default:
+		close(h.ready)
+	}
+}
+
+func (h *Hub) notReadyLocked() {
+	select {
+	case <-h.ready:
+		h.ready = make(chan struct{})
+	default:
+	}
+}
+
+func (h *Hub) subscribeLocked(f Filter) *Subscriber {
 	// Room for the full snapshot on top of the live queue.
 	c := make(chan []byte, h.queueLen+1+2*len(h.books))
 	s := &Subscriber{C: c, c: c, filter: f}

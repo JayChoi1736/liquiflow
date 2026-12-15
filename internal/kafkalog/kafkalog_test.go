@@ -216,6 +216,8 @@ func TestArchiveOpen(t *testing.T) {
 		{"0000000000000001", 5}, // older than anything retained
 		{fx.epoch1 + "x", 5},    // unknown epoch between the two
 		{fx.epoch1, 3},          // before the epoch's first retained event
+		{fx.epoch1, 31},         // past the epoch's last event
+		{fx.epoch2, 6},          // past the end of the log
 	} {
 		if _, err := a.Open(ctx, tc.epoch, tc.after); !errors.Is(err, kafkalog.ErrNotRetained) {
 			t.Errorf("Open(%s, %d) err = %v, want ErrNotRetained", tc.epoch, tc.after, err)
@@ -242,13 +244,16 @@ func deleteBefore(t *testing.T, ctx context.Context, opts []kgo.Opt, offset int6
 }
 
 // If retention removed the events right after the checkpoint, the gateway
-// must not restore it (its state would miss those events) and stays unready.
+// must not restore it (its state would miss those events): it stays unready
+// for the rest of that epoch and syncs at the next epoch's hello.
 func TestSourceRefusesCheckpointBeforeRetainedLog(t *testing.T) {
 	fx := newFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	deleteBefore(t, ctx, fx.opts, 15) // the checkpoint is at offset 11
-	var restored, emitted atomic.Int32
+	var restored atomic.Int32
+	var mu sync.Mutex
+	var got []string
 	src := &kafkalog.Source{
 		Opts: fx.opts, Topic: kafkalog.DefaultTopic, CheckpointTopic: kafkalog.DefaultCheckpointTopic,
 		OnRestore:     func(string, uint64, []feed.Event) { restored.Add(1) },
@@ -256,9 +261,148 @@ func TestSourceRefusesCheckpointBeforeRetainedLog(t *testing.T) {
 	}
 	runCtx, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer stop()
-	_ = src.Run(runCtx, func(feed.Event) { emitted.Add(1) })
-	if restored.Load() != 0 || emitted.Load() != 0 {
-		t.Fatalf("restored %d times, emitted %d events from a broken log", restored.Load(), emitted.Load())
+	_ = src.Run(runCtx, func(ev feed.Event) {
+		mu.Lock()
+		got = append(got, fmt.Sprintf("%s/%s/%d", ev.Epoch, ev.Type, ev.Seq))
+		mu.Unlock()
+	})
+	e2 := fx.epoch2
+	want := []string{e2 + "/hello/1", e2 + "/trade/2", e2 + "/trade/3", e2 + "/trade/4", e2 + "/trade/5"}
+	if restored.Load() != 0 || fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("restored %d times, emitted %v; want no restore and %v", restored.Load(), got, want)
+	}
+}
+
+// rawLog is a fake Kafka whose events topic holds exactly the given lines.
+func rawLog(t *testing.T, lines ...string) ([]kgo.Opt, *kgo.Client) {
+	t.Helper()
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	opts := []kgo.Opt{kgo.SeedBrokers(cluster.ListenAddrs()...)}
+	prod, err := kgo.NewClient(append(opts, kgo.DefaultProduceTopic(kafkalog.DefaultTopic))...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(prod.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := kafkalog.EnsureTopics(ctx, prod, kafkalog.DefaultTopic, kafkalog.DefaultCheckpointTopic); err != nil {
+		t.Fatal(err)
+	}
+	produce(t, prod, lines...)
+	return opts, prod
+}
+
+func produce(t *testing.T, prod *kgo.Client, lines ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, l := range lines {
+		if err := prod.ProduceSync(ctx, &kgo.Record{Value: []byte(l)}).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// runSource runs a Source until stop is called, recording what it does.
+type sourceRun struct {
+	mu          sync.Mutex
+	events      []string
+	restores    int
+	disconnects int
+}
+
+func (r *sourceRun) snapshot() ([]string, int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.events...), r.restores, r.disconnects
+}
+
+func runSource(t *testing.T, opts []kgo.Opt) (*sourceRun, func()) {
+	t.Helper()
+	r := &sourceRun{}
+	src := &kafkalog.Source{
+		Opts: opts, Topic: kafkalog.DefaultTopic, CheckpointTopic: kafkalog.DefaultCheckpointTopic,
+		OnRestore:     func(string, uint64, []feed.Event) { r.mu.Lock(); r.restores++; r.mu.Unlock() },
+		OnDisconnect:  func() { r.mu.Lock(); r.disconnects++; r.mu.Unlock() },
+		RetryInterval: 20 * time.Millisecond,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = src.Run(ctx, func(ev feed.Event) {
+			r.mu.Lock()
+			r.events = append(r.events, fmt.Sprintf("%s/%d", ev.Type, ev.Seq))
+			r.mu.Unlock()
+		})
+	}()
+	return r, func() { cancel(); <-done }
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A seq gap inside an epoch (the bridge lost a record; Kafka offsets are
+// still consecutive) drops gateway state before any later event is served.
+func TestSourceStopsAtSeqGap(t *testing.T) {
+	opts, _ := rawLog(t,
+		`{"epoch":"e1","seq":1,"type":"hello","snapshot":true,"symbols":["A"]}`,
+		`{"epoch":"e1","seq":2,"type":"trade","sym":"A"}`,
+		`{"epoch":"e1","seq":3,"type":"trade","sym":"A"}`,
+		`{"epoch":"e1","seq":5,"type":"trade","sym":"A"}`,
+		`{"epoch":"e1","seq":6,"type":"trade","sym":"A"}`,
+		`not json`,
+	)
+	r, stop := runSource(t, opts)
+	defer stop()
+	eventually(t, "the gap", func() bool { _, _, d := r.snapshot(); return d > 0 })
+	time.Sleep(100 * time.Millisecond)
+	events, _, disconnects := r.snapshot()
+	if fmt.Sprint(events) != "[hello/1 trade/2 trade/3]" || disconnects != 1 {
+		t.Fatalf("emitted %v with %d disconnects; want hello/1 trade/2 trade/3, then 1 disconnect", events, disconnects)
+	}
+}
+
+// Started unsynced (no checkpoint, and the epoch's hello already deleted),
+// the source restores a checkpoint written later instead of waiting for a
+// hello that may never come.
+func TestSourceRestoresCheckpointWrittenWhileUnsynced(t *testing.T) {
+	opts, prod := rawLog(t,
+		`{"epoch":"e1","seq":1,"type":"hello","snapshot":true,"symbols":["A"]}`,
+		`{"epoch":"e1","seq":2,"type":"trade","sym":"A"}`,
+		`{"epoch":"e1","seq":3,"type":"trade","sym":"A"}`,
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	deleteBefore(t, ctx, opts, 1)
+	r, stop := runSource(t, opts)
+	defer stop()
+	time.Sleep(100 * time.Millisecond)
+	if events, restores, _ := r.snapshot(); len(events) != 0 || restores != 0 {
+		t.Fatalf("emitted %v, restored %d times before any checkpoint", events, restores)
+	}
+	cp, _ := json.Marshal(kafkalog.Checkpoint{Epoch: "e1", Offset: 2, Seq: 3, Events: []json.RawMessage{
+		json.RawMessage(`{"epoch":"e1","seq":1,"type":"hello","snapshot":true,"symbols":["A"]}`),
+	}})
+	if err := prod.ProduceSync(ctx, &kgo.Record{Topic: kafkalog.DefaultCheckpointTopic,
+		Key: kafkalog.Key(kafkalog.DefaultTopic), Value: cp}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	produce(t, prod, `{"epoch":"e1","seq":4,"type":"trade","sym":"A"}`)
+	eventually(t, "trade/4", func() bool { e, _, _ := r.snapshot(); return len(e) > 0 })
+	if events, restores, _ := r.snapshot(); fmt.Sprint(events) != "[trade/4]" || restores != 1 {
+		t.Fatalf("emitted %v after %d restores; want trade/4 after 1", events, restores)
 	}
 }
 

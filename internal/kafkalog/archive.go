@@ -113,8 +113,10 @@ func (a *Archive) Open(ctx context.Context, epoch string, after uint64) (*Reader
 	}
 	if prev, err := a.keyAt(ctx, lo-1); err != nil {
 		return nil, err
-	} else if prev.epoch != epoch {
-		return nil, ErrNotRetained // epoch unknown, or its start was deleted
+	} else if prev.epoch != epoch || prev.seq != after {
+		// Epoch unknown or its start deleted, or the cursor is past the
+		// epoch's last event (no gateway handed it out from this log).
+		return nil, ErrNotRetained
 	}
 	return newReader(a.Opts, a.Topic, lo)
 }

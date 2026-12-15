@@ -95,6 +95,7 @@ func main() {
 	if *kafka != "" {
 		kafkaOpts = []kgo.Opt{kgo.SeedBrokers(strings.Split(*kafka, ",")...)}
 		srv.Archive = server.KafkaArchive{Archive: &kafkalog.Archive{Opts: kafkaOpts, Topic: *kafkaTopic}}
+		srv.WaitReady = true // state arrives as a restored checkpoint
 	}
 	httpSrv := &http.Server{
 		Addr:              *addr,

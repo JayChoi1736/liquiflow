@@ -39,6 +39,11 @@ type Server struct {
 	// Archive serves replay cursors older than the hub's journal; nil
 	// answers them with 409.
 	Archive Archive
+	// WaitReady makes live streams subscribe only once the hub has state.
+	// Set it when the hub is restored from a checkpoint (-kafka): the
+	// restored snapshot then gets the same queue room as for any later
+	// subscriber. Feeds that may never send a hello leave it unset.
+	WaitReady bool
 
 	archiveOnce sync.Once
 	archiveSem  chan struct{}
@@ -238,7 +243,9 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 	var sub *hub.Subscriber
 	switch {
 	case rp == nil:
-		sub = s.Hub.Subscribe(f)
+		if sub = s.subscribe(r.Context(), f); sub == nil {
+			return
+		}
 		defer s.Hub.Unsubscribe(sub)
 	case rp.reader != nil:
 		err := s.catchUp(r.Context(), rp, f, func(msg []byte) error {
@@ -361,7 +368,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	var sub *hub.Subscriber
 	switch {
 	case rp == nil:
-		sub = s.Hub.Subscribe(f)
+		if sub = s.subscribe(ctx, f); sub == nil {
+			return
+		}
 		defer s.Hub.Unsubscribe(sub)
 	case rp.reader != nil:
 		err := s.catchUp(ctx, rp, f, func(msg []byte) error {
@@ -409,4 +418,17 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// subscribe subscribes to live events, waiting for hub state if WaitReady.
+// It returns nil if ctx ends first.
+func (s *Server) subscribe(ctx context.Context, f hub.Filter) *hub.Subscriber {
+	if !s.WaitReady {
+		return s.Hub.Subscribe(f)
+	}
+	sub, err := s.Hub.SubscribeReady(ctx, f)
+	if err != nil {
+		return nil
+	}
+	return sub
 }

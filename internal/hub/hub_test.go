@@ -1,10 +1,12 @@
 package hub
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 )
@@ -350,5 +352,42 @@ func TestHelloDropsOldEpochBooks(t *testing.T) {
 	h.Publish(ev(t, `{"epoch":"e2","seq":1,"type":"hello","snapshot":true,"symbols":["B"]}`))
 	if depth, _, err := h.Snapshot("A"); err == nil && depth != nil {
 		t.Fatalf("A still served from the old epoch: %s", depth)
+	}
+}
+
+// With a queue of 1, subscribers that wait for state (SubscribeReady) and
+// subscribers after the restore both get the whole restored snapshot.
+func TestSubscribeReadyGetsWholeRestoredSnapshot(t *testing.T) {
+	h := New(1)
+	early := make(chan *Subscriber)
+	go func() {
+		s, err := h.SubscribeReady(context.Background(), Filter{})
+		if err != nil {
+			t.Error(err)
+		}
+		early <- s
+	}()
+	time.Sleep(20 * time.Millisecond)
+	h.Restore("e1", 3, []feed.Event{
+		ev(t, `{"epoch":"e1","seq":1,"type":"hello","snapshot":true,"symbols":["A"]}`),
+		ev(t, `{"epoch":"e1","seq":2,"type":"depth","sym":"A"}`),
+		ev(t, `{"epoch":"e1","seq":3,"type":"bbo","sym":"A"}`),
+	})
+	subs := []*Subscriber{<-early, h.Subscribe(Filter{})}
+	for i, s := range subs {
+		if got := drain(s); len(got) != 3 {
+			t.Errorf("subscriber %d got %d messages, want 3", i, len(got))
+		}
+	}
+	if n := h.Stats().Subscribers; n != 2 {
+		t.Fatalf("%d subscribers registered, want 2", n)
+	}
+
+	// Waiting ends with ctx.
+	h.Reset()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := h.SubscribeReady(ctx, Filter{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SubscribeReady on an unready hub: %v", err)
 	}
 }

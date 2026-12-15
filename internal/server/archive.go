@@ -92,8 +92,15 @@ func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 			}
 			continue
 		case behind:
-			// Still behind: 503 (retry) if the log holds the cursor, else 409.
+			// Still behind: 503 (retry) if the log holds the cursor, else
+			// 409. The lookup counts against the archive replay limit.
+			select {
+			case s.archiveSlots() <- struct{}{}:
+			default:
+				return nil, http.StatusServiceUnavailable
+			}
 			rd, err := s.Archive.Open(r.Context(), epoch, seq)
+			<-s.archiveSlots()
 			if err != nil {
 				if errors.Is(err, kafkalog.ErrNotRetained) {
 					return nil, http.StatusConflict
