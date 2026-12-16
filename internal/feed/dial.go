@@ -2,9 +2,7 @@ package feed
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"strings"
 	"time"
@@ -27,22 +25,23 @@ type Remote struct {
 
 // Run blocks until ctx is cancelled.
 func (r *Remote) Run(ctx context.Context, emit func(Event)) error {
-	network, address := "tcp", r.Addr
+	mode, network, address := ModeTCP, "tcp", r.Addr
 	if path, ok := strings.CutPrefix(r.Addr, "unix:"); ok {
-		network, address = "unix", path
+		mode, network, address = ModeUnix, "unix", path
 	}
+	st := stateLog{mode: mode, attrs: []any{"addr", Redact(r.Addr)}}
 
 	const minBackoff, maxBackoff = 250 * time.Millisecond, 5 * time.Second
 	backoff := minBackoff
 	for {
-		connected, err := r.runOnce(ctx, network, address, emit)
+		connected, err := r.runOnce(ctx, network, address, &st, emit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if connected {
 			backoff = minBackoff
 		}
-		slog.Warn("engine connection lost; reconnecting", "addr", r.Addr, "err", err, "in", backoff)
+		st.retrying(ctx, err, backoff)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -52,14 +51,14 @@ func (r *Remote) Run(ctx context.Context, emit func(Event)) error {
 	}
 }
 
-func (r *Remote) runOnce(ctx context.Context, network, address string, emit func(Event)) (bool, error) {
+func (r *Remote) runOnce(ctx context.Context, network, address string, st *stateLog, emit func(Event)) (bool, error) {
 	d := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 15 * time.Second}
 	conn, err := d.DialContext(ctx, network, address)
 	if err != nil {
 		return false, err
 	}
 	defer conn.Close()
-	slog.Info("connected to engine", "addr", r.Addr)
+	st.connected(ctx)
 
 	// Unblock the reader when ctx is cancelled.
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -68,12 +67,16 @@ func (r *Remote) runOnce(ctx context.Context, network, address string, emit func
 	if r.OnConnect != nil {
 		r.OnConnect()
 	}
-	err = Read(ctx, conn, emit)
+	err = Read(ctx, conn, st.watch(ctx, emit))
 	if r.OnDisconnect != nil {
 		r.OnDisconnect()
 	}
 	if err == nil {
-		err = errors.New("engine closed the connection")
+		err = errEngineClosed
 	}
-	return true, fmt.Errorf("read: %w", err)
+	err = fmt.Errorf("read: %w", err)
+	if ctx.Err() == nil {
+		st.disconnected(ctx, err)
+	}
+	return true, err
 }

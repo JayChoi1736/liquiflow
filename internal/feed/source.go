@@ -64,17 +64,18 @@ type Process struct {
 
 // Run blocks until ctx is cancelled.
 func (p *Process) Run(ctx context.Context, emit func(Event)) error {
+	st := stateLog{mode: ModeProcess, attrs: []any{"path", p.Path, "args", RedactArgs(p.Args)}}
 	backoff := 500 * time.Millisecond
 	for {
 		started := time.Now()
-		err := p.runOnce(ctx, emit)
+		err := p.runOnce(ctx, &st, emit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if time.Since(started) > 10*time.Second {
 			backoff = 500 * time.Millisecond
 		}
-		slog.Error("engine exited; restarting", "err", err, "in", backoff)
+		st.retrying(ctx, err, backoff)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -84,7 +85,7 @@ func (p *Process) Run(ctx context.Context, emit func(Event)) error {
 	}
 }
 
-func (p *Process) runOnce(ctx context.Context, emit func(Event)) error {
+func (p *Process) runOnce(ctx context.Context, st *stateLog, emit func(Event)) error {
 	cmd := exec.CommandContext(ctx, p.Path, p.Args...)
 	cmd.Stderr = os.Stderr
 	// Ask the engine to stop cleanly; it flushes and exits on SIGTERM.
@@ -99,20 +100,24 @@ func (p *Process) runOnce(ctx context.Context, emit func(Event)) error {
 		p.OnStart()
 	}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start engine %q: %w", p.Path, err)
+		return fmt.Errorf("start engine: %w", err)
 	}
-	slog.Info("engine started", "pid", cmd.Process.Pid, "path", p.Path, "args", p.Args)
+	st.connected(ctx, "pid", cmd.Process.Pid)
 
-	readErr := Read(ctx, stdout, emit)
+	readErr := Read(ctx, stdout, st.watch(ctx, emit))
 	waitErr := cmd.Wait()
 	if p.OnDisconnect != nil {
 		p.OnDisconnect()
 	}
-	if readErr != nil && !errors.Is(readErr, context.Canceled) {
-		return readErr
+	err = errEngineExited
+	switch {
+	case readErr != nil && !errors.Is(readErr, context.Canceled):
+		err = readErr
+	case waitErr != nil:
+		err = waitErr
 	}
-	if waitErr != nil {
-		return waitErr
+	if ctx.Err() == nil {
+		st.disconnected(ctx, err)
 	}
-	return errors.New("engine exited")
+	return err
 }

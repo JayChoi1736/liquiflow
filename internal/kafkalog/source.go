@@ -44,7 +44,8 @@ type position struct {
 	lostAt int64 // when unsynced: a checkpoint must cover offsets below this
 }
 
-const reasonDisconnect = "bridge disconnected from the engine"
+// kindDisconnect is the err_kind of a bridge disconnect marker.
+const kindDisconnect = "disconnect_marker"
 
 // Run blocks until ctx is cancelled.
 func (s *Source) Run(ctx context.Context, emit func(feed.Event)) error {
@@ -76,14 +77,16 @@ func (s *Source) disconnect() {
 // start finds where to begin: after the latest checkpoint if the log still
 // continues it, else at the log start, unsynced.
 func (s *Source) start(ctx context.Context) (position, error) {
-	for {
+	for attempt := 1; ; attempt++ {
 		start, _, err := bounds(ctx, s.Opts, s.Topic)
 		if err == nil {
 			var pos position
 			var ok bool
 			if pos, ok, err = s.tryRestore(ctx, start); err == nil {
 				if !ok {
-					slog.Info("no usable checkpoint; reading the event log from its start, unsynced until a hello or checkpoint", "start", start)
+					feed.LogState(ctx, slog.LevelInfo, feed.ModeKafka, feed.StateUnready, "topic", s.Topic,
+						"err_kind", "no_checkpoint", "reason", "no usable checkpoint; reading the event log from its start until a hello or checkpoint",
+						"offset", start)
 					pos = position{from: start, lostAt: start}
 				}
 				return pos, nil
@@ -92,7 +95,8 @@ func (s *Source) start(ctx context.Context) (position, error) {
 		if ctx.Err() != nil {
 			return position{}, ctx.Err()
 		}
-		slog.Warn("reading event log bounds or checkpoint failed; retrying", "err", err)
+		feed.LogState(ctx, slog.LevelWarn, feed.ModeKafka, feed.StateRetrying, "topic", s.Topic,
+			"attempt", attempt, "backoff", s.retry(), "reason", "reading event log bounds or checkpoint failed", "err", err)
 		select {
 		case <-ctx.Done():
 			return position{}, ctx.Err()
@@ -127,7 +131,8 @@ func (s *Source) tryRestore(ctx context.Context, lostAt int64) (pos position, ok
 	if s.OnRestore != nil {
 		s.OnRestore(cp.Epoch, cp.Seq, events)
 	}
-	slog.Info("restored checkpoint", "epoch", cp.Epoch, "seq", cp.Seq, "offset", cp.Offset, "events", len(events))
+	feed.LogState(ctx, slog.LevelInfo, feed.ModeKafka, feed.StateReady, "topic", s.Topic,
+		"source", "checkpoint", "epoch", cp.Epoch, "seq", cp.Seq, "offset", cp.Offset, "events", len(events))
 	return position{from: next, synced: true, epoch: cp.Epoch, seq: cp.Seq}, true, nil
 }
 
@@ -144,22 +149,25 @@ func (s *Source) read(ctx context.Context, pos position, emit func(feed.Event)) 
 		return pos, err
 	}
 	defer cl.Close()
-	slog.Info("reading event log", "topic", s.Topic, "from_offset", pos.from, "synced", pos.synced)
+	feed.LogState(ctx, slog.LevelInfo, feed.ModeKafka, feed.StateConnected, "topic", s.Topic,
+		"offset", pos.from, "synced", pos.synced)
 
-	lose := func(offset int64, why string, args ...any) {
+	// lose drops gateway state; kind is the err_kind token for why.
+	lose := func(offset int64, kind, why string, args ...any) {
 		if pos.synced {
 			level := slog.LevelError
-			if why == reasonDisconnect {
+			if kind == kindDisconnect {
 				level = slog.LevelInfo // normal: the bridge reconnects with a new epoch
 			}
-			slog.Log(ctx, level, "gateway unready until the next hello or checkpoint",
-				append([]any{"reason", why, "offset", offset}, args...)...)
+			feed.LogState(ctx, level, feed.ModeKafka, feed.StateUnready,
+				append([]any{"topic", s.Topic, "err_kind", kind, "reason", why, "offset", offset}, args...)...)
 			s.disconnect()
 		}
 		pos.synced = false
 		pos.lostAt = max(pos.lostAt, offset+1)
 	}
 	lastCheck := time.Now()
+	fetchFails, restoreFails := 0, 0
 	for {
 		pctx, cancel := ctx, context.CancelFunc(func() {})
 		if !pos.synced {
@@ -172,38 +180,45 @@ func (s *Source) read(ctx context.Context, pos position, emit func(feed.Event)) 
 		}
 		fetches.EachError(func(t string, p int32, err error) {
 			if pctx.Err() == nil {
-				slog.Warn("event log fetch error", "topic", t, "err", err)
+				fetchFails++
+				feed.LogState(ctx, slog.LevelWarn, feed.ModeKafka, feed.StateRetrying, "topic", t,
+					"attempt", fetchFails, "reason", "event log fetch failed", "err", err)
 			}
 		})
 		fetches.EachRecord(func(r *kgo.Record) {
+			fetchFails = 0
 			if r.Offset != pos.from {
-				lose(r.Offset, "offsets skipped", "expected_offset", pos.from)
+				lose(r.Offset, "offset_gap", "offsets skipped", "expected_offset", pos.from)
 			}
 			pos.from = r.Offset + 1
 			ev, err := feed.Parse(r.Value)
 			if err != nil {
-				lose(r.Offset, "malformed event", "err", err)
+				lose(r.Offset, "malformed", "malformed event", "err", err.Error())
 				return
 			}
 			switch {
 			case ev.Type == feed.TypeDisconnect:
-				lose(r.Offset, reasonDisconnect)
+				lose(r.Offset, kindDisconnect, "bridge disconnected from the engine")
 				return
 			case ev.Type == feed.TypeHello:
+				if !pos.synced {
+					feed.LogState(ctx, slog.LevelInfo, feed.ModeKafka, feed.StateReady, "topic", s.Topic,
+						"source", "hello", "epoch", ev.Epoch, "seq", ev.Seq, "offset", r.Offset)
+				}
 				pos.synced, pos.epoch, pos.seq = true, ev.Epoch, ev.Seq
 			case !pos.synced:
 				return
 			case ev.Epoch != pos.epoch:
-				lose(r.Offset, "epoch changed without a hello", "epoch", ev.Epoch)
+				lose(r.Offset, "epoch_changed", "epoch changed without a hello", "epoch", ev.Epoch)
 				return
 			case ev.Snapshot:
 				// Snapshot events after a hello reuse its seq.
 				if ev.Seq != pos.seq {
-					lose(r.Offset, "snapshot seq mismatch", "seq", ev.Seq, "want", pos.seq)
+					lose(r.Offset, "snapshot_seq", "snapshot seq mismatch", "seq", ev.Seq, "want", pos.seq)
 					return
 				}
 			case ev.Seq != pos.seq+1:
-				lose(r.Offset, "seq gap", "seq", ev.Seq, "want", pos.seq+1)
+				lose(r.Offset, "seq_gap", "seq gap", "seq", ev.Seq, "want", pos.seq+1)
 				return
 			default:
 				pos.seq = ev.Seq
@@ -213,8 +228,12 @@ func (s *Source) read(ctx context.Context, pos position, emit func(feed.Event)) 
 		if !pos.synced && time.Since(lastCheck) >= s.retry() {
 			lastCheck = time.Now()
 			next, ok, err := s.tryRestore(ctx, pos.lostAt)
-			if err != nil && ctx.Err() == nil {
-				slog.Warn("reading checkpoint failed", "err", err)
+			if err == nil {
+				restoreFails = 0
+			} else if ctx.Err() == nil {
+				restoreFails++
+				feed.LogState(ctx, slog.LevelWarn, feed.ModeKafka, feed.StateRetrying, "topic", s.Topic,
+					"attempt", restoreFails, "backoff", s.retry(), "reason", "reading checkpoint failed", "err", err)
 			}
 			if ok {
 				return next, nil
