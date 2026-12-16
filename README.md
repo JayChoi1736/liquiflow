@@ -89,9 +89,19 @@ Subscription `symbols` must match names announced by the engine's current `hello
 | `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
 | `GET /v1/symbols` | symbols announced by the engine |
-| `GET /healthz` | stats; returns 503 while disconnected from the engine |
+| `GET /healthz` | stats and feed readiness (below); returns 503 while the feed is not ready |
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
+
+**Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
+
+| Field | Meaning |
+|---|---|
+| `engine_ready` | The feed is ready: the gateway holds a current `hello` (from the engine, or from a Kafka checkpoint/log with `-kafka`) and serves snapshots. `false` before the first `hello`, after an engine disconnect or exit, and with `-kafka` while the bridge is disconnected or the gateway found a gap in the log. |
+| `feed_disconnects` | Times `engine_ready` went from `true` to `false`. |
+| `feed_reconnects` | Times `engine_ready` went from `false` back to `true` after the first ready. The first ready is not a reconnect, and failed connection attempts are not counted (see the logs for those). |
+
+Both counters start at 0 when the gateway process starts and are kept only in memory: they reset on every gateway restart and are per gateway. A new engine `hello` while already ready (for example a new epoch in the Kafka log without a disconnect marker) changes neither. Reading them: `engine_ready:false` with both counters 0 means the feed has never been ready since start; `feed_disconnects` equal to `feed_reconnects` with `engine_ready:true` means every outage so far recovered; `feed_disconnects` growing between two reads means repeated outages. `-stdin` never disconnects, so its counters stay 0.
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
@@ -169,7 +179,7 @@ Credentials never appear in these records: the userinfo of an address (`user:pw@
 | Recovery | Fresh snapshot on reconnect; with `-kafka`, cursor resume on any gateway and across gateway restarts within Kafka retention (not across engine or bridge restarts) | Resume across bridge restarts with redundant bridges; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
 | Users | Anonymous, single region | Auth, entitlements, plans, rate limits, metering, many concurrent connections across regions |
-| Operations | Logs, `/healthz`, `lfbench` throughput / latency / concurrent-subscriber probes, slow-consumer isolation check | Metrics, tracing, alerting, SLOs, data-quality monitoring, status page |
+| Operations | Logs, `/healthz` (feed readiness, disconnect/reconnect counters), `lfbench` throughput / latency / concurrent-subscriber probes, slow-consumer isolation check | Metrics, tracing, alerting, SLOs, data-quality monitoring, status page |
 
 ### Target architecture
 
