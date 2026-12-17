@@ -36,3 +36,10 @@ add_executable(bind-policy-test tests/bind_policy.cpp src/output.cpp)
 target_include_directories(bind-policy-test PRIVATE src)
 target_compile_options(bind-policy-test PRIVATE -Wall -Wextra -UNDEBUG)
 add_test(NAME bind-policy COMMAND bind-policy-test)
+
+add_executable(same-price-book-test tests/same_price_book.cpp
+  src/engine.cpp src/output.cpp)
+target_include_directories(same-price-book-test PRIVATE src)
+target_link_libraries(same-price-book-test PRIVATE liquibook)
+target_compile_options(same-price-book-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME same-price-book COMMAND same-price-book-test)
