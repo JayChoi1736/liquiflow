@@ -337,4 +337,6 @@ make isolation-test # Unix-socket slow-consumer isolation (engine + lfbench)
 
 `lfbench -engine unix:/path -isolation -hold 4s -timeout 25s` also runs against an already running engine (its output confirms EOF and fast sequence continuity; use the engine log to confirm the *reason* for EOF). This is a regression check, not a throughput comparison or a claim of performance improvement.
 
+Pull requests target `dev`; `main` holds released code. CI is described in [docs/ci.md](docs/ci.md), branches and the release-candidate flow in [docs/release.md](docs/release.md).
+
 `third_party/liquibook` points at our fork, [JayChoi1736/liquibook](https://github.com/JayChoi1736/liquibook). Commit changes in the fork, and push the fork before pushing this repo.

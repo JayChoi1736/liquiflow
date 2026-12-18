@@ -1,0 +1,165 @@
+# Release candidate: started by scripts/release_rc.sh pushing a vX.Y.Z-rc.N tag.
+# Runs the full test suite, builds linux-amd64 binaries, publishes them as a GitHub
+# pre-release, and opens a sign-off/vX.Y.Z-rc.N -> main PR. Merging that PR runs
+# release-promote.yml. Flow and token setup are documented in docs/release.md.
+name: Release Candidate
+
+on:
+  push:
+    tags:
+      - 'v*.*.*-rc.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Parse version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.parse.outputs.tag }}
+      base: ${{ steps.parse.outputs.base }}
+    steps:
+      - id: parse
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+            echo "::error::Not an RC tag: $TAG (expected vX.Y.Z-rc.N)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "base=${TAG%%-rc.*}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Test and build binaries
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Set version
+        run: ./scripts/set_version.sh "${BASE#v}"
+        env:
+          BASE: ${{ needs.version.outputs.base }}
+      # Engine ctest and Python tests, go vet, go test -race, viewer test, engine sanity run.
+      - run: make test
+      - name: Package
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          pkg=dist/liquiflow-linux-amd64
+          mkdir -p "$pkg"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+            -o "$pkg/" ./cmd/liquiflow ./cmd/lfbench ./cmd/lfbridge
+          cp engine/build/liquiflow-engine VERSION README.md "$pkg/"
+          tar -C dist -czf "dist/liquiflow-${TAG}-linux-amd64.tar.gz" liquiflow-linux-amd64
+          (cd dist && sha256sum ./*.tar.gz > "liquiflow-${TAG}-SHA256SUMS")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            dist/*.tar.gz
+            dist/*-SHA256SUMS
+          if-no-files-found: error
+
+  prerelease:
+    name: GitHub pre-release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - name: Create pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets only"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --prerelease \
+              --title "$TAG" --notes "Release candidate. linux-amd64 binaries built from \`$TAG\`; sign-off PR: \`sign-off/$TAG\` -> \`main\`."
+          fi
+
+  sign-off:
+    name: Sign-off PR
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      BASE: ${{ needs.version.outputs.base }}
+      BRANCH: sign-off/${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - name: Push sign-off branch
+        run: |
+          if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null; then
+            echo "$BRANCH already exists; not pushing"
+            exit 0
+          fi
+          git switch -c "$BRANCH"
+          ./scripts/set_version.sh "${BASE#v}"
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "chore: bump version to ${BASE}"
+          fi
+          git push origin "$BRANCH"
+      - name: Open sign-off PR
+        env:
+          # A PR opened with GITHUB_TOKEN does not trigger CI, so required
+          # checks never report. GH_PAT (docs/release.md) avoids that.
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          HAS_PAT: ${{ secrets.GH_PAT != '' }}
+          GH_REPO: ${{ github.repository }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ "$HAS_PAT" != "true" ]; then
+            echo "::warning::GH_PAT is not set: CI will not start on the sign-off PR. Close and reopen the PR to start it, or add GH_PAT (docs/release.md)."
+          fi
+          existing=$(gh pr list --head "$BRANCH" --base main --state all --json url --jq '.[0].url')
+          if [ -n "$existing" ]; then
+            echo "Sign-off PR already exists: $existing"
+            exit 0
+          fi
+          body=$(cat <<EOF
+          ## Sign-off: ${TAG}
+
+          - RC tag: \`${TAG}\` (\`${GITHUB_SHA::7}\`)
+          - Binaries: ${REPO_URL}/releases/tag/${TAG}
+          - Version on merge: \`${BASE}\` (\`VERSION\` set by \`scripts/set_version.sh\`)
+
+          ### Checklist
+          - [ ] Engine and gateway start from the release tarball
+          - [ ] Main flows checked (viewer, SSE/WebSocket stream, lfbridge if used)
+
+          ### Merge
+          Use **Create a merge commit** (squash is disabled on \`main\`).
+          Merging tags \`${BASE}\`, publishes the GitHub Release, and opens a \`main\` -> \`dev\` backmerge PR.
+          An older open sign-off PR for the same version can be closed.
+          EOF
+          )
+          gh pr create --base main --head "$BRANCH" --title "release: sign-off ${TAG}" --body "$body"
