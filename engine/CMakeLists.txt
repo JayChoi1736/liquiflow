@@ -37,6 +37,11 @@ target_include_directories(bind-policy-test PRIVATE src)
 target_compile_options(bind-policy-test PRIVATE -Wall -Wextra -UNDEBUG)
 add_test(NAME bind-policy COMMAND bind-policy-test)
 
+add_executable(auth-policy-test tests/auth_policy.cpp src/output.cpp)
+target_include_directories(auth-policy-test PRIVATE src)
+target_compile_options(auth-policy-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME auth-policy COMMAND auth-policy-test)
+
 add_executable(same-price-book-test tests/same_price_book.cpp
   src/engine.cpp src/output.cpp)
 target_include_directories(same-price-book-test PRIVATE src)

@@ -116,9 +116,11 @@ func TestRemoteLogsReconnectStates(t *testing.T) {
 
 	_, states := logs()
 	got := summary(states)
+	// Connection 2 sends nothing, so the engine never accepted it: Dial
+	// fails and no connected/disconnected pair is logged for it.
 	want := []string{
 		"connected/0", "ready/0", "disconnected/0/eof", "retrying/1/eof",
-		"connected/1", "disconnected/1/eof", "retrying/2/eof", "retrying/3/refused",
+		"retrying/2/eof", "retrying/3/refused",
 	}
 	if strings.Join(got[:min(len(got), len(want))], " ") != strings.Join(want, " ") {
 		t.Fatalf("states = %v\nwant prefix %v", got, want)
@@ -128,8 +130,11 @@ func TestRemoteLogsReconnectStates(t *testing.T) {
 			t.Fatalf("record lacks feed=tcp, addr or msg: %v", r)
 		}
 	}
-	if states[1]["seq"] != 1.0 || states[2]["was_ready"] != true || states[5]["was_ready"] != false {
+	if states[1]["seq"] != 1.0 || states[2]["was_ready"] != true {
 		t.Fatalf("ready seq / was_ready wrong: %v", states)
+	}
+	if states[4]["err"] != "before sending data: engine closed the connection" {
+		t.Fatalf("unaccepted connection err = %v", states[4]["err"])
 	}
 	if states[3]["backoff"] == nil || states[3]["err"] != "read: engine closed the connection" {
 		t.Fatalf("retrying record lacks backoff or err: %v", states[3])

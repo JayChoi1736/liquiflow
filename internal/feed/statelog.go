@@ -63,6 +63,7 @@ var (
 // ErrKind classifies err into a short stable token for log queries.
 func ErrKind(err error) string {
 	var (
+		authErr *AuthError
 		dnsErr  *net.DNSError
 		exitErr *exec.ExitError
 		netErr  net.Error
@@ -72,6 +73,8 @@ func ErrKind(err error) string {
 		return ""
 	case errors.Is(err, context.Canceled):
 		return "canceled"
+	case errors.As(err, &authErr):
+		return "auth"
 	case errors.Is(err, errEngineClosed), errors.Is(err, io.EOF):
 		return "eof"
 	case errors.Is(err, syscall.ECONNREFUSED):
@@ -163,7 +166,13 @@ func (s *stateLog) disconnected(ctx context.Context, err error) {
 	s.ready = false
 }
 
+// retrying logs a refused authentication at ERROR: retrying cannot fix it
+// until the token file changes.
 func (s *stateLog) retrying(ctx context.Context, err error, backoff time.Duration) {
 	s.attempt++
-	s.log(ctx, slog.LevelWarn, StateRetrying, "backoff", backoff, "err", err)
+	level := slog.LevelWarn
+	if ErrKind(err) == "auth" {
+		level = slog.LevelError
+	}
+	s.log(ctx, level, StateRetrying, "backoff", backoff, "err", err)
 }

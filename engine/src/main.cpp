@@ -4,7 +4,8 @@
 //
 //   liquiflow-engine [--symbols BTC-USD:6500000,ETH-USD:350000]
 //                    [--rate 200] [--max-actions N] [--seed S]
-//                    [--listen 127.0.0.1:9100 | --listen unix:/tmp/lf.sock]
+//                    [--listen 127.0.0.1:9100 --auth-token-file PATH |
+//                     --listen unix:/tmp/lf.sock]
 
 #include "event_sink.h"
 #include "output.h"
@@ -35,10 +36,13 @@ void usage(const char* argv0) {
       "  --max-actions N    stop after N actions, 0 = forever (default 0)\n"
       "  --seed N           RNG seed, 0 = random (default 0)\n"
       "  --listen ADDR      publish to clients on host:port or unix:/path\n"
-      "                     instead of stdout (default: stdout); a non-loopback\n"
-      "                     host:port also needs --allow-external-bind\n"
-      "  --allow-external-bind  permit a non-loopback TCP bind; the port has no\n"
-      "                     authentication or encryption\n"
+      "                     instead of stdout (default: stdout); host:port needs\n"
+      "                     --auth-token-file, and a non-loopback host also\n"
+      "                     --allow-external-bind\n"
+      "  --auth-token-file PATH  tokens TCP clients must present (one per line,\n"
+      "                     32-256 chars; re-read on every connection)\n"
+      "  --allow-external-bind  permit a non-loopback TCP bind; the traffic,\n"
+      "                     including the token, is not encrypted\n"
       "  --max-backlog-mb N disconnect a client whose unsent backlog exceeds\n"
       "                     N MiB (default 64)\n",
       argv0);
@@ -65,6 +69,7 @@ int main(int argc, char** argv) {
   liquiflow::SimConfig cfg;
   std::string symbols = "BTC-USD:6500000,ETH-USD:350000,SOL-USD:15000";
   std::string listen;
+  std::string token_file;
   bool allow_external_bind = false;
   size_t max_backlog_mb = 64;
 
@@ -82,6 +87,7 @@ int main(int argc, char** argv) {
     else if (arg("--max-actions")) cfg.max_actions = std::strtoull(argv[++i], nullptr, 10);
     else if (arg("--seed")) cfg.seed = std::strtoull(argv[++i], nullptr, 10);
     else if (arg("--listen")) listen = argv[++i];
+    else if (arg("--auth-token-file")) token_file = argv[++i];
     else if (std::strcmp(argv[i], "--allow-external-bind") == 0) allow_external_bind = true;
     else if (arg("--max-backlog-mb")) max_backlog_mb = std::strtoull(argv[++i], nullptr, 10);
     else {
@@ -99,6 +105,10 @@ int main(int argc, char** argv) {
   std::unique_ptr<liquiflow::Output> out;
   liquiflow::SocketPublisher* publisher = nullptr;
   if (listen.empty()) {
+    if (!token_file.empty()) {
+      std::fprintf(stderr, "liquiflow-engine: --auth-token-file needs --listen host:port\n");
+      return 2;
+    }
     // Large stdout buffer; the simulator flushes explicitly.
     static char outbuf[1 << 16];
     std::setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));
@@ -106,7 +116,7 @@ int main(int argc, char** argv) {
   } else {
     try {
       auto p = std::make_unique<liquiflow::SocketPublisher>(
-          listen, max_backlog_mb << 20, allow_external_bind);
+          listen, max_backlog_mb << 20, allow_external_bind, token_file);
       publisher = p.get();
       out = std::move(p);
     } catch (const std::exception& e) {

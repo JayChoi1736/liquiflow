@@ -25,8 +25,8 @@ RUN useradd --system --uid 10001 --no-create-home liquiflow \
  && mkdir -p /run/liquiflow && chown liquiflow /run/liquiflow
 COPY --from=engine-build /src/engine/build/liquiflow-engine /usr/local/bin/
 USER liquiflow
-# Publish on a Unix socket in a volume shared with the gateway, so the
-# unauthenticated engine port is never exposed on a network.
+# Publish on a Unix socket in a volume shared with the gateway, so the engine
+# needs no TCP port (and no token) on a network.
 ENTRYPOINT ["liquiflow-engine"]
 CMD ["--listen", "unix:/run/liquiflow/engine.sock", "--rate", "500"]
 

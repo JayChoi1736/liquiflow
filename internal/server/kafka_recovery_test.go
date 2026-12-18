@@ -135,8 +135,8 @@ func TestKafkaFeedRecoversAfterBridgeDisconnect(t *testing.T) {
 			t.Fatalf("%s:\n got %+v\nwant %+v", step, got, want)
 		}
 	}
-	// newEpoch waits for the bridge's OnConnect, which runs after the dial
-	// and so may lag the engine's Accept.
+	// newEpoch waits for the bridge's OnConnect, which runs once the engine's
+	// first line arrives and so lags the engine's Accept.
 	newEpoch := func(prev string) string {
 		t.Helper()
 		for deadline := time.Now().Add(5 * time.Second); b.Epoch() == prev; time.Sleep(time.Millisecond) {

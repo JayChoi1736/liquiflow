@@ -13,8 +13,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace liquiflow {
@@ -83,6 +86,68 @@ bool bind_address_permitted(const sockaddr* addr, bool allow_external_bind) {
   return is_loopback(addr) || allow_external_bind;
 }
 
+bool parse_auth_tokens(const std::string& content,
+                       std::vector<std::string>& tokens, std::string* err) {
+  tokens.clear();
+  std::istringstream in(content);
+  std::string line;
+  for (size_t n = 1; std::getline(in, line); ++n) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty() || line[0] == '#') continue;
+    bool printable = std::all_of(line.begin(), line.end(), [](unsigned char ch) {
+      return ch > 0x20 && ch < 0x7f;
+    });
+    if (!printable || line.size() < 32 || line.size() > 256) {
+      if (err) {
+        *err = "line " + std::to_string(n) +
+               ": a token must be 32-256 printable characters without spaces";
+      }
+      tokens.clear();
+      return false;
+    }
+    tokens.push_back(line);
+  }
+  if (tokens.empty()) {
+    if (err) *err = "no token in file";
+    return false;
+  }
+  return true;
+}
+
+const char* check_auth_line(const std::string& raw,
+                            const std::vector<std::string>& tokens) {
+  std::string_view line(raw);
+  if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+  constexpr std::string_view kPrefix = "AUTH ";
+  if (line.substr(0, kPrefix.size()) != kPrefix) {
+    return "authentication failed: malformed handshake (expected AUTH <token>)";
+  }
+  std::string_view got = line.substr(kPrefix.size());
+  if (got.empty()) return "authentication failed: missing token";
+  bool ok = false;
+  for (const auto& t : tokens) {
+    unsigned diff = t.size() != got.size();
+    for (size_t i = 0; i < t.size(); ++i) {
+      unsigned char g = i < got.size() ? static_cast<unsigned char>(got[i]) : 0;
+      diff |= static_cast<unsigned char>(t[i]) ^ g;
+    }
+    ok |= diff == 0;
+  }
+  return ok ? nullptr : "authentication failed: invalid token";
+}
+
+bool load_auth_tokens(const std::string& path, std::vector<std::string>& tokens,
+                      std::string* err) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) {
+    if (err) *err = std::string("cannot read: ") + std::strerror(errno);
+    return false;
+  }
+  std::ostringstream content;
+  content << f.rdbuf();
+  return parse_auth_tokens(content.str(), tokens, err);
+}
+
 // ------------------------------------------------------------ StdioOutput
 
 void StdioOutput::wait_until(SteadyTime deadline) {
@@ -93,9 +158,15 @@ void StdioOutput::wait_until(SteadyTime deadline) {
 // -------------------------------------------------------- SocketPublisher
 
 SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending,
-                                 bool allow_external_bind)
+                                 bool allow_external_bind,
+                                 const std::string& token_file)
     : addr_(addr), max_pending_(max_pending) {
   if (addr.rfind("unix:", 0) == 0) {
+    if (!token_file.empty()) {
+      throw std::runtime_error(
+          "--auth-token-file applies to TCP only; access to a Unix socket is "
+          "controlled by its file permissions");
+    }
     unix_path_ = addr.substr(5);
     sockaddr_un sa{};
     if (unix_path_.empty() || unix_path_.size() >= sizeof(sa.sun_path)) {
@@ -110,6 +181,17 @@ SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending,
       fail("bind " + addr);
     }
   } else {
+    if (token_file.empty()) {
+      throw std::runtime_error(
+          "TCP listen " + addr + " requires --auth-token-file; use a Unix "
+          "socket (unix:/path) for unauthenticated same-host consumers");
+    }
+    std::vector<std::string> tokens;
+    std::string err;
+    if (!load_auth_tokens(token_file, tokens, &err)) {
+      throw std::runtime_error("auth token file " + token_file + ": " + err);
+    }
+    token_file_ = token_file;
     auto colon = addr.rfind(':');
     if (colon == std::string::npos) {
       throw std::runtime_error("listen address must be host:port or unix:/path");
@@ -136,15 +218,16 @@ SocketPublisher::SocketPublisher(const std::string& addr, size_t max_pending,
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
       if (!bind_address_permitted(ai->ai_addr, allow_external_bind)) {
         throw std::runtime_error("refusing non-loopback bind " + addr +
-            ": engine TCP port has no authentication or encryption; "
+            ": engine TCP traffic, including the auth token, is not encrypted; "
             "pass --allow-external-bind only on a restricted private network "
-            "or behind an authenticated tunnel");
+            "or behind an encrypted tunnel");
       }
       if (!is_loopback(ai->ai_addr)) external = true;
     }
     if (external) {
       std::fprintf(stderr, "liquiflow-engine: WARNING: non-loopback bind %s; "
-                   "engine TCP port has no authentication or encryption\n", addr.c_str());
+                   "engine TCP traffic, including the auth token, is not encrypted\n",
+                   addr.c_str());
     }
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
       int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
@@ -175,7 +258,7 @@ SocketPublisher::~SocketPublisher() {
 
 void SocketPublisher::write(const std::string& line) {
   for (auto& c : clients_) {
-    if (c.dead) continue;
+    if (c.dead || !c.authed) continue;
     if (c.pending() + line.size() > max_pending_) {
       c.dead = true;
       // scripts/isolation.sh greps for this text; keep them in sync.
@@ -206,11 +289,71 @@ void SocketPublisher::accept_clients() {
       int one = 1;
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
-    Client c{fd, peer_name(ss), {}};
-    if (snapshot_) snapshot_(c.buf);
-    std::fprintf(stderr, "liquiflow-engine: client connected %s (%zu clients)\n",
-                 c.peer.c_str(), clients_.size() + 1);
+    Client c{};
+    c.fd = fd;
+    c.peer = peer_name(ss);
+    if (token_file_.empty()) {
+      if (snapshot_) snapshot_(c.buf);
+      std::fprintf(stderr, "liquiflow-engine: client connected %s (%zu clients)\n",
+                   c.peer.c_str(), clients_.size() + 1);
+    } else {
+      // No snapshot and no live data until the client authenticates.
+      c.authed = false;
+      c.auth_deadline = std::chrono::steady_clock::now() + kAuthTimeout;
+      std::fprintf(stderr, "liquiflow-engine: client connected %s, awaiting authentication\n",
+                   c.peer.c_str());
+    }
     clients_.push_back(std::move(c));
+  }
+}
+
+void SocketPublisher::authenticate(Client& c) {
+  auto nl = c.in.find('\n');
+  if (nl == std::string::npos) {
+    if (c.in.size() > kMaxAuthLine) {
+      reject(c, "authentication failed", "authentication failed: handshake line too long");
+    }
+    return;
+  }
+  std::string line = c.in.substr(0, nl);
+  c.in.clear();
+  c.in.shrink_to_fit();
+  // Re-read per handshake so rotating the file needs no restart.
+  std::vector<std::string> tokens;
+  std::string err;
+  if (!load_auth_tokens(token_file_, tokens, &err)) {
+    std::fprintf(stderr, "liquiflow-engine: auth token file %s unusable: %s\n",
+                 token_file_.c_str(), err.c_str());
+    reject(c, "authentication failed", "authentication failed: token file unusable");
+    return;
+  }
+  if (const char* why = check_auth_line(line, tokens)) {
+    reject(c, "authentication failed", why);
+    return;
+  }
+  c.authed = true;
+  if (snapshot_) snapshot_(c.buf);
+  size_t authed = 0;
+  for (auto& o : clients_) authed += o.authed && !o.dead;
+  std::fprintf(stderr, "liquiflow-engine: client %s authenticated (%zu clients)\n",
+               c.peer.c_str(), authed);
+}
+
+void SocketPublisher::reject(Client& c, const char* reply, const char* why) {
+  c.buf = std::string("{\"type\":\"error\",\"error\":\"") + reply + "\"}\n";
+  c.off = 0;
+  send_pending(c);  // best effort: one short line into an empty send buffer
+  c.dead = true;
+  c.why = why;
+}
+
+void SocketPublisher::expire_handshakes() {
+  auto now = std::chrono::steady_clock::now();
+  for (auto& c : clients_) {
+    if (!c.dead && !c.authed && now >= c.auth_deadline) {
+      reject(c, "authentication timeout",
+             "authentication failed: no AUTH line within the timeout");
+    }
   }
 }
 
@@ -236,17 +379,28 @@ void SocketPublisher::send_pending(Client& c) {
 }
 
 void SocketPublisher::drain_input(Client& c) {
-  // Clients don't send anything; reading only detects disconnects.
+  // Only the handshake line is kept; anything else clients send is ignored
+  // and read only to detect disconnects.
   char tmp[512];
   for (;;) {
     ssize_t n = ::recv(c.fd, tmp, sizeof(tmp), 0);
-    if (n > 0) continue;
+    if (n > 0) {
+      if (!c.authed && c.in.size() <= kMaxAuthLine) {
+        c.in.append(tmp, std::min(static_cast<size_t>(n), kMaxAuthLine + 1 - c.in.size()));
+      }
+      continue;
+    }
     if (n < 0 && errno == EINTR) continue;
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
     c.dead = true;
-    c.why = n == 0 ? "closed by peer" : "recv failed";
+    if (n == 0) {
+      c.why = c.authed ? "closed by peer" : "authentication failed: closed before AUTH line";
+    } else {
+      c.why = "recv failed";
+    }
     return;
   }
+  if (!c.authed) authenticate(c);
 }
 
 void SocketPublisher::reap() {
@@ -262,6 +416,11 @@ void SocketPublisher::reap() {
 
 void SocketPublisher::flush() {
   accept_clients();
+  // Unthrottled runs never poll, so read pending handshakes here.
+  for (auto& c : clients_) {
+    if (!c.authed && !c.dead) drain_input(c);
+  }
+  expire_handshakes();
   for (auto& c : clients_) send_pending(c);
   reap();
 }
@@ -272,8 +431,12 @@ void SocketPublisher::wait_until(SteadyTime deadline) {
     flush();
     auto now = std::chrono::steady_clock::now();
     if (now >= deadline) return;
-    int timeout_ms = static_cast<int>(
-        std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
+    auto wake = deadline;
+    for (auto& c : clients_) {
+      if (!c.authed) wake = std::min(wake, c.auth_deadline);
+    }
+    int timeout_ms = static_cast<int>(std::max<int64_t>(0,
+        std::chrono::ceil<std::chrono::milliseconds>(wake - now).count()));
 
     fds.clear();
     fds.push_back({listen_fd_, POLLIN, 0});

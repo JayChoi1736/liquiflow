@@ -271,12 +271,14 @@ func TestKafkaFeedUnreadyAfterSeqGap(t *testing.T) {
 	conn.Close()
 	conn = accept()
 	defer conn.Close()
-	epoch2 := newEpoch(epoch1)
 	send(conn,
 		`{"seq":1,"type":"hello","symbols":["A"]}`,
 		`{"seq":1,"type":"bbo","sym":"A","bid":null,"ask":null,"snapshot":true}`,
 		`{"seq":2,"ts":20,"type":"trade","sym":"A","px":110,"qty":2}`,
 	)
+	// The bridge starts the epoch once the engine's first line shows it
+	// accepted the connection (OnConnect runs after Dial).
+	epoch2 := newEpoch(epoch1)
 	wait("ready on the new epoch", state{
 		health: http.StatusOK, cursor: http.StatusOK, snapshot: http.StatusOK, ready: true,
 		disconnects: 1, reconnects: 1, epoch: epoch2, seq: 2,
