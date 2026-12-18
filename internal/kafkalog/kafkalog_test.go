@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -378,6 +379,7 @@ func TestSourceStopsAtSeqGap(t *testing.T) {
 // the source restores a checkpoint written later instead of waiting for a
 // hello that may never come.
 func TestSourceRestoresCheckpointWrittenWhileUnsynced(t *testing.T) {
+	states := captureStates(t)
 	opts, prod := rawLog(t,
 		`{"epoch":"e1","seq":1,"type":"hello","snapshot":true,"symbols":["A"]}`,
 		`{"epoch":"e1","seq":2,"type":"trade","sym":"A"}`,
@@ -403,6 +405,9 @@ func TestSourceRestoresCheckpointWrittenWhileUnsynced(t *testing.T) {
 	eventually(t, "trade/4", func() bool { e, _, _ := r.snapshot(); return len(e) > 0 })
 	if events, restores, _ := r.snapshot(); fmt.Sprint(events) != "[trade/4]" || restores != 1 {
 		t.Fatalf("emitted %v after %d restores; want trade/4 after 1", events, restores)
+	}
+	if got := strings.Join(states(), " "); !strings.Contains(got, "ready/<nil>/checkpoint") {
+		t.Fatalf("no ready-from-checkpoint state logged: %s", got)
 	}
 }
 

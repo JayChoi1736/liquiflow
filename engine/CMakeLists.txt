@@ -41,3 +41,10 @@ add_executable(auth-policy-test tests/auth_policy.cpp src/output.cpp)
 target_include_directories(auth-policy-test PRIVATE src)
 target_compile_options(auth-policy-test PRIVATE -Wall -Wextra -UNDEBUG)
 add_test(NAME auth-policy COMMAND auth-policy-test)
+
+add_executable(same-price-book-test tests/same_price_book.cpp
+  src/engine.cpp src/output.cpp)
+target_include_directories(same-price-book-test PRIVATE src)
+target_link_libraries(same-price-book-test PRIVATE liquibook)
+target_compile_options(same-price-book-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME same-price-book COMMAND same-price-book-test)

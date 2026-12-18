@@ -58,7 +58,7 @@ make run                                                          # gateway spaw
 Consumers (gateways, `lfbridge`, `lfbench`, your own services) reach the engine over a Unix socket or TCP.
 
 - **Unix socket** (`--listen unix:/path`): no token. The socket file's permissions and directory control access. Compose uses this.
-- **TCP** (`--listen host:port`): the engine refuses to start without `--auth-token-file PATH`. A client must send `AUTH <token>\n` as its first line within 5 s, and receives nothing before that, not even the snapshot. A missing, wrong or malformed token gets one line, `{"type":"error","error":"authentication failed"}` (or `"authentication timeout"`), and the connection is closed. The engine logs why, without the token: `client 10.0.0.7:51234 disconnected: authentication failed: invalid token`. The gateway and `lfbridge` log `engine refused authentication` with the reason and keep retrying with backoff (up to 5 s); the gateway's `/healthz` stays 503 meanwhile.
+- **TCP** (`--listen host:port`): the engine refuses to start without `--auth-token-file PATH`. A client must send `AUTH <token>\n` as its first line within 5 s, and receives nothing before that, not even the snapshot. A missing, wrong or malformed token gets one line, `{"type":"error","error":"authentication failed"}` (or `"authentication timeout"`), and the connection is closed. The engine logs why, without the token: `client 10.0.0.7:51234 disconnected: authentication failed: invalid token`. The gateway and `lfbridge` log each refusal as an ERROR `feed retrying` record with `err_kind=auth` and `err="engine rejected the connection: authentication failed"` (never the token), and keep retrying with backoff (up to 5 s), re-reading the token file on every attempt. The gateway's `/healthz` stays 503 meanwhile. A refused attempt is not a connection: it logs no `connected`/`disconnected` state, does not change `feed_disconnects`/`feed_reconnects`, and does not start a new `lfbridge` epoch.
 
 ```sh
 openssl rand -hex 32 > engine.token && chmod 600 engine.token
@@ -114,9 +114,19 @@ Subscription `symbols` must match names announced by the engine's current `hello
 | `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
 | `GET /v1/symbols` | symbols announced by the engine |
-| `GET /healthz` | stats; returns 503 while disconnected from the engine |
+| `GET /healthz` | stats and feed readiness (below); returns 503 while the feed is not ready |
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
+
+**Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
+
+| Field | Meaning |
+|---|---|
+| `engine_ready` | The feed is ready: the gateway holds a current `hello` (from the engine, or from a Kafka checkpoint/log with `-kafka`) and serves snapshots. `false` before the first `hello`, after an engine disconnect or exit, and with `-kafka` while the bridge is disconnected or the gateway found a gap in the log. |
+| `feed_disconnects` | Times `engine_ready` went from `true` to `false`. |
+| `feed_reconnects` | Times `engine_ready` went from `false` back to `true` after the first ready. The first ready is not a reconnect, and failed connection attempts are not counted (see the logs for those). |
+
+Both counters start at 0 when the gateway process starts and are kept only in memory: they reset on every gateway restart and are per gateway. A new engine `hello` while already ready (for example a new epoch in the Kafka log without a disconnect marker) changes neither. Reading them: `engine_ready:false` with both counters 0 means the feed has never been ready since start; `feed_disconnects` equal to `feed_reconnects` with `engine_ready:true` means every outage so far recovered; `feed_disconnects` growing between two reads means repeated outages. `-stdin` never disconnects, so its counters stay 0.
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
@@ -159,6 +169,32 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `-checkpoint-topic` | `md.checkpoints` | compacted topic for gateway checkpoints |
 | `-checkpoint-interval` | 10s | how often to write a checkpoint |
 
+### Feed state logs
+
+The gateway (and `lfbridge`, which uses the same engine client) logs every feed state transition as one record with message `feed <state>`. Logs go to stderr in `key=value` form (`-log-level` sets the threshold), so `grep 'state=retrying'` or `grep 'err_kind=refused'` finds them. Example of an engine restart under `-connect`:
+
+```
+level=WARN msg="feed disconnected" feed=tcp state=disconnected addr=127.0.0.1:9100 attempt=0 was_ready=true err_kind=eof err="read: engine closed the connection"
+level=WARN msg="feed retrying" feed=tcp state=retrying addr=127.0.0.1:9100 attempt=1 backoff=250ms err_kind=eof err="read: engine closed the connection"
+level=WARN msg="feed retrying" feed=tcp state=retrying addr=127.0.0.1:9100 attempt=2 backoff=500ms err_kind=refused err="dial tcp 127.0.0.1:9100: connect: connection refused"
+level=INFO msg="feed connected" feed=tcp state=connected addr=127.0.0.1:9100 attempt=2
+level=INFO msg="feed ready" feed=tcp state=ready addr=127.0.0.1:9100 attempt=2 seq=1
+```
+
+| Field | Meaning |
+|---|---|
+| `feed` | connection mode: `tcp` / `unix` (`-connect`), `process` (spawned engine), `kafka` (`-kafka`). `-stdin` has no reconnect and logs no states |
+| `state` | `connected`: the engine accepted the connection (sent its first line; over TCP, after `AUTH`), not serving yet. `ready`: state complete, `/healthz` turns 200 (engine `hello`, or a Kafka `hello` / checkpoint). `disconnected`: an accepted engine connection or the process ended. `unready` (Kafka only): cached state dropped while the log is still being read. `retrying`: waiting `backoff` before the next attempt |
+| `attempt` | `tcp`/`unix`/`process`: retries since the feed was last `ready` (0 on a first connect). A feed that connects but never sends `hello` keeps counting up. `kafka`: consecutive failed tries of the same step (startup reads, fetches, checkpoint reads while unready) |
+| `err_kind` | why the feed left or could not reach `ready`. Engine feeds: `auth` (engine refused the token; ERROR level), `eof` (engine closed, including before its first line), `refused`, `reset`, `timeout`, `dns`, `not_found` (missing Unix socket, engine binary or token file), `permission`, `exit` (engine process exited), `line_too_long`, `other`. Kafka: `no_checkpoint`, `disconnect_marker` (bridge lost the engine; normal, INFO), `seq_gap`, `offset_gap`, `epoch_changed`, `snapshot_seq`, `malformed`, or an engine-feed kind for broker errors |
+| `err` | the error text. It never quotes event content: a malformed event or checkpoint is described by its decode error or size (`event without type (58 bytes)`). `reason` (Kafka): the same cause in words |
+| `backoff` | delay before the next attempt (`retrying`). Kafka fetch retries have none: the Kafka client paces them |
+| `was_ready` | on `disconnected`: whether that connection had reached `ready` |
+| `addr`, `path`, `args`, `pid`, `topic` | which endpoint: engine address, engine binary, its arguments and PID, or Kafka topic |
+| `seq`, `epoch`, `offset`, `source` | on `ready`: the `hello` seq (and Kafka epoch/offset; `source` is `hello` or `checkpoint`). On Kafka `unready`: the offset where sync was lost |
+
+Credentials never appear in these records: the userinfo of an address (`user:pw@host:port`) is logged as `REDACTED@host:port`, in `addr` and in `err`, and in engine `args` the value of any flag whose name contains `pass`, `secret`, `token`, `credential`, `api-key` or `auth` is replaced with `REDACTED`. Feed connections carry no credentials today; this keeps future ones out of the logs.
+
 ## Roadmap
 
 ### Status
@@ -172,7 +208,7 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | Recovery | Fresh snapshot on reconnect; with `-kafka`, cursor resume on any gateway and across gateway restarts within Kafka retention (not across engine or bridge restarts) | Resume across bridge restarts with redundant bridges; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
 | Users | Anonymous, single region | Auth, entitlements, plans, rate limits, metering, many concurrent connections across regions |
-| Operations | Logs, `/healthz`, `lfbench` throughput / latency / concurrent-subscriber probes, slow-consumer isolation check | Metrics, tracing, alerting, SLOs, data-quality monitoring, status page |
+| Operations | Logs, `/healthz` (feed readiness, disconnect/reconnect counters), `lfbench` throughput / latency / concurrent-subscriber probes, slow-consumer isolation check | Metrics, tracing, alerting, SLOs, data-quality monitoring, status page |
 
 ### Target architecture
 

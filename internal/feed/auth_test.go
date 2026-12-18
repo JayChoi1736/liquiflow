@@ -155,13 +155,64 @@ func TestRemoteRefusedCallsNoHooks(t *testing.T) {
 		OnConnect:    func() { hooks.Add(1) },
 		OnDisconnect: func() { hooks.Add(1) },
 	}
-	connected, err := r.runOnce(context.Background(), func(Event) { t.Error("event emitted after refusal") })
+	connected, err := r.runOnce(context.Background(), &stateLog{mode: ModeTCP}, func(Event) { t.Error("event emitted after refusal") })
 	var authErr *AuthError
 	if connected || !errors.As(err, &authErr) {
 		t.Fatalf("connected=%v err=%v", connected, err)
 	}
 	if hooks.Load() != 0 {
 		t.Fatalf("hooks called %d times on a refused connection", hooks.Load())
+	}
+}
+
+// A refused authentication is logged as retrying with err_kind=auth at ERROR,
+// never as connected/disconnected, and no token text reaches the log.
+func TestRemoteLogsAuthRefusalWithoutToken(t *testing.T) {
+	logs := captureLogs(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			bufio.NewReader(c).ReadString('\n')
+			io.WriteString(c, `{"type":"error","error":"authentication failed"}`+"\n")
+			c.Close()
+		}
+	}()
+
+	var hooks atomic.Int32
+	r := &Remote{
+		Addr:         ln.Addr().String(),
+		TokenFile:    writeTokenFile(t, wrongTok+"\n"),
+		OnConnect:    func() { hooks.Add(1) },
+		OnDisconnect: func() { hooks.Add(1) },
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx, func(Event) { t.Error("event emitted after refusal") }) }()
+	waitFor(t, logs, "two refused attempts", func(s []map[string]any) bool { return len(s) >= 2 })
+	cancel()
+	<-done
+
+	raw, states := logs()
+	if strings.Contains(raw, wrongTok) || strings.Contains(raw, "mock-engine-token") {
+		t.Fatalf("token in logs:\n%s", raw)
+	}
+	for i, rec := range states {
+		if rec["state"] != StateRetrying || rec["err_kind"] != "auth" || rec["level"] != "ERROR" ||
+			rec["err"] != "engine rejected the connection: authentication failed" || rec["attempt"] != float64(i+1) {
+			t.Fatalf("record %d = %v; want an ERROR retrying record with err_kind=auth", i, rec)
+		}
+	}
+	if hooks.Load() != 0 {
+		t.Fatalf("hooks called %d times on refused connections", hooks.Load())
 	}
 }
 

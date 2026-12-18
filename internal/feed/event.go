@@ -39,14 +39,15 @@ type Event struct {
 }
 
 // Parse decodes the routing header of one NDJSON line. The line is copied,
-// so the caller may reuse its buffer.
+// so the caller may reuse its buffer. Errors never quote the line: callers
+// log them, and a line may carry anything.
 func Parse(line []byte) (Event, error) {
 	var ev Event
 	if err := json.Unmarshal(line, &ev); err != nil {
 		return Event{}, fmt.Errorf("decode event: %w", err)
 	}
 	if ev.Type == "" {
-		return Event{}, fmt.Errorf("event without type: %.120s", line)
+		return Event{}, fmt.Errorf("event without type (%d bytes)", len(line))
 	}
 	ev.Raw = append([]byte(nil), line...)
 	return ev, nil

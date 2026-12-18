@@ -264,14 +264,18 @@ class GatewayAuthTests(EngineFixture):
             args += ["-engine-token-file", token_file]
         return self.start(*args), f"http://127.0.0.1:{http}/healthz"
 
-    def healthz(self, url):
+    def health(self, url):
+        """Returns (status, body) of /healthz; body is {} when unreachable."""
         try:
             with urllib.request.urlopen(url, timeout=2) as resp:
-                return resp.status
+                return resp.status, json.load(resp)
         except urllib.error.HTTPError as e:
-            return e.code
+            return e.code, json.load(e)
         except OSError:
-            return None
+            return None, {}
+
+    def healthz(self, url):
+        return self.health(url)[0]
 
     def wait_status(self, url, want, timeout=8):
         deadline = time.monotonic() + timeout
@@ -284,29 +288,45 @@ class GatewayAuthTests(EngineFixture):
     def test_gateway_with_token_serves(self):
         gw, url = self.gateway(self.token_file)
         self.wait_status(url, 200)
-        gw.wait_for("connected to engine")
+        gw.wait_for('msg="feed ready"')
+        self.assertNotIn(self.token, gw.stderr())
 
     def test_gateway_with_wrong_token_stays_unavailable(self):
-        wrong = self.write_tokens(mock_token(), name="wrong.token")
+        wrong_token = mock_token()
+        wrong = self.write_tokens(wrong_token, name="wrong.token")
         gw, url = self.gateway(wrong)
-        gw.wait_for("engine refused authentication")
-        self.assertIn('reason="authentication failed"', gw.stderr())
-        self.assertEqual(self.healthz(url), 503)
-        self.assertNotIn("connected to engine", gw.stderr())
+        gw.wait_for("err_kind=auth")
+        gw.wait_for("attempt=2 ")  # a second refusal: retried, still not a connection
+        log = gw.stderr()
+        self.assertIn('level=ERROR msg="feed retrying"', log)
+        self.assertIn('err="engine rejected the connection: authentication failed"', log)
+        self.assertNotIn("feed connected", log)
+        self.assertNotIn("feed disconnected", log)
+        self.assertNotIn(wrong_token, log)
+        self.assertNotIn(self.token, log)
+        status, body = self.health(url)
+        self.assertEqual(status, 503)
+        self.assertEqual((body["engine_ready"], body["feed_disconnects"], body["feed_reconnects"]), (False, 0, 0))
         self.engine.wait_for("authentication failed: invalid token")
+        self.assertNotIn(wrong_token, self.engine.stderr())
 
     def test_gateway_without_token_is_timed_out(self):
         gw, url = self.gateway(None)
-        gw.wait_for('reason="authentication timeout"', timeout=8)
+        gw.wait_for('err="engine rejected the connection: authentication timeout"', timeout=8)
+        self.assertIn("err_kind=auth", gw.stderr())
         self.assertEqual(self.healthz(url), 503)
 
     def test_gateway_picks_up_rotated_token_on_reconnect(self):
         client_token = mock_token()
         client_file = self.write_tokens(client_token, name="client.token")  # not accepted yet
         gw, url = self.gateway(client_file)
-        gw.wait_for("engine refused authentication")
+        gw.wait_for("err_kind=auth")
         self.write_tokens(self.token, client_token)  # engine accepts it now, no restart
         self.wait_status(url, 200)
+        # Refusals before the first ready are neither disconnects nor reconnects.
+        _, body = self.health(url)
+        self.assertEqual((body["feed_disconnects"], body["feed_reconnects"]), (0, 0))
+        self.assertNotIn(client_token, gw.stderr())
 
 
 if __name__ == "__main__":

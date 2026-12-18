@@ -2,9 +2,8 @@ package feed
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log/slog"
+	"strings"
 	"time"
 )
 
@@ -30,21 +29,23 @@ type Remote struct {
 
 // Run blocks until ctx is cancelled.
 func (r *Remote) Run(ctx context.Context, emit func(Event)) error {
+	mode := ModeTCP
+	if strings.HasPrefix(r.Addr, "unix:") {
+		mode = ModeUnix
+	}
+	st := stateLog{mode: mode, attrs: []any{"addr", Redact(r.Addr)}}
+
 	const minBackoff, maxBackoff = 250 * time.Millisecond, 5 * time.Second
 	backoff := minBackoff
 	for {
-		connected, err := r.runOnce(ctx, emit)
+		connected, err := r.runOnce(ctx, &st, emit)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if connected {
 			backoff = minBackoff
 		}
-		if authErr := (*AuthError)(nil); errors.As(err, &authErr) {
-			slog.Error("engine refused authentication; check the engine token file", "addr", r.Addr, "reason", authErr.Reason, "retry_in", backoff)
-		} else {
-			slog.Warn("engine connection lost; reconnecting", "addr", r.Addr, "err", err, "in", backoff)
-		}
+		st.retrying(ctx, err, backoff)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -54,13 +55,17 @@ func (r *Remote) Run(ctx context.Context, emit func(Event)) error {
 	}
 }
 
-func (r *Remote) runOnce(ctx context.Context, emit func(Event)) (bool, error) {
+// runOnce reports connected only once the engine has accepted the connection
+// by sending its first line. A refused authentication is not a connection: it
+// logs no connected or disconnected state and calls no hook, so readiness
+// counters and bridge epochs do not move.
+func (r *Remote) runOnce(ctx context.Context, st *stateLog, emit func(Event)) (bool, error) {
 	conn, stream, err := Dial(ctx, r.Addr, r.TokenFile)
 	if err != nil {
 		return false, err
 	}
 	defer conn.Close()
-	slog.Info("connected to engine", "addr", r.Addr)
+	st.connected(ctx)
 
 	// Unblock the reader when ctx is cancelled.
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
@@ -69,12 +74,16 @@ func (r *Remote) runOnce(ctx context.Context, emit func(Event)) (bool, error) {
 	if r.OnConnect != nil {
 		r.OnConnect()
 	}
-	err = Read(ctx, stream, emit)
+	err = Read(ctx, stream, st.watch(ctx, emit))
 	if r.OnDisconnect != nil {
 		r.OnDisconnect()
 	}
 	if err == nil {
-		err = errors.New("engine closed the connection")
+		err = errEngineClosed
 	}
-	return true, fmt.Errorf("read: %w", err)
+	err = fmt.Errorf("read: %w", err)
+	if ctx.Err() == nil {
+		st.disconnected(ctx, err)
+	}
+	return true, err
 }

@@ -93,7 +93,7 @@ func Dial(ctx context.Context, addr, tokenFile string) (net.Conn, io.Reader, err
 		case ctx.Err() != nil:
 			err = fmt.Errorf("waiting for the engine's first line: %w", ctx.Err())
 		case errors.Is(err, io.EOF):
-			err = errors.New("engine closed the connection before sending data")
+			err = fmt.Errorf("before sending data: %w", errEngineClosed)
 		}
 		return nil, nil, err
 	}
