@@ -164,6 +164,7 @@ func (s *Server) acquireSlot() bool {
 func (s *Server) metrics() []metrics.Metric {
 	inUse := int64(len(s.archiveSlots()))
 	ms := []metrics.Metric{
+		{Name: "liquiflow_subscribers", Type: "gauge", Help: "Subscribers currently registered with the hub; the same count as /healthz subscribers.", Value: int64(s.Hub.Stats().Subscribers)},
 		{Name: "liquiflow_archive_replay_slots_in_use", Type: "gauge", Help: "Archive (event log) replay slots in use: open archive replays plus in-progress cursor lookups.", Value: inUse},
 		{Name: "liquiflow_archive_replay_slots_available", Type: "gauge", Help: "Free archive replay slots; in_use + available is the fixed limit.", Value: maxArchiveReplays - inUse},
 		{Name: "liquiflow_archive_replay_slot_rejections_total", Type: "counter", Help: "Replay requests answered 503 because every archive replay slot was in use.", Value: int64(s.archiveRejected.Load())},
