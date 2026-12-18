@@ -1,0 +1,101 @@
+# Promote: runs when a sign-off/vX.Y.Z-rc.N PR is merged into main.
+# Tags the merge commit as vX.Y.Z, publishes the GitHub Release with the RC's binaries,
+# and opens a main -> dev backmerge PR. See docs/release.md.
+name: Release Promote
+
+on:
+  pull_request:
+    types: [closed]
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: Promote to stable
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'sign-off/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      HEAD_REF: ${{ github.event.pull_request.head.ref }}
+      MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Parse version
+        id: parse
+        run: |
+          RC="${HEAD_REF#sign-off/}"
+          if [[ ! "$RC" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+            echo "::error::Branch $HEAD_REF does not name an RC tag"
+            exit 1
+          fi
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          echo "stable=${RC%%-rc.*}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Tag merge commit
+        env:
+          RC: ${{ steps.parse.outputs.rc }}
+          STABLE: ${{ steps.parse.outputs.stable }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$STABLE" >/dev/null; then
+            echo "$STABLE already exists; not tagging"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$STABLE" "$MERGE_SHA" -m "Release $STABLE (promoted from $RC)"
+          git push origin "$STABLE"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RC: ${{ steps.parse.outputs.rc }}
+          STABLE: ${{ steps.parse.outputs.stable }}
+        run: |
+          if gh release view "$STABLE" >/dev/null 2>&1; then
+            echo "Release $STABLE already exists"
+            exit 0
+          fi
+          mkdir -p dist
+          gh release download "$RC" --dir dist
+          # Rename the RC's assets and checksum list to the stable tag.
+          (cd dist
+            for f in *; do mv "$f" "${f//$RC/$STABLE}"; done
+            sed -i "s/${RC//./\\.}/${STABLE}/g" ./*-SHA256SUMS
+            sha256sum -c ./*-SHA256SUMS)
+          # Notes cover changes since the previous stable tag (RC tags are skipped).
+          git fetch -q --tags origin
+          prev=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vx "$STABLE" | head -1 || true)
+          args=(--verify-tag --latest --title "$STABLE" --generate-notes)
+          if [ -n "$prev" ]; then args+=(--notes-start-tag "$prev"); fi
+          gh release create "$STABLE" dist/* "${args[@]}"
+
+      - name: Open backmerge PR
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
+          HAS_PAT: ${{ secrets.GH_PAT != '' }}
+          STABLE: ${{ steps.parse.outputs.stable }}
+        run: |
+          if [ "$HAS_PAT" != "true" ]; then
+            echo "::warning::GH_PAT is not set: CI will not start on the backmerge PR. Close and reopen it to start CI."
+          fi
+          if git merge-base --is-ancestor origin/main origin/dev 2>/dev/null; then
+            echo "dev already contains main; no backmerge needed"
+            exit 0
+          fi
+          existing=$(gh pr list --head main --base dev --state open --json url --jq '.[0].url')
+          if [ -n "$existing" ]; then
+            echo "Backmerge PR already open: $existing"
+            exit 0
+          fi
+          gh pr create --base dev --head main --title "chore: backmerge ${STABLE} (main -> dev)" \
+            --body "Brings the ${STABLE} version bump back into \`dev\`. Use **Create a merge commit**."
