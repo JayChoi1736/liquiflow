@@ -122,10 +122,14 @@ jobs:
           fi
           git switch -c "$BRANCH"
           ./scripts/set_version.sh "${BASE#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git diff --quiet; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit -am "chore: bump version to ${BASE}"
+          elif git merge-base --is-ancestor HEAD origin/main; then
+            # main already has this commit (e.g. the first RC, or dev == main), so a PR
+            # would have no commits and GitHub refuses it. Give it one to merge.
+            git commit --allow-empty -m "release: sign-off ${TAG}"
           fi
           git push origin "$BRANCH"
       - name: Open sign-off PR
