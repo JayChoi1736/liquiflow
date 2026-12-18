@@ -11,6 +11,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
+	"github.com/JayChoi1736/liquiflow/internal/metrics"
 )
 
 // Archive serves replay cursors older than the hub's journal from the event
@@ -94,9 +95,7 @@ func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 		case behind:
 			// Still behind: 503 (retry) if the log holds the cursor, else
 			// 409. The lookup counts against the archive replay limit.
-			select {
-			case s.archiveSlots() <- struct{}{}:
-			default:
+			if !s.acquireSlot() {
 				return nil, http.StatusServiceUnavailable
 			}
 			rd, err := s.Archive.Open(r.Context(), epoch, seq)
@@ -110,9 +109,7 @@ func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 			rd.Close()
 			return nil, http.StatusServiceUnavailable
 		case s.Archive != nil && errors.Is(err, hub.ErrCursorExpired):
-			select {
-			case s.archiveSlots() <- struct{}{}:
-			default:
+			if !s.acquireSlot() {
 				return nil, http.StatusServiceUnavailable
 			}
 			rd, err := s.Archive.Open(r.Context(), epoch, seq)
@@ -148,6 +145,35 @@ func (s *Server) behind(err error, epoch string) bool {
 func (s *Server) archiveSlots() chan struct{} {
 	s.archiveOnce.Do(func() { s.archiveSem = make(chan struct{}, maxArchiveReplays) })
 	return s.archiveSem
+}
+
+// acquireSlot takes an archive replay slot, or counts a rejection if all
+// are in use.
+func (s *Server) acquireSlot() bool {
+	select {
+	case s.archiveSlots() <- struct{}{}:
+		return true
+	default:
+		s.archiveRejected.Add(1)
+		return false
+	}
+}
+
+// metrics returns the gateway's /metrics samples. Both slot gauges come from
+// one len() read, so in_use + available always equals maxArchiveReplays.
+func (s *Server) metrics() []metrics.Metric {
+	inUse := int64(len(s.archiveSlots()))
+	ms := []metrics.Metric{
+		{Name: "liquiflow_archive_replay_slots_in_use", Type: "gauge", Help: "Archive (event log) replay slots in use: open archive replays plus in-progress cursor lookups.", Value: inUse},
+		{Name: "liquiflow_archive_replay_slots_available", Type: "gauge", Help: "Free archive replay slots; in_use + available is the fixed limit.", Value: maxArchiveReplays - inUse},
+		{Name: "liquiflow_archive_replay_slot_rejections_total", Type: "counter", Help: "Replay requests answered 503 because every archive replay slot was in use.", Value: int64(s.archiveRejected.Load())},
+	}
+	if s.KafkaLag != nil {
+		if lag, ok := s.KafkaLag(); ok {
+			ms = append(ms, metrics.Metric{Name: "liquiflow_kafka_consumer_lag_records", Type: "gauge", Help: "Event log records not yet read by this gateway: partition high watermark minus the next offset to read, as of the latest fetch.", Value: lag})
+		}
+	}
+	return ms
 }
 
 // slotReader releases its archive slot on Close.

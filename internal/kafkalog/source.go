@@ -3,6 +3,7 @@ package kafkalog
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -33,6 +34,26 @@ type Source struct {
 	// RetryInterval is how often to look for a usable checkpoint while
 	// unsynced (default 1s).
 	RetryInterval time.Duration
+
+	lag atomic.Int64 // consumer lag + 1; 0 until the first fetch reports a high watermark
+}
+
+// Lag returns how many records of the events partition the source has not
+// read yet: the high watermark of the latest fetch minus the next offset to
+// read. ok is false until a fetch has reported a high watermark.
+func (s *Source) Lag() (records int64, ok bool) {
+	v := s.lag.Load()
+	return v - 1, v > 0
+}
+
+// consumerLag is highWatermark - next, or -1 if the watermark is unknown.
+// It is never negative: a watermark behind the reader (stale fetch metadata)
+// means nothing is waiting.
+func consumerLag(highWatermark, next int64) int64 {
+	if highWatermark < 0 {
+		return -1
+	}
+	return max(0, highWatermark-next)
 }
 
 // position is where reading resumes and what the source knows there.
@@ -224,6 +245,13 @@ func (s *Source) read(ctx context.Context, pos position, emit func(feed.Event)) 
 				pos.seq = ev.Seq
 			}
 			emit(ev)
+		})
+		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+			if p.Err == nil && p.Partition == Partition {
+				if l := consumerLag(p.HighWatermark, pos.from); l >= 0 {
+					s.lag.Store(l + 1)
+				}
+			}
 		})
 		if !pos.synced && time.Since(lastCheck) >= s.retry() {
 			lastCheck = time.Now()
