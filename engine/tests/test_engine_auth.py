@@ -328,6 +328,34 @@ class GatewayAuthTests(EngineFixture):
         self.assertEqual((body["feed_disconnects"], body["feed_reconnects"]), (0, 0))
         self.assertNotIn(client_token, gw.stderr())
 
+    def test_gateway_recovers_when_its_own_token_file_is_fixed(self):
+        wrong_token = mock_token()
+        gw_file = self.write_tokens(wrong_token, name="gateway.token")
+        gw, url = self.gateway(gw_file)
+        gw.wait_for("err_kind=auth")
+        gw.wait_for("attempt=2 ")  # refused twice: retrying, not connected
+        status, body = self.health(url)
+        self.assertEqual(status, 503)
+        self.assertEqual((body["engine_ready"], body["feed_disconnects"], body["feed_reconnects"]), (False, 0, 0))
+
+        # The operator edits the gateway's token file in place; nothing restarts.
+        with open(gw_file, "w") as f:
+            f.write(self.token + "\n")
+        self.wait_status(url, 200, timeout=12)
+        self.assertIsNone(gw.proc.poll(), "gateway exited")
+        gw.wait_for('msg="feed ready"')
+
+        status, body = self.health(url)
+        self.assertEqual(status, 200)
+        # The refusals were never connections, so the first ready is neither.
+        self.assertEqual((body["engine_ready"], body["feed_disconnects"], body["feed_reconnects"]), (True, 0, 0))
+        log = gw.stderr()
+        self.assertEqual(log.count('msg="feed connected"'), 1, log)
+        self.assertNotIn("feed disconnected", log)
+        for token in (wrong_token, self.token):
+            self.assertNotIn(token, log)
+            self.assertNotIn(token, self.engine.stderr())
+
 
 if __name__ == "__main__":
     unittest.main()
