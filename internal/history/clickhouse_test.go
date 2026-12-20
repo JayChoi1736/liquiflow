@@ -46,6 +46,58 @@ func TestCandlesQueryAndDecode(t *testing.T) {
 	}
 }
 
+func TestStatsQueryAndVWAP(t *testing.T) {
+	var got *http.Request
+	body := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r
+		w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	c := &ClickHouse{URL: srv.URL}
+	from, to := time.Unix(60, 0), time.Unix(120, 0)
+
+	// Fixture sums: px 10×1 + 12×2 + 9×3.
+	body = `{"trades":3,"volume":6,"value":61}` + "\n"
+	st, err := c.Stats(context.Background(), "A", from, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Trades != 3 || st.Volume != 6 || st.Value.String() != "61" || st.VWAP == nil || *st.VWAP != 61.0/6 {
+		t.Fatalf("stats = %+v vwap %v", st, st.VWAP)
+	}
+	q := got.URL.Query()
+	for k, want := range map[string]string{
+		"param_sym": "A", "param_from": "60000000000", "param_to": "120000000000",
+	} {
+		if q.Get(k) != want {
+			t.Errorf("%s = %q, want %q", k, q.Get(k), want)
+		}
+	}
+	// [from, to): the real boundary check is TestIntegrationStats.
+	for _, part := range []string{
+		"FROM md.trades FINAL",
+		"ts >= fromUnixTimestamp64Nano({from:Int64}, 'UTC')",
+		"ts < fromUnixTimestamp64Nano({to:Int64}, 'UTC')",
+	} {
+		if !strings.Contains(q.Get("query"), part) {
+			t.Errorf("query lacks %q: %s", part, q.Get("query"))
+		}
+	}
+
+	// Empty range: ClickHouse returns one row of zeros; VWAP is undefined.
+	body = `{"trades":0,"volume":0,"value":0}` + "\n"
+	if st, err = c.Stats(context.Background(), "A", from, to); err != nil || st.Trades != 0 || st.Volume != 0 || st.Value.Sign() != 0 || st.VWAP != nil {
+		t.Fatalf("empty stats = %+v, %v", st, err)
+	}
+
+	// Value past 2^63 (Int128 in ClickHouse) is decoded exactly.
+	body = `{"trades":2,"volume":20,"value":180000000000000000000}` + "\n"
+	if st, err = c.Stats(context.Background(), "A", from, to); err != nil || st.Value.String() != "180000000000000000000" || *st.VWAP != 9e18 {
+		t.Fatalf("large stats = %+v, %v", st, err)
+	}
+}
+
 func TestTradesEmptyAndErrors(t *testing.T) {
 	status, body := http.StatusOK, ""
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

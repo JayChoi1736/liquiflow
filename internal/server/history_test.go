@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +22,8 @@ type fakeHistory struct {
 	from, to time.Time
 	limit    int
 	err      error
+	stats    history.Stats
+	calls    int
 }
 
 func (f *fakeHistory) Candles(_ context.Context, sym string, step time.Duration, from, to time.Time, limit int) ([]history.Candle, error) {
@@ -29,6 +34,12 @@ func (f *fakeHistory) Candles(_ context.Context, sym string, step time.Duration,
 func (f *fakeHistory) Trades(_ context.Context, sym string, from, to time.Time, limit int) ([]history.Trade, error) {
 	f.sym, f.from, f.to, f.limit = sym, from, to, limit
 	return []history.Trade{}, f.err
+}
+
+func (f *fakeHistory) Stats(_ context.Context, sym string, from, to time.Time) (history.Stats, error) {
+	f.sym, f.from, f.to = sym, from, to
+	f.calls++
+	return f.stats, f.err
 }
 
 func getJSON(t *testing.T, url string) (int, map[string]json.RawMessage) {
@@ -90,10 +101,77 @@ func TestHistoryEndpoints(t *testing.T) {
 	}
 }
 
+func TestStatsEndpoint(t *testing.T) {
+	vwap := 61.0 / 6
+	f := &fakeHistory{stats: history.Stats{Trades: 3, Volume: 6, Value: big.NewInt(61), VWAP: &vwap}}
+	ts := httptest.NewServer((&Server{Hub: hub.New(1), History: f}).Handler())
+	defer ts.Close()
+
+	get := func(path string) (int, string) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, strings.TrimSpace(string(b))
+	}
+
+	code, body := get("/v1/stats/A?from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z")
+	want := `{"sym":"A","from":1767225600000000000,"to":1767229200000000000,"trades":3,"volume":6,"value":61,"vwap":10.166666666666666}`
+	if code != http.StatusOK || body != want {
+		t.Fatalf("stats: %d %s\nwant     %s", code, body, want)
+	}
+	if f.sym != "A" || !f.from.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) || !f.to.Equal(time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)) {
+		t.Fatalf("store saw %+v", f)
+	}
+
+	// No trades in the range: 200 with zeros and a null VWAP.
+	f.stats = history.Stats{Value: big.NewInt(0)}
+	code, body = get("/v1/stats/B?from=1000&to=2000")
+	want = `{"sym":"B","from":1000,"to":2000,"trades":0,"volume":0,"value":0,"vwap":null}`
+	if code != http.StatusOK || body != want {
+		t.Fatalf("empty stats: %d %s\nwant     %s", code, body, want)
+	}
+
+	// Totals past 2^63 stay exact.
+	large, _ := new(big.Int).SetString("90000000000000000000", 10)
+	vwap = 9e18
+	f.stats = history.Stats{Trades: 1, Volume: 10, Value: large, VWAP: &vwap}
+	if code, body = get("/v1/stats/C?from=1000&to=2000"); code != http.StatusOK || !strings.Contains(body, `"value":90000000000000000000,`) {
+		t.Fatalf("large value: %d %s", code, body)
+	}
+
+	calls := f.calls
+	for _, path := range []string{
+		"/v1/stats/A",                                  // no default range
+		"/v1/stats/A?from=1000",                        // to missing
+		"/v1/stats/A?to=2000",                          // from missing
+		"/v1/stats/A?from=&to=2000",                    // empty from
+		"/v1/stats/A?from=2000&to=2000",                // empty range
+		"/v1/stats/A?from=2000&to=1000",                // reversed
+		"/v1/stats/A?from=yesterday&to=2000",           // bad time
+		"/v1/stats/A?from=2026-01-01T00:00:00&to=2000", // no UTC offset
+	} {
+		if code, body := get(path); code != http.StatusBadRequest || !strings.Contains(body, `"error"`) {
+			t.Errorf("%s: %d %s, want 400", path, code, body)
+		}
+	}
+	if f.calls != calls {
+		t.Errorf("rejected requests reached the store %d times", f.calls-calls)
+	}
+
+	f.err = errors.New("connection refused")
+	if code, body := get("/v1/stats/A?from=1000&to=2000"); code != http.StatusBadGateway || body != `{"error":"history store unavailable"}` {
+		t.Fatalf("store failure: %d %s", code, body)
+	}
+}
+
 func TestHistoryNotConfigured(t *testing.T) {
 	ts := httptest.NewServer((&Server{Hub: hub.New(1)}).Handler())
 	defer ts.Close()
-	for _, path := range []string{"/v1/candles/A", "/v1/trades/A"} {
+	for _, path := range []string{"/v1/candles/A", "/v1/trades/A", "/v1/stats/A?from=1000&to=2000"} {
 		if code, _ := getJSON(t, ts.URL+path); code != http.StatusServiceUnavailable {
 			t.Errorf("%s: %d, want 503", path, code)
 		}

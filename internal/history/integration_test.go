@@ -70,3 +70,78 @@ func TestIntegrationDedupAndCandles(t *testing.T) {
 		t.Fatalf("trades = %+v", trades)
 	}
 }
+
+// Stats over [from, to): a trade at exactly from counts, one at exactly to
+// does not, and a redelivered trade counts once.
+func TestIntegrationStats(t *testing.T) {
+	url := os.Getenv("LIQUIFLOW_TEST_CLICKHOUSE")
+	if url == "" {
+		t.Skip("LIQUIFLOW_TEST_CLICKHOUSE not set")
+	}
+	c := &ClickHouse{URL: url, User: os.Getenv("LIQUIFLOW_TEST_CLICKHOUSE_USER"), Password: os.Getenv("LIQUIFLOW_TEST_CLICKHOUSE_PASSWORD")}
+	sym := fmt.Sprintf("TEST-%d", time.Now().UnixNano())
+	other := sym + "-OTHER"
+	from := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	to := from.Add(time.Minute)
+	row := func(s string, seq int, ts time.Time, px int64, qty uint64) string {
+		return fmt.Sprintf(`('e',%d,fromUnixTimestamp64Nano(%d,'UTC'),'%s',%d,%d,'buy',0,0)`, seq, ts.UnixNano(), s, px, qty)
+	}
+	rows := []string{
+		row(sym, 1, from.Add(-time.Nanosecond), 500, 7), // before from
+		row(sym, 2, from, 10, 1),                        // at from: counted
+		row(sym, 3, from.Add(30*time.Second), 12, 2),
+		row(sym, 4, to.Add(-time.Nanosecond), 9, 3),                   // last ns before to
+		row(sym, 5, to, 1000, 50),                                     // at to: left out
+		row(other, 1, from.Add(10*time.Second), 300, 40),              // other symbol
+		row(sym, 6, to.Add(time.Hour), 9_000_000_000_000_000_000, 10), // px×qty past 2^63
+		row(sym, 7, to.Add(time.Hour+time.Second), 9_000_000_000_000_000_000, 10),
+	}
+	exec := func(sql string) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, url+"/", strings.NewReader(sql))
+		req.Header.Set("X-ClickHouse-User", c.User)
+		req.Header.Set("X-ClickHouse-Key", c.Password)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%.40s: %s", sql, resp.Status)
+		}
+	}
+	exec("INSERT INTO md.trades VALUES " + strings.Join(rows, ","))
+	t.Cleanup(func() { exec(fmt.Sprintf("DELETE FROM md.trades WHERE sym IN ('%s', '%s')", sym, other)) })
+	// Seq 4 delivered again. A separate INSERT makes a separate part, so only
+	// FINAL (not dedup inside one insert block) removes it.
+	exec("INSERT INTO md.trades VALUES " + row(sym, 4, to.Add(-time.Nanosecond), 9, 3))
+
+	ctx := context.Background()
+	check := func(name string, from, to time.Time, trades, volume uint64, value string, vwap *float64) {
+		t.Helper()
+		st, err := c.Stats(ctx, sym, from, to)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Trades != trades || st.Volume != volume || st.Value.String() != value ||
+			(vwap == nil) != (st.VWAP == nil) || (vwap != nil && *st.VWAP != *vwap) {
+			t.Errorf("%s: stats = {trades:%d volume:%d value:%s vwap:%v}, want {%d %d %s %v}",
+				name, st.Trades, st.Volume, st.Value, deref(st.VWAP), trades, volume, value, deref(vwap))
+		}
+	}
+	vwap := func(v float64) *float64 { return &v }
+
+	// 10×1 + 12×2 + 9×3 = 61 over 6.
+	check("[from, to)", from, to, 3, 6, "61", vwap(61.0/6))
+	// One ns later the trade at the old to counts: 61 + 1000×50.
+	check("[from, to+1ns)", from, to.Add(time.Nanosecond), 4, 56, "50061", vwap(50061.0/56))
+	check("empty", to.Add(time.Second), to.Add(time.Minute), 0, 0, "0", nil)
+	check("past 2^63", to.Add(time.Hour), to.Add(time.Hour+time.Minute), 2, 20, "180000000000000000000", vwap(9e18))
+}
+
+func deref(p *float64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}

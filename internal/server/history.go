@@ -11,11 +11,12 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/history"
 )
 
-// History is the recorded-data store behind /v1/candles and /v1/trades
-// (history.ClickHouse in production).
+// History is the recorded-data store behind /v1/candles, /v1/trades and
+// /v1/stats (history.ClickHouse in production).
 type History interface {
 	Candles(ctx context.Context, sym string, step time.Duration, from, to time.Time, limit int) ([]history.Candle, error)
 	Trades(ctx context.Context, sym string, from, to time.Time, limit int) ([]history.Trade, error)
+	Stats(ctx context.Context, sym string, from, to time.Time) (history.Stats, error)
 }
 
 // candleIntervals are the accepted ?interval= values.
@@ -136,4 +137,33 @@ func (s *Server) handleTrades(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sym": sym, "from": from.UnixNano(), "to": to.UnixNano(), "trades": trades,
 	})
+}
+
+// handleStats has no default range: a total is meaningless without one.
+func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
+	if !s.historyReady(w) {
+		return
+	}
+	sym := r.PathValue("symbol")
+	q := r.URL.Query()
+	if q.Get("from") == "" || q.Get("to") == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "from and to are required"})
+		return
+	}
+	from, to, err := timeRange(r, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	st, err := s.History.Stats(r.Context(), sym, from, to)
+	if err != nil {
+		historyFailed(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Sym  string `json:"sym"`
+		From int64  `json:"from"`
+		To   int64  `json:"to"`
+		history.Stats
+	}{sym, from.UnixNano(), to.UnixNano(), st})
 }
