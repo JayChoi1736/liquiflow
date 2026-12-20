@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -139,6 +140,13 @@ func (s *Server) handleTrades(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// The instants an int64 of Unix nanoseconds (the unit of ts) can hold.
+// time.Time.UnixNano wraps outside them, to a date about 584 years away.
+var (
+	minUnixNano = time.Unix(0, math.MinInt64).UTC()
+	maxUnixNano = time.Unix(0, math.MaxInt64).UTC()
+)
+
 // handleStats has no default range: a total is meaningless without one.
 func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if !s.historyReady(w) {
@@ -153,6 +161,13 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	from, to, err := timeRange(r, 0)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// from < to already holds, so these two cover both times.
+	if from.Before(minUnixNano) || to.After(maxUnixNano) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf(
+			"from and to must be within %s and %s (int64 Unix nanoseconds)",
+			minUnixNano.Format(time.RFC3339Nano), maxUnixNano.Format(time.RFC3339Nano))})
 		return
 	}
 	st, err := s.History.Stats(r.Context(), sym, from, to)

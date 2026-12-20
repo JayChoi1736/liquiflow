@@ -104,7 +104,7 @@ func TestHistoryEndpoints(t *testing.T) {
 
 func TestStatsEndpoint(t *testing.T) {
 	vwap := 61.0 / 6
-	f := &fakeHistory{stats: history.Stats{Trades: 3, Volume: 6, Value: big.NewInt(61), VWAP: &vwap}}
+	f := &fakeHistory{stats: history.Stats{Trades: 3, Volume: big.NewInt(6), Value: big.NewInt(61), VWAP: &vwap}}
 	ts := httptest.NewServer((&Server{Hub: hub.New(1), History: f}).Handler())
 	defer ts.Close()
 
@@ -129,19 +129,21 @@ func TestStatsEndpoint(t *testing.T) {
 	}
 
 	// No trades in the range: 200 with zeros and a null VWAP.
-	f.stats = history.Stats{Value: big.NewInt(0)}
+	f.stats = history.Stats{Volume: big.NewInt(0), Value: big.NewInt(0)}
 	code, body = get("/v1/stats/B?from=1000&to=2000")
 	want = `{"sym":"B","from":1000,"to":2000,"trades":0,"volume":0,"value":0,"vwap":null}`
 	if code != http.StatusOK || body != want {
 		t.Fatalf("empty stats: %d %s\nwant     %s", code, body, want)
 	}
 
-	// Totals past 2^63 stay exact.
-	large, _ := new(big.Int).SetString("90000000000000000000", 10)
-	vwap = 9e18
-	f.stats = history.Stats{Trades: 1, Volume: 10, Value: large, VWAP: &vwap}
-	if code, body = get("/v1/stats/C?from=1000&to=2000"); code != http.StatusOK || !strings.Contains(body, `"value":90000000000000000000,`) {
-		t.Fatalf("large value: %d %s", code, body)
+	// Totals past 2^64 stay exact JSON integers.
+	large, _ := new(big.Int).SetString("18446744073709551616", 10)
+	vwap = 1
+	f.stats = history.Stats{Trades: 2, Volume: large, Value: large, VWAP: &vwap}
+	code, body = get("/v1/stats/C?from=1000&to=2000")
+	want = `{"sym":"C","from":1000,"to":2000,"trades":2,"volume":18446744073709551616,"value":18446744073709551616,"vwap":1}`
+	if code != http.StatusOK || body != want {
+		t.Fatalf("large totals: %d %s\nwant     %s", code, body, want)
 	}
 
 	calls := f.calls
