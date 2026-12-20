@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -63,7 +64,7 @@ func TestStatsQueryAndVWAP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Trades != 3 || st.Volume != 6 || st.Value.String() != "61" || st.VWAP == nil || *st.VWAP != 61.0/6 {
+	if st.Trades != 3 || fmt.Sprint(st.Volume) != "6" || st.Value.String() != "61" || st.VWAP == nil || *st.VWAP != 61.0/6 {
 		t.Fatalf("stats = %+v vwap %v", st, st.VWAP)
 	}
 	q := got.URL.Query()
@@ -74,11 +75,13 @@ func TestStatsQueryAndVWAP(t *testing.T) {
 			t.Errorf("%s = %q, want %q", k, q.Get(k), want)
 		}
 	}
-	// [from, to): the real boundary check is TestIntegrationStats.
+	// [from, to): the real boundary and overflow checks are TestIntegrationStats.
 	for _, part := range []string{
 		"FROM md.trades FINAL",
 		"ts >= fromUnixTimestamp64Nano({from:Int64}, 'UTC')",
 		"ts < fromUnixTimestamp64Nano({to:Int64}, 'UTC')",
+		"sum(toUInt128(qty))",
+		"sum(toInt256(px) * qty)",
 	} {
 		if !strings.Contains(q.Get("query"), part) {
 			t.Errorf("query lacks %q: %s", part, q.Get("query"))
@@ -87,7 +90,7 @@ func TestStatsQueryAndVWAP(t *testing.T) {
 
 	// Empty range: ClickHouse returns one row of zeros; VWAP is undefined.
 	body = `{"trades":0,"volume":0,"value":0}` + "\n"
-	if st, err = c.Stats(context.Background(), "A", from, to); err != nil || st.Trades != 0 || st.Volume != 0 || st.Value.Sign() != 0 || st.VWAP != nil {
+	if st, err = c.Stats(context.Background(), "A", from, to); err != nil || st.Trades != 0 || fmt.Sprint(st.Volume) != "0" || st.Value.Sign() != 0 || st.VWAP != nil {
 		t.Fatalf("empty stats = %+v, %v", st, err)
 	}
 
@@ -95,6 +98,12 @@ func TestStatsQueryAndVWAP(t *testing.T) {
 	body = `{"trades":2,"volume":20,"value":180000000000000000000}` + "\n"
 	if st, err = c.Stats(context.Background(), "A", from, to); err != nil || st.Value.String() != "180000000000000000000" || *st.VWAP != 9e18 {
 		t.Fatalf("large stats = %+v, %v", st, err)
+	}
+
+	// Volume past 2^64 (UInt128 in ClickHouse) is decoded exactly too.
+	body = `{"trades":2,"volume":18446744073709551616,"value":18446744073709551616}` + "\n"
+	if st, err = c.Stats(context.Background(), "A", from, to); err != nil || fmt.Sprint(st.Volume) != "18446744073709551616" || st.VWAP == nil || *st.VWAP != 1 {
+		t.Fatalf("volume past 2^64 = %+v, %v", st, err)
 	}
 }
 

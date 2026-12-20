@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"strings"
@@ -95,6 +96,10 @@ func TestIntegrationStats(t *testing.T) {
 		row(other, 1, from.Add(10*time.Second), 300, 40),              // other symbol
 		row(sym, 6, to.Add(time.Hour), 9_000_000_000_000_000_000, 10), // px×qty past 2^63
 		row(sym, 7, to.Add(time.Hour+time.Second), 9_000_000_000_000_000_000, 10),
+		row(sym, 8, to.Add(2*time.Hour), 1, math.MaxUint64), // Σqty past 2^64
+		row(sym, 9, to.Add(2*time.Hour+time.Second), 1, 1),
+		row(sym, 10, to.Add(3*time.Hour), math.MaxInt64, math.MaxUint64), // Σ(px×qty) past 2^127
+		row(sym, 11, to.Add(3*time.Hour+time.Second), math.MaxInt64, math.MaxUint64),
 	}
 	exec := func(sql string) {
 		t.Helper()
@@ -117,26 +122,35 @@ func TestIntegrationStats(t *testing.T) {
 	exec("INSERT INTO md.trades VALUES " + row(sym, 4, to.Add(-time.Nanosecond), 9, 3))
 
 	ctx := context.Background()
-	check := func(name string, from, to time.Time, trades, volume uint64, value string, vwap *float64) {
+	check := func(name string, from, to time.Time, trades uint64, volume, value string, vwap *float64) {
 		t.Helper()
 		st, err := c.Stats(ctx, sym, from, to)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Trades != trades || st.Volume != volume || st.Value.String() != value ||
+		if st.Trades != trades || fmt.Sprint(st.Volume) != volume || st.Value.String() != value ||
 			(vwap == nil) != (st.VWAP == nil) || (vwap != nil && *st.VWAP != *vwap) {
-			t.Errorf("%s: stats = {trades:%d volume:%d value:%s vwap:%v}, want {%d %d %s %v}",
+			t.Errorf("%s: stats = {trades:%d volume:%v value:%s vwap:%v}, want {%d %s %s %v}",
 				name, st.Trades, st.Volume, st.Value, deref(st.VWAP), trades, volume, value, deref(vwap))
 		}
 	}
 	vwap := func(v float64) *float64 { return &v }
 
 	// 10×1 + 12×2 + 9×3 = 61 over 6.
-	check("[from, to)", from, to, 3, 6, "61", vwap(61.0/6))
+	check("[from, to)", from, to, 3, "6", "61", vwap(61.0/6))
 	// One ns later the trade at the old to counts: 61 + 1000×50.
-	check("[from, to+1ns)", from, to.Add(time.Nanosecond), 4, 56, "50061", vwap(50061.0/56))
-	check("empty", to.Add(time.Second), to.Add(time.Minute), 0, 0, "0", nil)
-	check("past 2^63", to.Add(time.Hour), to.Add(time.Hour+time.Minute), 2, 20, "180000000000000000000", vwap(9e18))
+	check("[from, to+1ns)", from, to.Add(time.Nanosecond), 4, "56", "50061", vwap(50061.0/56))
+	check("empty", to.Add(time.Second), to.Add(time.Minute), 0, "0", "0", nil)
+	check("past 2^63", to.Add(time.Hour), to.Add(time.Hour+time.Minute), 2, "20", "180000000000000000000", vwap(9e18))
+	// (2^64−1) + 1 = 2^64: a UInt64 sum would wrap to 0.
+	check("Σqty past 2^64", to.Add(2*time.Hour), to.Add(2*time.Hour+time.Minute), 2,
+		"18446744073709551616", "18446744073709551616", vwap(1))
+	// 2 × (2^63−1) × (2^64−1) > 2^127−1: an Int128 sum would wrap negative.
+	check("Σ(px×qty) past 2^127", to.Add(3*time.Hour), to.Add(3*time.Hour+time.Minute), 2,
+		"36893488147419103230", "340282366920938463408034375210639556610", vwap(math.MaxInt64))
+	// The widest range /v1/stats accepts: every Unix-nanosecond ts (all 11 trades).
+	check("int64 ns extremes", time.Unix(0, math.MinInt64), time.Unix(0, math.MaxInt64), 11,
+		"55340232221128654929", "340282366920938463606481119284349161787", vwap(6.148914691236517e+18))
 }
 
 func deref(p *float64) any {

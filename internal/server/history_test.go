@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -165,6 +166,44 @@ func TestStatsEndpoint(t *testing.T) {
 	f.err = errors.New("connection refused")
 	if code, body := get("/v1/stats/A?from=1000&to=2000"); code != http.StatusBadGateway || body != `{"error":"history store unavailable"}` {
 		t.Fatalf("store failure: %d %s", code, body)
+	}
+}
+
+// from and to must fit the int64 Unix nanoseconds of md.trades ts. A later
+// RFC 3339 time would otherwise wrap by 2^64 ns to another date and total
+// that date's trades.
+func TestStatsTimeOutsideUnixNanoseconds(t *testing.T) {
+	f := &fakeHistory{}
+	ts := httptest.NewServer((&Server{Hub: hub.New(1), History: f}).Handler())
+	defer ts.Close()
+
+	for _, q := range []string{
+		"from=2611-07-11T23:34:33.709551616Z&to=2611-07-12T00:34:33.709551616Z", // wraps to 2026-12-21
+		"from=2262-04-11T00:00:00Z&to=2262-04-11T23:47:16.854775808Z",           // to 1 ns past the last
+		"from=1677-09-21T00:12:43.145224191Z&to=1677-09-22T00:00:00Z",           // from 1 ns before the first
+		"from=0001-01-01T00:00:00Z&to=9999-12-31T23:59:59Z",
+	} {
+		code, body := getJSON(t, ts.URL+"/v1/stats/A?"+q)
+		if code != http.StatusBadRequest || !strings.Contains(string(body["error"]), "1677-09-21T00:12:43.145224192Z") {
+			t.Errorf("%s: %d %s, want 400 naming the range", q, code, body["error"])
+		}
+	}
+	if f.calls != 0 {
+		t.Fatalf("out-of-range requests reached the store %d times", f.calls)
+	}
+
+	// Both ends of the range are accepted, as RFC 3339 or Unix nanoseconds.
+	for _, q := range []string{
+		"from=1677-09-21T00:12:43.145224192Z&to=2262-04-11T23:47:16.854775807Z",
+		"from=-9223372036854775808&to=9223372036854775807",
+	} {
+		code, body := getJSON(t, ts.URL+"/v1/stats/A?"+q)
+		if code != http.StatusOK || string(body["from"]) != "-9223372036854775808" || string(body["to"]) != "9223372036854775807" {
+			t.Errorf("%s: %d from %s to %s, want 200 echoing the int64 extremes", q, code, body["from"], body["to"])
+		}
+		if f.from.UnixNano() != math.MinInt64 || f.to.UnixNano() != math.MaxInt64 {
+			t.Errorf("%s: store saw %v to %v", q, f.from, f.to)
+		}
 	}
 }
 
