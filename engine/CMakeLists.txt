@@ -48,3 +48,10 @@ target_include_directories(same-price-book-test PRIVATE src)
 target_link_libraries(same-price-book-test PRIVATE liquibook)
 target_compile_options(same-price-book-test PRIVATE -Wall -Wextra -UNDEBUG)
 add_test(NAME same-price-book COMMAND same-price-book-test)
+
+add_executable(market-ioc-partial-test tests/market_ioc_partial.cpp
+  src/engine.cpp src/output.cpp)
+target_include_directories(market-ioc-partial-test PRIVATE src)
+target_link_libraries(market-ioc-partial-test PRIVATE liquibook)
+target_compile_options(market-ioc-partial-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME market-ioc-partial COMMAND market-ioc-partial-test)
