@@ -25,7 +25,8 @@ RUN useradd --system --uid 10001 --no-create-home liquiflow \
  && mkdir -p /run/liquiflow && chown liquiflow /run/liquiflow
 COPY --from=engine-build /src/engine/build/liquiflow-engine /usr/local/bin/
 # Liquibook's license requires its notice with binary redistributions.
-COPY THIRD_PARTY_NOTICES.md licenses/liquibook.txt /usr/share/doc/liquiflow-engine/
+COPY THIRD_PARTY_NOTICES.md /usr/share/doc/liquiflow-engine/
+COPY licenses/liquibook.txt /usr/share/doc/liquiflow-engine/licenses/
 USER liquiflow
 # Publish on a Unix socket in a volume shared with the gateway, so the engine
 # needs no TCP port (and no token) on a network.

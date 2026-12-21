@@ -33,7 +33,8 @@ fi
 for tarball in "$@"; do
   list=$(tar -tzf "$tarball")
   for f in "$notices" "$copy"; do
-    entry=$(grep -E "^[^/]+/$f\$" <<<"$list" || true)
+    # Literal match on <package dir>/<path>; a regex would let "." match any character.
+    entry=$(awk -v f="$f" '{ p = $0; sub(/^[^\/]+\//, "", p); if (p == f) { print; exit } }' <<<"$list")
     if [ -z "$entry" ] || ! tar -xzOf "$tarball" "$entry" | cmp -s - "$f"; then
       echo "notices: $tarball does not contain the current $f" >&2
       fail=1
