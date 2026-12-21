@@ -360,3 +360,7 @@ make isolation-test # Unix-socket slow-consumer isolation (engine + lfbench)
 Pull requests target `dev`; `main` holds released code. CI is described in [docs/ci.md](docs/ci.md), branches and the release-candidate flow in [docs/release.md](docs/release.md).
 
 `third_party/liquibook` points at our fork, [JayChoi1736/liquibook](https://github.com/JayChoi1736/liquibook). Commit changes in the fork, and push the fork before pushing this repo.
+
+## Third-party licenses
+
+The engine (`liquiflow-engine`) compiles in [Liquibook](https://github.com/JayChoi1736/liquibook), which is distributed under its own BSD-style license. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [licenses/liquibook.txt](licenses/liquibook.txt) reproduce its copyright notice, conditions and disclaimer. Release tarballs include both files, and the engine image has them in `/usr/share/doc/liquiflow-engine/`. `scripts/check_notices.sh` (run by `make test` and CI) fails if they drift from the submodule's `license.txt` or pinned commit. When you update the submodule, copy `license.txt` to `licenses/liquibook.txt` and into `THIRD_PARTY_NOTICES.md` again, and update the pinned commit there.

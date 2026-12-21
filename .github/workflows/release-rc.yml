@@ -62,8 +62,10 @@ jobs:
           mkdir -p "$pkg"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
             -o "$pkg/" ./cmd/liquiflow ./cmd/lfbench ./cmd/lfbridge
-          cp engine/build/liquiflow-engine VERSION README.md "$pkg/"
+          cp engine/build/liquiflow-engine VERSION README.md THIRD_PARTY_NOTICES.md "$pkg/"
+          cp -R licenses "$pkg/"
           tar -C dist -czf "dist/liquiflow-${TAG}-linux-amd64.tar.gz" liquiflow-linux-amd64
+          ./scripts/check_notices.sh "dist/liquiflow-${TAG}-linux-amd64.tar.gz"
           (cd dist && sha256sum ./*.tar.gz > "liquiflow-${TAG}-SHA256SUMS")
       - uses: actions/upload-artifact@v4
         with:
