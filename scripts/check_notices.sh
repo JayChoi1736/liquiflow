@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Fails when the Liquibook notice no longer matches the submodule's license.txt
-# or the pinned submodule commit, so a submodule update cannot drop the notice.
+# Fails when LICENSE is missing, or the Liquibook notice no longer matches the
+# submodule's license.txt or the pinned submodule commit, so a submodule update
+# cannot drop the notice.
 #   scripts/check_notices.sh                  check the repository
 #   scripts/check_notices.sh dist/*.tar.gz    also check release tarballs contain it
 set -euo pipefail
@@ -9,7 +10,13 @@ cd "$(dirname "$0")/.."
 src=third_party/liquibook/license.txt
 copy=licenses/liquibook.txt
 notices=THIRD_PARTY_NOTICES.md
+license=LICENSE
 fail=0
+
+if [ ! -f "$license" ]; then
+  echo "notices: $license missing" >&2
+  fail=1
+fi
 
 if [ ! -f "$src" ]; then
   echo "notices: $src missing (git submodule update --init --recursive)" >&2
@@ -32,7 +39,7 @@ fi
 
 for tarball in "$@"; do
   list=$(tar -tzf "$tarball")
-  for f in "$notices" "$copy"; do
+  for f in "$license" "$notices" "$copy"; do
     # Literal match on <package dir>/<path>; a regex would let "." match any character.
     entry=$(awk -v f="$f" '{ p = $0; sub(/^[^\/]+\//, "", p); if (p == f) { print; exit } }' <<<"$list")
     if [ -z "$entry" ] || ! tar -xzOf "$tarball" "$entry" | cmp -s - "$f"; then

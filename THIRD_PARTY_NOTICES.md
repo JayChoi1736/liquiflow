@@ -1,7 +1,8 @@
 # Third-party notices
 
 liquiflow distributes the third-party software listed below. Its license text
-is reproduced in full under `licenses/`.
+is reproduced in full under `licenses/`. liquiflow's own code is under the MIT
+license in `LICENSE`; that license does not cover the software below.
 
 ## Liquibook
 
