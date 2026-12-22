@@ -148,9 +148,15 @@ Both counters start at 0 when the gateway process starts and are kept only in me
 | `trades` | number of trades | count |
 | `volume` | Σ `qty` | quantity units of trade events |
 | `value` | Σ (`px` × `qty`) | ticks × quantity units; multiply by the tick size to get money |
-| `vwap` | `value` / `volume` | ticks, the nearest float64; `null` when `volume` is 0 |
+| `vwap` | `value` / `volume` | ticks, approximate (the nearest float64); `null` when `volume` is 0 |
 
-An empty range is not an error: it returns 200 with `trades`, `volume` and `value` at 0 and `vwap` `null`, never 0, which would read as a price. Symbols are not checked, as for candles and trades, so an unknown symbol looks the same. `trades`, `volume` and `value` are exact integers for any number of trades: ClickHouse sums `volume` in 128 bits and `value` in 256, and the gateway keeps both as big integers, so `volume` can pass 2^64 and `value` 2^127. Like the nanosecond timestamps they can pass 2^53, where JavaScript's `JSON.parse` rounds, so read them with a big-integer JSON parser if you need them exact. `vwap` is a float64 and is rounded past 2^53 ticks.
+An empty range is not an error: it returns 200 with `trades`, `volume` and `value` at 0 and `vwap` `null`, never 0, which would read as a price. Symbols are not checked, as for candles and trades, so an unknown symbol looks the same.
+
+**Exact totals, approximate VWAP.** `trades`, `volume` and `value` are exact JSON integers for any number of trades: ClickHouse sums `volume` in 128 bits and `value` in 256, and the gateway keeps both as big integers, so `volume` can pass 2^64 and `value` 2^127. `vwap` is approximate: it is the float64 nearest to `value` / `volume`. For an exact average, divide the two integers yourself.
+
+A 64-bit float represents every integer only up to 2^53 (`9007199254740992`). If your JSON parser reads numbers as float64, the low digits of a larger `volume` or `value` can change: `9007199254740993` becomes `9007199254740992`. JavaScript's `JSON.parse` reads numbers this way, and so does Go's `encoding/json` when it decodes into `any` or `float64`. Read `volume` and `value` into a big-integer type instead. The nanosecond `from` and `to` are also past 2^53, but they always fit in an int64.
+
+[`examples/session-stats`](examples/session-stats/main.go) is a small Go client that decodes `volume` and `value` into `*big.Int`: `go run ./examples/session-stats 'http://localhost:8080/v1/stats/BTC-USD?from=2026-12-21T00:00:00Z&to=2026-12-21T01:00:00Z'`.
 
 **Bounded replay contract.** Plain snapshot subscriptions remain unchanged. A replay client stores the `epoch` from the *same gateway* `/v1/cursor` and passes its last fully processed `seq` as `after`. For initial state, fetch `/v1/cursor`, subscribe to a snapshot via `/v1/stream` or `/v1/ws`, then recheck that epoch and retry from a snapshot if it changed. Replay sends missed events without a snapshot; registration and journal copying are atomic and preserve original JSON/order. `symbols`/`types` filters apply to both replay and live delivery, but changing filters cannot restore events omitted by the prior filter. SSE numeric `id` remains the sequence; `Last-Event-ID` takes precedence over the initial `after` query on automatic EventSource reconnection.
 
