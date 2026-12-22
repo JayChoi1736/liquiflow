@@ -55,3 +55,10 @@ target_include_directories(market-ioc-partial-test PRIVATE src)
 target_link_libraries(market-ioc-partial-test PRIVATE liquibook)
 target_compile_options(market-ioc-partial-test PRIVATE -Wall -Wextra -UNDEBUG)
 add_test(NAME market-ioc-partial COMMAND market-ioc-partial-test)
+
+add_executable(limit-buy-multi-level-test tests/limit_buy_multi_level.cpp
+  src/engine.cpp src/output.cpp)
+target_include_directories(limit-buy-multi-level-test PRIVATE src)
+target_link_libraries(limit-buy-multi-level-test PRIVATE liquibook)
+target_compile_options(limit-buy-multi-level-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME limit-buy-multi-level COMMAND limit-buy-multi-level-test)
