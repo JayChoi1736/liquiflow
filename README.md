@@ -154,7 +154,7 @@ An empty range is not an error: it returns 200 with `trades`, `volume` and `valu
 
 **Exact totals, approximate VWAP.** `trades`, `volume` and `value` are exact JSON integers for any number of trades: ClickHouse sums `volume` in 128 bits and `value` in 256, and the gateway keeps both as big integers, so `volume` can pass 2^64 and `value` 2^127. `vwap` is approximate: it is the float64 nearest to `value` / `volume`. For an exact average, divide the two integers yourself.
 
-A 64-bit float represents every integer only up to 2^53 (`9007199254740992`). If your JSON parser reads numbers as float64, the low digits of a larger `volume` or `value` can change: `9007199254740993` becomes `9007199254740992`. JavaScript's `JSON.parse` reads numbers this way, and so does Go's `encoding/json` when it decodes into `any` or `float64`. Read `volume` and `value` into a big-integer type instead. The nanosecond `from` and `to` are also past 2^53, but they always fit in an int64.
+A 64-bit float represents every integer only up to 2^53 (`9007199254740992`). If your JSON parser reads numbers as float64, the low digits of a larger `volume` or `value` can change: `9007199254740993` becomes `9007199254740992`. JavaScript's `JSON.parse` reads numbers this way, and so does Go's `encoding/json` when it decodes into `any` or `float64`. Read `volume` and `value` into a big-integer type instead. The nanosecond `from` and `to` can also pass 2^53, but they always fit in an int64.
 
 [`examples/session-stats`](examples/session-stats/main.go) is a small Go client that decodes `volume` and `value` into `*big.Int`: `go run ./examples/session-stats 'http://localhost:8080/v1/stats/BTC-USD?from=2026-12-21T00:00:00Z&to=2026-12-21T01:00:00Z'`.
 

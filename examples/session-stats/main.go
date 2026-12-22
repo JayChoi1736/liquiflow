@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-// Volume and Value are exact integers of any size: a float64 rounds them past
-// 2^53 and an int64 cannot hold them past 2^63.
+// Volume and Value are exact integers of any size. A float64 rounds some
+// integers past 2^53, and an int64 holds nothing above 2^63-1.
 type stats struct {
 	Sym    string   `json:"sym"`
 	Trades uint64   `json:"trades"`
