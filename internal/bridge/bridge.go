@@ -40,6 +40,7 @@ type Bridge struct {
 
 	epoch            atomic.Pointer[string]
 	lastSeq          uint64
+	emitted          atomic.Uint64
 	produced, failed atomic.Uint64
 
 	mu          sync.Mutex
@@ -104,6 +105,7 @@ func (b *Bridge) Emit(ev feed.Event) {
 	rec.Context = context.WithValue(context.Background(), eventKey{}, ev)
 	// Background context: records already handed over are still delivered
 	// during shutdown, when the caller flushes.
+	b.emitted.Add(1)
 	b.Producer.Produce(context.Background(), rec, b.done)
 }
 
@@ -172,6 +174,16 @@ func (b *Bridge) CheckpointWritten(offset int64) {
 // Stats returns records acknowledged by Kafka and records that failed.
 func (b *Bridge) Stats() (produced, failed uint64) {
 	return b.produced.Load(), b.failed.Load()
+}
+
+// Pending returns event records handed to the producer that Kafka has not
+// yet acknowledged or failed: the bridge's lag behind the engine. Checkpoint
+// records are not counted.
+func (b *Bridge) Pending() uint64 {
+	// Read the outcomes first: emitted only grows, so it is then at least
+	// their sum.
+	done := b.produced.Load() + b.failed.Load()
+	return b.emitted.Load() - done
 }
 
 // Stamp returns raw, a JSON object, with "epoch" as its first field. The

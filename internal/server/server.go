@@ -15,12 +15,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
+	"github.com/JayChoi1736/liquiflow/internal/metrics"
 )
 
 //go:embed web
@@ -45,15 +47,20 @@ type Server struct {
 	// restored snapshot then gets the same queue room as for any later
 	// subscriber. Feeds that may never send a hello leave it unset.
 	WaitReady bool
+	// KafkaLag reports the event log consumer lag in records (ok false
+	// while unknown); nil when the gateway does not read from Kafka.
+	KafkaLag func() (records int64, ok bool)
 
-	archiveOnce sync.Once
-	archiveSem  chan struct{}
+	archiveOnce     sync.Once
+	archiveSem      chan struct{}
+	archiveRejected atomic.Uint64
 }
 
 // Handler returns the HTTP routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.Handle("GET /metrics", metrics.Handler(s.metrics))
 	mux.HandleFunc("GET /v1/symbols", s.handleSymbols)
 	mux.HandleFunc("GET /v1/snapshot/{symbol}", s.handleSnapshot)
 	mux.HandleFunc("GET /v1/stream", s.handleSSE)

@@ -93,10 +93,16 @@ func main() {
 		srv.OriginPatterns = strings.Split(*origins, ",")
 	}
 	var kafkaOpts []kgo.Opt
+	var src *kafkalog.Source
 	if *kafka != "" {
 		kafkaOpts = []kgo.Opt{kgo.SeedBrokers(strings.Split(*kafka, ",")...)}
 		srv.Archive = server.KafkaArchive{Archive: &kafkalog.Archive{Opts: kafkaOpts, Topic: *kafkaTopic}}
 		srv.WaitReady = true // state arrives as a restored checkpoint
+		src = &kafkalog.Source{
+			Opts: kafkaOpts, Topic: *kafkaTopic, CheckpointTopic: *kafkaCPTopic,
+			OnRestore: h.Restore, OnDisconnect: h.Reset,
+		}
+		srv.KafkaLag = src.Lag
 	}
 	httpSrv := &http.Server{
 		Addr:              *addr,
@@ -106,11 +112,7 @@ func main() {
 
 	feedDone := make(chan error, 1)
 	go func() {
-		if *kafka != "" {
-			src := &kafkalog.Source{
-				Opts: kafkaOpts, Topic: *kafkaTopic, CheckpointTopic: *kafkaCPTopic,
-				OnRestore: h.Restore, OnDisconnect: h.Reset,
-			}
+		if src != nil {
 			feedDone <- src.Run(ctx, h.Publish)
 			return
 		}

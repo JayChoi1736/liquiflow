@@ -10,8 +10,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -23,6 +25,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/bridge"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
+	"github.com/JayChoi1736/liquiflow/internal/metrics"
 )
 
 func main() {
@@ -34,6 +37,7 @@ func main() {
 		cpTopic   = flag.String("checkpoint-topic", kafkalog.DefaultCheckpointTopic, "compacted Kafka topic for gateway checkpoints")
 		cpEvery   = flag.Duration("checkpoint-interval", 10*time.Second, "how often to write a checkpoint")
 		logLevel  = flag.String("log-level", "info", "debug, info, warn or error")
+		metricsAt = flag.String("metrics-addr", "", "HTTP listen address for GET /metrics (Prometheus text format), e.g. :9464; empty disables it")
 	)
 	flag.Parse()
 	var lvl slog.Level
@@ -84,6 +88,9 @@ func main() {
 	}
 
 	b := &bridge.Bridge{Producer: client}
+	if *metricsAt != "" {
+		serveMetrics(ctx, stop, *metricsAt, b)
+	}
 	go func() {
 		stats := time.NewTicker(30 * time.Second)
 		defer stats.Stop()
@@ -129,6 +136,38 @@ func main() {
 	}
 	produced, failed := b.Stats()
 	slog.Info("stopped", "produced", produced, "failed", failed)
+}
+
+func metricsHandler(b *bridge.Bridge) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics.Handler(func() []metrics.Metric {
+		return []metrics.Metric{{
+			Name: "lfbridge_kafka_produce_pending_records", Type: "gauge",
+			Help:  "Engine events handed to the Kafka producer and not yet acknowledged or failed (checkpoints excluded).",
+			Value: int64(b.Pending()),
+		}}
+	}))
+	return mux
+}
+
+// serveMetrics serves /metrics on addr until ctx ends. If the listener
+// fails, it logs and calls stop, so lfbridge exits instead of running
+// unobserved.
+func serveMetrics(ctx context.Context, stop func(), addr string, b *bridge.Bridge) {
+	srv := &http.Server{Addr: addr, Handler: metricsHandler(b), ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		slog.Info("metrics listening", "addr", addr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("metrics server", "err", err)
+			stop()
+		}
+	}()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
 }
 
 func writeCheckpoint(client *kgo.Client, b *bridge.Bridge, cpTopic, topic string) {

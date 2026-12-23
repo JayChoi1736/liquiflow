@@ -115,6 +115,7 @@ Subscription `symbols` must match names announced by the engine's current `hello
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
 | `GET /v1/symbols` | symbols announced by the engine |
 | `GET /healthz` | stats and feed readiness (below); returns 503 while the feed is not ready |
+| `GET /metrics` | archive replay slots and Kafka consumer lag in Prometheus text format ([metrics](#metrics)) |
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
 | `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
@@ -194,6 +195,22 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `-topic` | `md.events` | Kafka topic (created with one partition) |
 | `-checkpoint-topic` | `md.checkpoints` | compacted topic for gateway checkpoints |
 | `-checkpoint-interval` | 10s | how often to write a checkpoint |
+| `-metrics-addr ADDR` | — (off) | serve `GET /metrics` on this address, e.g. `:9464` ([metrics](#metrics)) |
+
+### Metrics
+
+`GET /metrics` on the gateway (its `-addr`) and on `lfbridge` (only with `-metrics-addr`) returns Prometheus text format 0.0.4. Every sample is unlabelled, so each process exports a fixed number of series. Values are read when scraped and live only in memory: they reset when the process restarts. `/healthz` is unchanged.
+
+| Metric | Process | Type | Unit | Meaning |
+|---|---|---|---|---|
+| `liquiflow_subscribers` | gateway | gauge | subscribers | SSE and WebSocket streams registered with the gateway's hub for live events. It reads the same counter as `/healthz` `subscribers`, so it falls when a client disconnects or a slow consumer is dropped. |
+| `liquiflow_archive_replay_slots_in_use` | gateway | gauge | slots | Replays served from the Kafka event log that are open, plus in-progress lookups that decide 503 vs 409 for a cursor this gateway has not reached. A slot is taken before the log is opened and returned when the replay hands over to live delivery, ends, or the open fails. |
+| `liquiflow_archive_replay_slots_available` | gateway | gauge | slots | Free slots. `in_use + available` is always 32, the per-gateway limit. Both come from one read, so a scrape never shows another sum. |
+| `liquiflow_archive_replay_slot_rejections_total` | gateway | counter | requests | Replays answered **503** because all 32 slots were in use. |
+| `liquiflow_kafka_consumer_lag_records` | gateway, `-kafka` only | gauge | records | Events-partition high watermark minus the next offset the gateway will read, both from the latest fetch; never negative. Absent until the first fetch reports a watermark. It counts records whether or not the gateway is synced; while the log is idle it keeps the last value (0 once caught up). |
+| `lfbridge_kafka_produce_pending_records` | `lfbridge` | gauge | records | Engine events handed to the Kafka producer that Kafka has neither acknowledged nor failed (checkpoint records excluded). It rises while Kafka is slow or unreachable; the producer buffer limit caps it, after which the engine connection backs up. |
+
+Lag is counted in records, not seconds: record timestamps are producer time, so an idle market would look like growing lag.
 
 ### Feed state logs
 
