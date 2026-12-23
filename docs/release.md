@@ -24,7 +24,7 @@ Both branches are protected by repository rulesets: direct pushes, force pushes 
    - Uses the RC number after the highest existing `vX.Y.Z-rc.N`.
 3. **`release-rc.yml` runs:**
    - `make test` with the liquibook submodule: engine ctest and Python tests, `go vet`, `go test -race`, viewer test, engine sanity run.
-   - Builds `liquiflow-vX.Y.Z-rc.N-linux-amd64.tar.gz` (static `liquiflow`, `lfbench`, `lfbridge`; `liquiflow-engine` built on `ubuntu-latest`; `VERSION`; `README.md`) with a `SHA256SUMS` file, and attaches them to the GitHub pre-release `vX.Y.Z-rc.N`.
+   - Builds `liquiflow-vX.Y.Z-rc.N-linux-amd64.tar.gz` (static `liquiflow`, `lfbench`, `lfbridge`; `liquiflow-engine` built on `ubuntu-latest`; `VERSION`; `README.md`; `LICENSE`; `THIRD_PARTY_NOTICES.md` and `licenses/`, checked by `scripts/check_notices.sh`) with a `SHA256SUMS` file, and attaches them to the GitHub pre-release `vX.Y.Z-rc.N`.
    - Creates the `sign-off/vX.Y.Z-rc.N` branch with `VERSION` set to `X.Y.Z`.
    - Opens the sign-off PR into `main`.
 4. **Review:** check the pre-release binaries. If something is wrong, fix it in `dev` and start again at step 2 (`rc.N+1`); close the old sign-off PR.

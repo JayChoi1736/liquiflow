@@ -43,7 +43,7 @@ With Docker (no local toolchain needed; the submodule must be checked out):
 docker compose up --build   # viewer at http://localhost:8080
 ```
 
-This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles` and `/v1/trades`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
+This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles`, `/v1/trades` and `/v1/stats`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
 
 Other setups:
 
@@ -118,6 +118,7 @@ Subscription `symbols` must match names announced by the engine's current `hello
 | `GET /metrics` | archive replay slots and Kafka consumer lag in Prometheus text format ([metrics](#metrics)) |
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
+| `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
 
 **Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
 
@@ -132,6 +133,31 @@ Both counters start at 0 when the gateway process starts and are kept only in me
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
 **History.** With `-clickhouse`, the gateway reads what `lfbridge` recorded through Kafka into ClickHouse ([schema](deploy/clickhouse/01-schema.sql)). `interval` is one of `1s 5s 15s 30s 1m 5m 15m 30m 1h 4h 1d` (default `1m`); buckets are aligned to the Unix epoch, so `1d` is a UTC day. `from`/`to` take RFC 3339 or Unix nanoseconds and select `[from, to)`; by default candles cover the last 300 intervals (at most 5000 per request) and trades the last hour (`limit` 1..10000, default 1000). A candle's `t` and a trade's `ts` are Unix nanoseconds; prices are integer ticks. Every recorded event carries the bridge's `epoch`, which changes whenever the bridge (re)connects to the engine: seq restarts or skips across epochs, and events while the bridge was disconnected are not recorded. Kafka delivery is at-least-once; queries remove duplicates by `(epoch, seq)`.
+
+**Trade statistics.** `/v1/stats/{symbol}` totals one symbol's recorded trades with `from <= ts < to`. A trade at exactly `to` is left out, so back-to-back ranges never count a trade twice. `from` and `to` are both required (there is no default range) and take the formats above: Unix nanoseconds, or RFC 3339 with `Z` or an explicit offset (`2026-12-21T09:00:00+09:00` is the same instant as `2026-12-21T00:00:00Z`). A missing, malformed or empty range (`from >= to`) gets a 400. So does a time outside the range of a trade's `ts`, int64 Unix nanoseconds: `from` and `to` must lie within `1677-09-21T00:12:43.145224192Z` (`-9223372036854775808`) and `2262-04-11T23:47:16.854775807Z` (`9223372036854775807`), both ends included. A redelivered trade counts once, as in candles.
+
+```jsonc
+// GET /v1/stats/BTC-USD?from=2026-12-21T00:00:00Z&to=2026-12-21T01:00:00Z
+{"sym":"BTC-USD","from":1797811200000000000,"to":1797814800000000000,"trades":3,"volume":400,"value":2600037700,"vwap":6500094.25}
+// a range with no trades, or a symbol that never traded
+{"sym":"BTC-USD","from":1797897600000000000,"to":1797901200000000000,"trades":0,"volume":0,"value":0,"vwap":null}
+```
+
+| Field | Value | Unit |
+|---|---|---|
+| `from`, `to` | the range, echoed | Unix nanoseconds (UTC) |
+| `trades` | number of trades | count |
+| `volume` | Σ `qty` | quantity units of trade events |
+| `value` | Σ (`px` × `qty`) | ticks × quantity units; multiply by the tick size to get money |
+| `vwap` | `value` / `volume` | ticks, approximate (the nearest float64); `null` when `volume` is 0 |
+
+An empty range is not an error: it returns 200 with `trades`, `volume` and `value` at 0 and `vwap` `null`, never 0, which would read as a price. Symbols are not checked, as for candles and trades, so an unknown symbol looks the same.
+
+**Exact totals, approximate VWAP.** `trades`, `volume` and `value` are exact JSON integers for any number of trades: ClickHouse sums `volume` in 128 bits and `value` in 256, and the gateway keeps both as big integers, so `volume` can pass 2^64 and `value` 2^127. `vwap` is approximate: it is the float64 nearest to `value` / `volume`. For an exact average, divide the two integers yourself.
+
+A 64-bit float represents every integer only up to 2^53 (`9007199254740992`). If your JSON parser reads numbers as float64, the low digits of a larger `volume` or `value` can change: `9007199254740993` becomes `9007199254740992`. JavaScript's `JSON.parse` reads numbers this way, and so does Go's `encoding/json` when it decodes into `any` or `float64`. Read `volume` and `value` into a big-integer type instead. The nanosecond `from` and `to` can also pass 2^53, but they always fit in an int64.
+
+[`examples/session-stats`](examples/session-stats/main.go) is a small Go client that decodes `volume` and `value` into `*big.Int`: `go run ./examples/session-stats 'http://localhost:8080/v1/stats/BTC-USD?from=2026-12-21T00:00:00Z&to=2026-12-21T01:00:00Z'`.
 
 **Bounded replay contract.** Plain snapshot subscriptions remain unchanged. A replay client stores the `epoch` from the *same gateway* `/v1/cursor` and passes its last fully processed `seq` as `after`. For initial state, fetch `/v1/cursor`, subscribe to a snapshot via `/v1/stream` or `/v1/ws`, then recheck that epoch and retry from a snapshot if it changed. Replay sends missed events without a snapshot; registration and journal copying are atomic and preserve original JSON/order. `symbols`/`types` filters apply to both replay and live delivery, but changing filters cannot restore events omitted by the prior filter. SSE numeric `id` remains the sequence; `Last-Event-ID` takes precedence over the initial `after` query on automatic EventSource reconnection.
 
@@ -220,8 +246,8 @@ Credentials never appear in these records: the userinfo of an address (`user:pw@
 |---|---|---|
 | Data sources | Simulated order flow into a matching engine (demo symbols) | Real-time KRX, Nextrade, US and other markets through pluggable adapters; equities, derivatives, indices, FX |
 | Data types | Orders, trades, BBO, top-10 depth | Full depth and order-by-order, auctions, market status, reference, corporate and derived data |
-| Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot, candles and trades | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
-| Storage | Latest snapshot in memory and a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`); engine events recorded to Kafka, with trades, BBO and depth loaded into ClickHouse (`/v1/candles`, `/v1/trades`) | Order-by-order and reference data, precomputed candles, retention tiers, point-in-time datasets |
+| Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot, candles, trades and trade statistics (volume, value, VWAP) | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
+| Storage | Latest snapshot in memory and a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`); engine events recorded to Kafka, with trades, BBO and depth loaded into ClickHouse (`/v1/candles`, `/v1/trades`, `/v1/stats`) | Order-by-order and reference data, precomputed candles, retention tiers, point-in-time datasets |
 | Recovery | Fresh snapshot on reconnect; with `-kafka`, cursor resume on any gateway and across gateway restarts within Kafka retention (not across engine or bridge restarts) | Resume across bridge restarts with redundant bridges; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
 | Users | Anonymous, single region | Auth, entitlements, plans, rate limits, metering, many concurrent connections across regions |
@@ -350,6 +376,8 @@ make isolation-test # Unix-socket slow-consumer isolation (engine + lfbench)
 
 `make bench` runs the engine TCP/Unix and gateway WebSocket probes locally (`DURATION=10s make bench`). Each `lfbench` report starts with its run conditions: transport, the engine's configured `-rate` (a label you supply; `unknown` if omitted), connection count, duration and warmup. Latency is engine `ts` to client receipt, so compare it only on one host or with synchronized clocks.
 
+To measure the Go heap that an idle WebSocket connection costs and estimate a connection budget, see [docs/idle-connection-heap.md](docs/idle-connection-heap.md).
+
 `make isolation-test` launches a real engine on a private Unix socket (`--seed 42 --rate 20000 --max-backlog-mb 1`) and runs `lfbench -isolation` with two simultaneous engine clients: one reads continuously, the other waits 4 seconds before reading. The test requires the paused connection to reach EOF, the engine log to say `slow consumer (backlog limit exceeded)`, and the fast connection to receive contiguous live sequence numbers **before and after** the slow disconnect. It exits nonzero on a timeout, sequence gap, premature fast disconnect, or missing backlog-limit log. It checks engine-socket isolation, not the gateway's independent `-queue` limit; the kernel send-buffer size and host load can affect how quickly the slow peer reaches its limit. Override `RATE`, `BACKLOG_MB`, `HOLD`, `TIMEOUT`, `ENGINE_BIN`, `LFBENCH_BIN`, or `TMPDIR` for a local environment. For example: `RATE=20000 BACKLOG_MB=1 HOLD=4s TIMEOUT=25s make isolation-test`.
 
 `lfbench -engine unix:/path -isolation -hold 4s -timeout 25s` also runs against an already running engine (its output confirms EOF and fast sequence continuity; use the engine log to confirm the *reason* for EOF). This is a regression check, not a throughput comparison or a claim of performance improvement.
@@ -357,3 +385,11 @@ make isolation-test # Unix-socket slow-consumer isolation (engine + lfbench)
 Pull requests target `dev`; `main` holds released code. CI is described in [docs/ci.md](docs/ci.md), branches and the release-candidate flow in [docs/release.md](docs/release.md).
 
 `third_party/liquibook` points at our fork, [JayChoi1736/liquibook](https://github.com/JayChoi1736/liquibook). Commit changes in the fork, and push the fork before pushing this repo.
+
+## License
+
+liquiflow's own code is licensed under the [MIT License](LICENSE). It does not cover `third_party/liquibook`, which stays under Liquibook's own license (see below). Release tarballs and the engine, gateway and bridge images include `LICENSE`.
+
+## Third-party licenses
+
+The engine (`liquiflow-engine`) compiles in [Liquibook](https://github.com/JayChoi1736/liquibook), which is distributed under its own BSD-style license. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [licenses/liquibook.txt](licenses/liquibook.txt) reproduce its copyright notice, conditions and disclaimer. Release tarballs include both files, and the engine image has them in `/usr/share/doc/liquiflow-engine/`. `scripts/check_notices.sh` (run by `make test` and CI) fails if they drift from the submodule's `license.txt` or pinned commit. When you update the submodule, copy `license.txt` to `licenses/liquibook.txt` and into `THIRD_PARTY_NOTICES.md` again, and update the pinned commit there.

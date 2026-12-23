@@ -16,11 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          submodules: recursive
           persist-credentials: false
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+
+      - name: third-party notices
+        run: scripts/check_notices.sh
 
       - name: go vet
         run: go vet ./...
