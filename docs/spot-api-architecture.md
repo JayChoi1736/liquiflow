@@ -94,7 +94,7 @@ The step is 10 units because the simulator only submits multiples of 10. The rep
 
 **Effect on the checkpoint.** `kafkalog.State` applies `level` events to a full book per symbol. A checkpoint then holds `hello`, `depth`, `bbo` and `book` per symbol, and last the `trade` events since the most recent `level` event of each symbol. The `tid` and `aid` in its `book` are those at that `level` event, so the trades that follow are not taken for duplicates. A checkpoint can fall in the middle of an action, and without those trades a restored gateway would send a wrong aggregate trade. One checkpoint record must stay below Kafka's default limit of 1,000,012 bytes, which is about 50,000 levels. A checkpoint without events (the bridge is disconnected) becomes a valid start for a gateway that has no state yet: it reads on from the checkpoint's offset and waits for a `hello`. Today it reads the log from the beginning. The BTC-USD books of the runs in this document ended with 17 to 30 levels.
 
-**Upgrade order.** ClickHouse migration ([section 4](#4-derived-data)), bridge, engine, gateways. The bridge comes before the engine, because an old bridge would record trades with IDs and write checkpoints without `last_trade`. A new gateway would then not look for these trades. An old gateway ignores the new checkpoint entries. A new gateway serves `/v1` from an old log and answers the new endpoints with 503 until the log contains a `book`. The engine starts with `--id-file` from this upgrade on. A log from before the upgrade has no `max_id`, so the bridge accepts the first new engine. After a rollback to an old bridge, the operator deletes its checkpoint before the next upgrade. The new bridge then reads the log from its start and finds `max_id`, `max_ts` and `last_trade` again.
+**Upgrade order.** ClickHouse migration ([section 4](#4-derived-data)), bridge, engine, gateways. The bridge comes before the engine, because an old bridge would record trades with IDs and write checkpoints without `last_trade`. A new gateway would then not look for these trades. An old gateway ignores the new checkpoint entries. A new gateway serves `/v1` from an old log and answers the new endpoints with 503 until the log contains a `book`. The engine starts with `--id-file` from this upgrade on. A log from before the upgrade has no `max_id`, so the bridge accepts the first new engine. After a rollback to an old bridge, the operator deletes its checkpoint before the next upgrade. The new bridge then reads the log from its start and finds `max_id`, `max_ts` and `last_trade` again, as far as the log still holds them ([section 4](#4-derived-data)).
 
 **Rejected.**
 
@@ -117,7 +117,7 @@ Two connections that are open at the same time can be at different points of the
 
 **Why.**
 
-- *Three checks prevent a step back.* The clock normally gives a higher number than every earlier run. The ID file covers a clock that was set back, also when the engine and the gateway restart together. The bridge covers a lost ID file, because the log knows the highest ID.
+- *Three checks prevent a step back.* The clock normally gives a higher number than every earlier run. The ID file covers a clock that was set back, also when the engine and the gateway restart together. The bridge covers a lost ID file, because the log knows the highest ID. An update of the file that stops in the middle leaves the old or the new limit, and a damaged file is never used.
 - *They stay below 2^53.* Unix time in microseconds is about 1.8 × 10^15 today and reaches 2^53 in the year 2255.
 - *They are equal on every gateway*, because only the engine assigns them.
 
@@ -126,15 +126,22 @@ IDs are not contiguous across a restart. They jump forward. A client pages with 
 ### Rules for the engine
 
 1. **Run.** Each `hello` carries `run`, 16 random hex digits chosen when the process starts, and `id_base`. A new connection to the same process shows the same `run`. A restart shows another one.
-2. **ID file.** With `--id-file PATH`, the engine locks the file and reads the limit, the highest ID that it was allowed to use. It takes `id_base` = max(clock, limit + 1), stores `id_base` + 1,000,000 as the new limit, calls `fsync` and only then sends its first event. When fewer than 500,000 IDs are left, it raises the limit by 1,000,000 in the same way. It never assigns an ID above the stored limit. If the file cannot be written, it retries and stops before it reaches the limit.
-3. **Missing file.** The engine does not start if the file is missing or unreadable. `--id-file-create` creates a missing one. In `-connect` mode an operator uses it for the first start only. The compose file always sets it, because there the bridge catches a lost file. `--id-base N` takes the place of the clock, so the engine starts at max(N, limit + 1).
+2. **ID file.** With `--id-file PATH`, the engine keeps its limit in a file. The limit is the highest ID that it may use. At its start the engine reads the limit, takes `id_base` = max(clock, limit + 1) and stores `id_base` + 1,000,000 as the new limit. It sends its first event only after the new limit is confirmed. When fewer than 500,000 IDs are left, it raises the limit by 1,000,000 in the same way. It never assigns an ID above the confirmed limit.
+    - *Content.* The file is one line of 29 bytes, for example `v1 1798074020999999 90a4673b` and a newline: the limit with 16 digits, and the CRC-32 of zlib over the 19 bytes before the second space. The engine accepts nothing else. It never uses the number of a line whose checksum is wrong.
+    - *Update.* The engine never changes the file in place. It writes a new file `PATH.tmp`, which replaces one that an earlier stop has left, syncs it, renames it to `PATH` and syncs the directory. The new limit is confirmed when all four steps have succeeded. Until then the old limit applies. On macOS a sync is `fcntl(F_FULLFSYNC)`, because `fsync` can leave the data in the cache of the drive there.
+    - *Stop in the middle.* After a kill or a power loss, the next start finds the complete old line or the complete new line. Both are high enough, because the engine has used no ID above the old limit. The engine never reads `PATH.tmp`. A stop during the first update can leave no file at all. No ID has been sent then, and the operator repeats the first start.
+    - *Failed step.* The new limit is not confirmed. At its start the engine then exits before it sends anything. Later it continues below the old limit and repeats all four steps once per second with a new file. It does not repeat only the sync, because the kernel may have dropped the data and would then report success. It exits with an error before the first action that could pass the old limit. An action uses at most one `u`, and at most one `tid` and one `aid` per resting order of its symbol. An engine that only paused would still send heartbeats and look like a quiet market.
+    - *Lock.* The engine locks `PATH.lock` before it reads the file or opens its socket, and holds the lock until it ends. A second engine with the same path does not start, and it does not touch the socket of the first one. `PATH.lock` is never renamed or removed. A lock on `PATH` itself would be lost with the first rename.
+3. **Missing or damaged file.** The engine does not start if the file is missing, cannot be read, has any other content or is a symbolic link. A rename would replace the link and not the file behind it. The engine never takes the clock instead.
+    - *Flags.* `--id-file-create` creates a missing file and does not replace a damaged one. In `-connect` mode an operator uses it only for the first start and for a recovery. The compose file always sets it, because there the bridge catches a lost file. With `--id-base N` the engine starts at max(clock, N, limit + 1).
+    - *Recovery.* The operator removes what is left of the file and starts the engine with `--id-file-create`. With `-kafka` the bridge then checks the new run. In `-connect` mode nobody does, so the operator also sets `--id-base` to the highest limit that the engine has printed + 1. The engine prints each new limit to stderr before it stores it. After a power loss the last lines of this output can be missing. The number is then safe only if the clock was right at every start. If neither the output nor the clock can be trusted, the way out is a new address, as in rule 4. In `-connect` mode the operator removes both flags from the start command afterwards, because an automatic restart would use them again.
 4. **Largest ID.** The largest ID is 2^53 - 1 = 9,007,199,254,740,991. If a new limit would be higher, the engine does not start, or it finishes the current action and exits with an error. It never wraps around. The gateways then follow rule 7 below. Only a clock after the year 2255 or a wrong `--id-base` can cause this, because the remaining 7.2 × 10^15 IDs last 1.4 million years at 166 per second. Clients cannot accept lower numbers, so the way out is a new deployment with an empty log and a new address.
 5. **Without `--id-file`**, IDs start at the clock and `hello` says `"id_durable":false`.
 6. **Time.** `ts` never goes down. It is a monotonic clock plus an offset. The offset makes `ts` equal to the clock when the engine starts. Later the offset only rises, when the clock is ahead of `ts`, for example after the machine was asleep. A clock that is set back while the engine runs therefore has no effect until the next start. With `--time-base T` the engine starts at max(clock, T).
 
 ### Rules for the bridge
 
-Each checkpoint stores `run`, `max_id`, `max_ts` and one `last_trade` per symbol ([section 4](#4-derived-data)). `max_id` is the highest ID of any kind and any symbol in the log, including `id_base`. `max_ts` is the newest `ts` in the log. A disconnect marker, a `hello` and a restart of the bridge do not clear them. Today a marker empties the whole checkpoint. The other content of a checkpoint follows the rules for a gateway below, so it equals the state of a gateway after the same record. On start and after a failed write, the bridge rebuilds this state from the latest checkpoint and the records after it, before it accepts a `hello`. A record whose write failed still counts for `run`, `max_id` and `max_ts`, because Kafka may have stored it after all.
+Each checkpoint stores `run`, `max_id`, `max_ts` and one `last_trade` per symbol ([section 4](#4-derived-data)). `max_id` is the highest ID of any kind and any symbol in the log, including `id_base`. `max_ts` is the newest `ts` in the log. A disconnect marker, a `hello` and a restart of the bridge do not clear them, and a `hello` that the table below refuses does not change them. Today a marker empties the whole checkpoint. The other content of a checkpoint follows the rules for a gateway below, so it equals the state of a gateway after the same record. On start and after a failed write, the bridge rebuilds this state from the latest checkpoint and the records after it, before it accepts a `hello`. A record whose write failed still counts for `run`, `max_id` and `max_ts`, because Kafka may have stored it after all.
 
 On each connection the bridge checks the `hello` against this table before it writes anything. One row that says "refused" is enough to refuse. It then writes the `hello` and waits until Kafka has acknowledged it before it writes the rest. No record of a run is therefore in the log without its `hello`.
 
@@ -151,13 +158,15 @@ The check uses `id_base` and not the `u` of the new book. A new run that started
 
 The check of `ts` keeps the log in the order of time. A trade with an older `ts` would fall into a bar that is already closed, and a request by time would miss it.
 
-When the bridge refuses an engine, it writes nothing, not even a disconnect marker. It logs `max_id` and `max_ts` and retries, so a clock that is a few seconds back needs no operator. Gateways on the log, `/v1` included, stay unready meanwhile, as in any outage of the bridge. Otherwise the operator corrects the clock and restarts the engine, after a lost ID file with `--id-base` set to `max_id` + 1. If the log itself is ahead, because an earlier clock was wrong, the operator sets `--time-base` to `max_ts`. The engine's time then runs ahead of the clock. Each later start needs the flag again, with the `max_ts` of that moment, until the clock has passed `max_ts`.
+Records of an earlier bridge can become visible late. Before its first write the bridge therefore waits 1 second, so that Kafka can finish the last request of the old process. When Kafka has acknowledged the `hello`, the bridge knows its offset. If the log has records before it that the bridge does not know, the bridge reads them, applies them to its state and checks the `hello` again. A record of an older epoch behind the `hello` counts for nobody (gateway rule 3). From a failed write until the rebuild has ended, the bridge writes no checkpoint. Otherwise `last_trade` could miss a recorded trade, and a gateway that starts from this checkpoint would not know the trade. If the log ends before the offset of the latest checkpoint, Kafka has lost records. The bridge then takes only `run`, `max_id` and `max_ts` from the checkpoint and the rest from the log.
+
+When the bridge refuses an engine, it writes nothing, not even a disconnect marker. It logs `max_id` and `max_ts` and retries, so a clock that is a few seconds back needs no operator. Gateways on the log, `/v1` included, stay unready meanwhile, as in any outage of the bridge. Otherwise the operator corrects the clock and restarts the engine, after a lost or damaged ID file with `--id-base` set to `max_id` + 1. If the log itself is ahead, because an earlier clock was wrong, the operator sets `--time-base` to `max_ts`. The engine's time then runs ahead of the clock. Each later start needs the flag again, with the `max_ts` of that moment, until the clock has passed `max_ts`. An automatic restart repeats the old value, and the bridge refuses the engine until the operator has updated it.
 
 ### Rules for a gateway
 
 1. **Start of an engine.** A `hello` without `"snapshot":true` means that every book is empty at `id_base`.
-2. **No way back.** A gateway repeats the bridge's check of the IDs, but not of `ts`, with the highest ID among the events it has used and the checkpoint it has restored. If the check fails, it uses no event of that run, becomes unready and logs the reason.
-3. **Merge.** When the log itself has a hole, all gateways miss the same events. A hole is a disconnect marker, a missing `seq`, a new epoch, or a `level` whose `u` is not one higher than the book's. The last case matters because snapshot events reuse a `seq`, so a lost `book` leaves no gap in `seq`. A running gateway waits in the hole for the next `hello` and restores no checkpoint. After the `hello` it uses no `level` of a symbol until the symbol's `book` has arrived. Trades are complete without a book, so rule 8 applies to them in a hole as well. The hole ends the open depth batch. The gateway then compares its old book with the new `book` event and publishes the difference at once as a batch of its own, with `U` = `u` of the old book + 1 and `u` = the new `u`. If no ID was used in between, there is nothing to send. Clients continue without a resync.
+2. **No way back.** A gateway repeats the bridge's check of the IDs, but not of `ts`. It compares with the `run` and the highest ID of the events that it has used and of the checkpoint that it has restored. A refused `hello` and a new connection change neither. If the check fails, it uses no event of that run, becomes unready and logs the reason.
+3. **Merge.** When the log itself has a hole, all gateways miss the same events. A hole is a disconnect marker, a missing `seq`, a new epoch, or a `level` whose `u` is not one higher than the book's. The last case matters because snapshot events reuse a `seq`, so a lost `book` leaves no gap in `seq`. A record whose epoch is older than that of the newest `hello` is ignored and is no hole. A running gateway waits in the hole for the next `hello` and restores no checkpoint. After the `hello` it uses no `level` of a symbol until the symbol's `book` has arrived. Trades are complete without a book, so rule 8 applies to them in a hole as well. The hole ends the open depth batch. The gateway then compares its old book with the new `book` event and publishes the difference at once as a batch of its own, with `U` = `u` of the old book + 1 and `u` = the new `u`. If no ID was used in between, there is nothing to send. Clients continue without a resync.
 4. **Restart.** When only this gateway missed events, it closes every stream connection of the new endpoints with code 1012 and starts from the new state. This happens when it restores a later checkpoint or skips offsets, and at each new engine connection in `-connect` mode. Another gateway may have shown a client a state from inside the hole, so a merge would not be safe.
 5. **Common batches.** A depth batch ends at the first event in the log whose engine `ts` lies in another window than the `ts` before it. The window number is `ts` divided by the length of the window (10 ms, 50 ms, 100 ms or 1 second), rounded down. The gateway's own timer has no part in it, so all gateways cut at the same record. In a quiet market the heartbeat ends the last batch, at most 100 ms late. A gateway that restored its state takes the window of the first record it reads as the open one. It begins to serve when the next 1-second window starts, because its first batch is incomplete.
 6. **Read to the end first.** Before a gateway answers a request for market data, accepts a stream connection or confirms a `SUBSCRIBE`, it asks Kafka for the end of the log. It sends this question after the request has arrived, and it waits until it has applied every record below the answer. What a client has seen came from a gateway that read below that end, so this gateway now has it too. A record counts as applied when everything it causes has been queued for all subscribers. Queries show a trade only after that, and timed streams (klines, tickers, average price) take their values and publish them in one step under the mutex that the feed uses. One question serves all requests that wait for it, and a new one starts at most every 5 ms. A request that waits longer than 1 second gets 503, a `SUBSCRIBE` gets an error reply.
@@ -190,14 +199,16 @@ A new connection needs a new snapshot. This is step 3 of the documented order bo
 
 The guarantee needs these conditions. A later configuration must keep them.
 
-- One bridge writes to a topic. A new bridge starts only after the old one has ended. The producer is idempotent, which is the default of the library that the bridge uses. Kafka then never stores a record behind a later one.
+- All gateways of one address read the same source as long as the address exists. The source is one log, or in `-connect` mode one engine with its ID file. Another engine, a change between `-connect` and `-kafka`, and a recording need a new address, because nothing compares their IDs.
+- One bridge writes to a topic. A new bridge starts only after the old one has ended, and its first write comes after Kafka has finished the last request of the old one. The bridge waits 1 second for this, which a broker that stands still for longer can break. No ID goes back then, but ClickHouse can hold trades that the running gateways have ignored, and an aggregate can differ between the two. The producer is idempotent, which is the default of the library that the bridge uses. Kafka then never stores a record of one process behind a later one of the same process.
 - Kafka does not lose acknowledged records. This needs `acks=all`, a replication factor of 3 and `min.insync.replicas` of 2. The compose file runs one broker. There the guarantee covers a restart of Kafka but not a crash of its host, because Kafka does not write each record to disk before it acknowledges it.
 - Unclean leader election stays off, which is Kafka's default. The end of the log then never goes back after a leader change ([KIP-207](https://cwiki.apache.org/confluence/display/KAFKA/KIP-207%3A+Offsets+returned+by+ListOffsetsResponse+should+be+monotonically+increasing+even+during+a+partition+leader+change)).
 - Each gateway reaches the current leader of the partition. A broker that is cut off from the other brokers but still answers one gateway can report an old end. That gateway sees no growth of the log and stops at the limit of rule 7. Until then rule 6 does not protect its clients. A single broker cannot have this fault.
 - ClickHouse stores the log in order and keeps every trade. The schema has one consumer for the one partition. The consumer group's position is stored in Kafka and survives the loss of the ClickHouse volume. Before ClickHouse starts on a new volume, the operator therefore sets the group back to the start of the log. Trades that are older than the retention time of the log (168 hours in the compose file) stay lost. A longer stop of ClickHouse has the same effect. No gateway can see such a gap, because IDs may jump.
 - Several gateways need ClickHouse. Without it, their IDs are still equal, but the bars and tickers of each gateway begin at its own start.
 - In `-connect` mode the clock is not set back between two runs. Nobody compares `ts` there. The IDs do not need this condition, but a request by time could miss trades of the earlier run.
-- Nobody replaces the ID file by an older copy in `-connect` mode. An old copy, a clock that was set back and a restart of both processes together would leave nothing to compare with.
+- The ID file is on a local file system that keeps what it has synced and replaces a name in one step, such as ext4, XFS or APFS. The volume must contain its directory, because Linux refuses to replace a file that is mounted alone. A directory of macOS that is mounted into a container is not such a file system, so a container needs a named volume. A network file system, or a drive that reports a sync too early, can bring back an older line that is complete and has the right checksum.
+- Nobody replaces the ID file by an older copy in `-connect` mode. An older line, a clock that was set back and a restart of both processes together would leave nothing to compare with. With `-kafka` the bridge finds this case.
 - Deleting the ID file and the log together creates a new deployment. Only the clock protects its first `id_base`.
 
 ### Open connections when the epoch changes
@@ -250,11 +261,24 @@ Without rule 10, B would send an empty list in the first step. In the third step
 | Case | Highest ID before | New `id_base` | Result |
 |---|---|---|---|
 | `-connect`. Engine and gateway restart together, and the clock is one hour back (1,798,070,418,128,000). | 1,798,074,011,526,023 used, 1,798,074,012,526,000 in the file | 1,798,074,012,526,001 | The first snapshot has `u` 1,798,074,012,526,007, which is higher. |
-| `-kafka`. The ID file is lost, and after six changes the new book has the old `u`. | `max_id` 1,798,074,013,526,008 | 1,798,074,013,526,002, book `u` 1,798,074,013,526,008 | Refused, because `id_base` counts |
-| `-kafka`. The ID file is lost, and the clock gives exactly the highest known ID. | `max_id` 1,798,074,013,526,008 | 1,798,074,013,526,008 | Refused, because it is not higher |
-| The operator corrects the clock and passes `--id-base` 1,798,074,013,526,009. | The refused run stored 1,798,074,014,526,008. | 1,798,074,014,526,009 | Accepted. The first book has `u` 1,798,074,014,526,015. |
+| `-kafka`. The ID file is lost, and after six changes the new book has the old `u`. | `max_id` 1,798,074,018,128,006 | 1,798,074,018,128,000, book `u` 1,798,074,018,128,006 | Refused, because `id_base` counts |
+| `-kafka`. The ID file is lost, and the clock gives exactly the highest known ID. | `max_id` 1,798,074,018,128,006 | 1,798,074,018,128,006 | Refused, because it is not higher |
+| The operator corrects the clock and passes `--id-base` 1,798,074,018,128,007. | The refused run stored 1,798,074,019,128,006, and the clock is still below it. | 1,798,074,019,128,007 | Accepted. The first book has `u` 1,798,074,019,128,013. |
 | `-kafka`. The clock is one hour back. The ID file is present. | any | higher than `max_id` | Refused, because `ts` is lower than `max_ts`. |
 | The clock is in the year 2256. | any | above 9,007,199,253,740,991 | The engine does not start. |
+
+**Update of the ID file stops.** `-connect` mode. The limit is 1,798,074,019,999,999, and a client has seen `u` 1,798,074,019,599,999. The engine raises the limit to 1,798,074,020,999,999 and stops during the update. The clock is then set back to 1,798,074,011,000,000, and the engine and the gateway restart together. As in the model, the first snapshot comes after six changes.
+
+| Case | Limit in the file | New `id_base` | Result |
+|---|---|---|---|
+| Stop before the rename has reached the disk | 1,798,074,019,999,999 | 1,798,074,020,000,000 | The first snapshot has `u` 1,798,074,020,000,006, which is higher. |
+| Stop after that | 1,798,074,020,999,999 | 1,798,074,021,000,000 | The first snapshot has `u` 1,798,074,021,000,006, which is higher. |
+| The file is damaged and shows 1,798,074,010,999,999. | none, the checksum is wrong | none | The engine does not start, and the gateway answers 503. |
+| The operator removes the damaged file. The highest limit that the engine has printed is 1,798,074,020,999,999. | none, a new file | 1,798,074,021,000,000 from `--id-base` | The first snapshot has `u` 1,798,074,021,000,006, which is higher. |
+
+An engine that overwrites the number in place can leave the third number after a power loss, because only two digits differ between the old and the new limit. Without a checksum it would start from the clock, and the first snapshot would have `u` 1,798,074,011,000,006. This is 8,599,993 below what the client has seen, so its book would freeze.
+
+The `engine` work item turns this table into tests of the real program. The tests stop the process at each step of the update, let each step fail once, and start the engine on lines that are cut, mixed or edited. Each time the clock is set back. The engine must start above every ID that it has sent, or it must not start.
 
 **Evidence.** A throwaway model ran one engine with an ID file, a bridge, a log with checkpoints, ClickHouse, two gateways (one in `-connect` mode) and four clients that follow the documented procedure. The memory of a gateway held only 30 trades, so trades left it all the time. The model checked these points every 100 ms:
 
@@ -265,43 +289,56 @@ Without rule 10, B would send an empty list in the first step. In the third step
 - The `lastId` of the 24-hour ticker is not lower than a trade that the client has seen.
 - With ClickHouse, each closed bar of one second is equal on both gateways and has all its trades.
 
-The faults were restarts of each part alone and of the engine and all gateways together, clocks set back by an hour, runs that start at the highest known ID or up to 11 below it, lost ID files, lost checkpoints, failed writes (also of a full book), outages in the middle of an action, stalled gateways and quiet markets. ClickHouse was up to 3 seconds behind, stood still or was down. The model is not part of the repository.
+The faults were restarts of each part alone and of the engine and all gateways together, clocks set back by an hour, runs that start at the highest known ID or up to 11 below it, stops during an update of the ID file, damaged and lost ID files, lost checkpoints, failed writes (also of a full book), outages in the middle of an action, stalled gateways and quiet markets. ClickHouse was up to 3 seconds behind, stood still or was down. The model is not part of the repository.
 
 | Run | Histories | Histories with a violation |
 |---|---|---|
 | All rules, `-kafka` with ClickHouse | 20,000 | 0 |
 | All rules, `-kafka` without ClickHouse | 20,000 | 0 |
 | All rules, `-connect` | 20,000 | 0 |
-| The bridge compares the book's `u` with "not lower" instead of `id_base` with "higher" | 5,000 | 41 |
-| The bridge accepts a `ts` that is lower than `max_ts` | 5,000 | 3,059 |
-| `-connect` without an ID file | 5,000 | 4,166 |
-| A gateway answers without reading to the end first | 5,000 | 4,996 |
-| A client keeps its book on a new connection | 5,000 | 4,606 |
+| The bridge compares the book's `u` with "not lower" instead of `id_base` with "higher" | 5,000 | 66 |
+| The bridge accepts a `ts` that is lower than `max_ts` | 5,000 | 2,734 |
+| `-connect` without an ID file | 5,000 | 4,132 |
+| `-connect`, the ID file is overwritten in place and has no checksum | 5,000 | 519 |
+| `-connect`, the operator trusts the clock after the ID file was damaged | 5,000 | 1,005 |
+| The bridge does not know records of an earlier bridge that became visible late | 5,000 | 506 |
+| A gateway answers without reading to the end first | 5,000 | 4,998 |
+| A client keeps its book on a new connection | 5,000 | 4,597 |
 | Each gateway ends batches with its own timer | 5,000 | 5,000 |
-| A restored gateway sends its first, incomplete batch | 5,000 | 3,636 |
-| Merge also when only one gateway missed events | 5,000 | 4,619 |
-| A lost `book` or a jump of `u` is not treated as a hole | 5,000 | 302 |
-| The data age does not grow while a gateway waits for a `hello` or `book` | 5,000 | 93 |
-| Trades between a missing record and the next `hello` are not used | 5,000 | 3,963 |
-| A hole does not end the open batch, so a second outage can hold a merge back | 25,000 | 11 |
-| No freshness limit | 5,000 | 978 |
-| `trades` succeeds before the restore is complete | 5,000 | 2,435 |
-| A query takes rows above P from ClickHouse | 5,000 | 1,997 |
-| A query does not check that ClickHouse reaches the memory | 5,000 | 4,999 |
-| The memory gives up single trades and cuts aggregates | 5,000 | 4,874 |
+| A restored gateway sends its first, incomplete batch | 5,000 | 3,682 |
+| Merge also when only one gateway missed events | 5,000 | 4,594 |
+| A lost `book` or a jump of `u` is not treated as a hole | 5,000 | 315 |
+| The data age does not grow while a gateway waits for a `hello` or `book` | 5,000 | 81 |
+| Trades between a missing record and the next `hello` are not used | 5,000 | 3,986 |
+| A hole does not end the open batch, so a second outage can hold a merge back | 25,000 | 17 |
+| No freshness limit | 5,000 | 875 |
+| `trades` succeeds before the restore is complete | 5,000 | 2,375 |
+| A query takes rows above P from ClickHouse | 5,000 | 2,048 |
+| A query does not check that ClickHouse reaches the memory | 5,000 | 4,998 |
+| The memory gives up single trades and cuts aggregates | 5,000 | 4,891 |
 | A request gets the ticker of the last one-second timer | 5,000 | 5,000 |
-| A gateway closes bars by its own clock | 5,000 | 4,999 |
-| Without ClickHouse, `trades` succeeds with an empty list | 5,000 | 3,281 |
+| A gateway closes bars by its own clock | 5,000 | 4,998 |
+| Without ClickHouse, `trades` succeeds with an empty list | 5,000 | 3,312 |
 | Without ClickHouse, a request for older trades gets newer ones | 5,000 | 5,000 |
 
-The model has one symbol, bars of one second and no longer windows, and it does not reach the largest ID. It takes each answer in one step and runs one version of each program. It therefore does not cover gateway rule 9, engine rule 4, the part "One moment" of gateway rule 10, and the order of an upgrade. The `engine`, `market` and `stats` work items turn all these cases into tests of the real code.
+Two more throwaway programs checked the update of the ID file.
+
+- *Enumeration.* The engine was stopped by a kill or a power loss after each step, and each step also failed once. After every stop, each state that the disk can then have was read by the next start, also with a clock that was set back. One case covers two runs with two updates each and the start of a third run. In 63,513 starts no ID went back, and no start was refused. IDs went back when the program overwrote the file in place without a checksum, did not sync the directory, or used new IDs before the limit was confirmed. Of 47,964 cut, mixed or edited lines, none was accepted with a number other than the old or the new limit.
+- *Real files.* The same update ran with real system calls on macOS (APFS) and in a Linux container (ext4). It was killed at each of eight points, 25 times each. The file always held the complete old or the complete new line.
+
+Nobody has tested a real power loss. For this case the design depends on the condition for the file system above.
+
+The model has one symbol, bars of one second and no longer windows, and it does not reach the largest ID. It takes each answer in one step and runs one version of each program. It therefore does not cover gateway rule 9, engine rule 4, the part "One moment" of gateway rule 10, records that Kafka stores late behind a new `hello`, and the order of an upgrade. The `engine`, `market` and `stats` work items turn all these cases into tests of the real code.
 
 **Rejected.**
 
 - *`seq` as the update ID.* It restarts at 1. A client ignores events with a lower `u`, so its book would freeze without an error.
 - *An engine whose clock was set back, because its IDs are higher anyway.* Its trades would fall into closed bars, and requests by time would miss them.
 - *The clock alone.* It can be set back. In `-connect` mode nothing would notice after a restart of both processes.
-- *A counter in a file alone.* A lost file would restart it at 1. With the clock as the second source, a lost file does no harm while the clock is right.
+- *A counter in a file alone.* A lost file would restart it at 1. With the clock as the second source, a new file normally starts high enough.
+- *Overwriting the ID file in place.* A power loss can leave a mix of old and new digits that is a valid lower number. With a checksum the number is not used, but then the engine cannot start after an ordinary power loss.
+- *Two limits in one file, of which the newer valid one counts.* If the newer one is damaged, the engine would use the older one, although it has already sent higher IDs.
+- *The clock when the ID file is damaged.* The engine would start without an operator, but in `-connect` mode nothing would notice an ID that goes back.
 - *Epoch and sequence packed in one number.* The nanosecond epoch alone is larger than 2^53.
 - *IDs from Kafka offsets.* They do not exist in `-connect` mode and restart when the topic is created again.
 - *A readiness check instead of rule 6.* A gateway with fresh data can still be some records behind another one, and those records decide whether an ID goes back.
@@ -391,7 +428,7 @@ Two trials ran on ClickHouse 25.8.33. In the first, 92,160 of 1,152,000 trades w
 
 An existing volume needs a migration, because the schema file runs only on an empty one. The migration adds the columns with `ALTER TABLE md.trades` and then changes the view with `ALTER TABLE md.trades_mv MODIFY QUERY`. The view stays attached, so no trade is lost. The migration must run before the engine is upgraded. In the trial, a trade that arrived between the two statements was stored with `tid` 0. Trades recorded before the upgrade have `tid` 0 as well. The new API leaves them out, and `/v1` still returns them.
 
-**Restore without a gap or a duplicate.** The checkpoint has a field `last_trade` per symbol with the `tid` and `aid` of the newest recorded trade whose action has ended (gateway rule 8). Unlike `tid` in `book`, it is always a recorded trade, also right after an engine restart. It is the L of gateway rule 10. A checkpoint without `last_trade` for a symbol says that the symbol has no recorded trade with an ID. Its restore is complete at once, and an empty list is then the right answer.
+**Restore without a gap or a duplicate.** The checkpoint has a field `last_trade` per symbol with the `tid` and `aid` of the newest recorded trade whose action has ended (gateway rule 8). Unlike `tid` in `book`, it is always a recorded trade, also right after an engine restart. It is the L of gateway rule 10. A checkpoint without `last_trade` for a symbol says that the symbol has no recorded trade with an ID. Its restore is complete at once, and an empty list is then the right answer. This holds only if the bridge has followed the log from offset 0, itself or through earlier checkpoints, and the checkpoint has one field that says so. If not, a missing `last_trade` means that the last trade is unknown. The gateway then still uses the book of the checkpoint. For the trades of the symbol, L is the ID before the first trade that it reads, as without a checkpoint.
 
 1. The gateway restores the checkpoint and reads the log. Book streams start at the first new 1-second window. It keeps every trade that it applies itself. Their IDs are higher than L.
 2. It polls ClickHouse until L has arrived there. ClickHouse reads the same log, a few seconds later.
@@ -896,7 +933,7 @@ These conventions apply to all work items.
 
 | Work item | Delivers | Needs |
 |---|---|---|
-| `engine` | events of section 1, ID file, bridge rules, checkpoint with `run`, `max_id`, `max_ts` and `last_trade`, compose settings | this document |
+| `engine` | events of section 1, ID file with its update and recovery, bridge rules, checkpoint with `run`, `max_id`, `max_ts` and `last_trade`, compose settings with a named volume for the ID file | this document |
 | `fanout` | `internal/fanout`, metrics, micro-benchmarks | this document |
 | `sbe` | `internal/sbe`, conformance script | this document |
 | `market` | `internal/market`, `/readyz`, the cases of section 2 as tests | `engine` |
