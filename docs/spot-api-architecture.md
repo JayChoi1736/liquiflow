@@ -1,6 +1,6 @@
 # Spot market data API: architecture
 
-This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. It is a design. None of the new endpoints exist yet, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation.
+This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. It is a design. None of the new endpoints exist yet, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
 
 The contract is the public [Binance Spot documentation](https://github.com/binance/binance-spot-api-docs), read at commit `0bdd70b9b4dc52631819a1cb57be5949602e0770` (2026-12-23). That repository has no license, so liquiflow links to it and never copies its schemas, payloads or text.
 
@@ -31,7 +31,7 @@ These facts are from `dev` at `f107db3`.
 
 ```mermaid
 flowchart LR
-  E["liquiflow-engine<br/>assigns u, tid, aid"] -->|"NDJSON"| B["lfbridge<br/>epoch, checkpoint, ID guard"]
+  E["liquiflow-engine<br/>assigns u, tid, aid<br/>keeps an ID file"] -->|"NDJSON"| B["lfbridge<br/>epoch, checkpoint, ID guard"]
   B --> K[("Kafka<br/>md.events, md.checkpoints")]
   K --> G1["gateway A"]
   K --> G2["gateway B"]
@@ -46,7 +46,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-  F["feed goroutine"] --> H["internal/hub<br/>/v1, unchanged"]
+  F["feed goroutine"] --> H["internal/hub<br/>/v1"]
   F --> M["internal/market<br/>book, trades, best bid/ask"]
   M --> S["internal/stats<br/>klines, tickers"]
   M --> P["internal/spot<br/>encodes once per stream and format"]
@@ -60,17 +60,17 @@ flowchart LR
 
 ## 1. Data flow
 
-**Decision.** The path stays engine, `lfbridge`, Kafka, gateways. The engine assigns every ID and publishes every change of a price level. A gateway only copies IDs. `-connect`, `-stdin` and a spawned engine keep working and use the same events, without recorded history.
+**Decision.** The path stays engine, `lfbridge`, Kafka, gateways. The engine assigns every ID and publishes every change of a price level. A gateway only copies IDs. `-connect`, `-stdin` and a spawned engine keep working and use the same events, without recorded history. In these modes one engine feeds one gateway, and the new endpoints need an engine with an ID file ([section 2](#without-kafka)).
 
 The engine adds the following to its NDJSON.
 
 | Event | Addition |
 |---|---|
-| `hello` | `id_base` ([section 2](#2-ids)), and `instruments`: one object per symbol with `sym`, `base`, `quote`, `px_dec`, `qty_dec`, `min_px`, `px_step`, `min_qty`, `qty_step`. All present fields stay. |
+| `hello` | `run`, `id_base` and `id_durable` ([section 2](#rules-for-the-engine)), and `instruments`: one object per symbol with `sym`, `base`, `quote`, `px_dec`, `qty_dec`, `min_px`, `px_step`, `min_qty`, `qty_step`. All present fields stay. |
 | `trade` | `tid`, which rises by one per trade of the symbol, and `aid`, which rises by one when the taker order or the price differs from the previous trade. |
 | `level` (new, live) | `sym`, `u`, `bids` and `asks` as `[px, qty]`. It lists every aggregated level that one order action changed, at any depth. `qty` is the new total, and 0 removes the level. It is the last event of the action. An action that changes no level sends none. |
 | `book` (new, snapshot only) | `sym`, `u`, `tid`, `aid`, and all levels as `[px, qty]`, best first. It follows `depth` and `bbo` in the snapshot of each new consumer and reuses the current `seq`. |
-| `heartbeat` (new, live) | No fields. Sent when the engine published nothing for 1 second. |
+| `heartbeat` (new, live) | No fields. Sent when the engine published nothing for 100 ms. It ends depth batches in a quiet market and shows that the feed is alive. |
 
 `depth` and `bbo` do not change. `internal/market` ignores both and derives the best bid and ask from the full book, so one update ID describes all book data. The metadata of the demo symbols is below. A symbol without known metadata gets 2 price decimals and 3 quantity decimals.
 
@@ -87,14 +87,14 @@ The step is 10 units because the simulator only submits multiples of 10. The rep
 **Effect on `/v1`.**
 
 - `level` and `heartbeat` take a `seq`. An unfiltered `/v1` client receives them as additional event types. The README promises that unfiltered live events are contiguous, so hiding them would look like loss.
-- A client that sets `types` sees them only if it asks for `level` or `heartbeat`.
+- A client that sets `types` sees them only if it asks for `level` or `heartbeat`. A quiet market produces 10 heartbeats per second.
 - The hub drops `book`. It reuses a `seq`, so nothing looks missing.
 - `trade` and `hello` carry additional fields.
 - Unfiltered traffic grows from about 1,357 to 1,857 events per second at 500 actions per second. The default of `-journal-events` rises from 4,096 to 8,192 so that the replay journal does not cover less time than today.
 
-**Effect on the checkpoint.** `kafkalog.State` applies `level` events to a full book per symbol. A checkpoint then holds `hello`, `depth`, `bbo` and `book` per symbol, and last the `trade` events since the most recent `level` event of each symbol. The `tid` and `aid` in its `book` are those at that `level` event, so the trades that follow are not taken for duplicates. A checkpoint can fall in the middle of an action, and without those trades a restored gateway would send a wrong aggregate trade. One checkpoint record must stay below Kafka's default limit of 1,000,012 bytes, which is about 50,000 levels. A checkpoint without events (the bridge is disconnected) becomes a valid start: the gateway reads on from its offset and waits for a `hello`. Today it reads the log from the beginning. The BTC-USD books of the runs in this document ended with 17 to 30.
+**Effect on the checkpoint.** `kafkalog.State` applies `level` events to a full book per symbol. A checkpoint then holds `hello`, `depth`, `bbo` and `book` per symbol, and last the `trade` events since the most recent `level` event of each symbol. The `tid` and `aid` in its `book` are those at that `level` event, so the trades that follow are not taken for duplicates. A checkpoint can fall in the middle of an action, and without those trades a restored gateway would send a wrong aggregate trade. One checkpoint record must stay below Kafka's default limit of 1,000,012 bytes, which is about 50,000 levels. A checkpoint without events (the bridge is disconnected) becomes a valid start for a gateway that has no state yet: it reads on from the checkpoint's offset and waits for a `hello`. Today it reads the log from the beginning. The BTC-USD books of the runs in this document ended with 17 to 30 levels.
 
-**Upgrade order.** ClickHouse migration ([section 4](#4-derived-data)), engine, bridge, gateways. An old gateway ignores the new checkpoint entries. A new gateway serves `/v1` from an old log and answers the new endpoints with 503 until the log contains a `book`.
+**Upgrade order.** ClickHouse migration ([section 4](#4-derived-data)), engine, bridge, gateways. An old gateway ignores the new checkpoint entries. A new gateway serves `/v1` from an old log and answers the new endpoints with 503 until the log contains a `book`. The engine starts with `--id-file` from this upgrade on. A log from before the upgrade has no `max_id`, so the bridge accepts the first new engine.
 
 **Rejected.**
 
@@ -105,87 +105,162 @@ The step is 10 units because the simulator only submits multiples of 10. The rep
 
 ## 2. IDs
 
-**Decision.** Per symbol, the depth update ID `u`, the trade ID `tid` and the aggregate trade ID `aid` all start at `id_base`, the engine's start time in Unix microseconds. Each rises by one per item. `lastUpdateId`, `U`, `u`, `t`, `a`, `f` and `l` in the API are these numbers without conversion.
+**Decision.** Per symbol, the depth update ID `u`, the trade ID `tid` and the aggregate trade ID `aid` all start at `id_base`, and each rises by one per item. The first item of a run gets `id_base` + 1. `id_base` is the engine's start time in Unix microseconds, or the number after the highest one that an earlier run was allowed to use if that is larger. The engine keeps the highest allowed number in a file. `lastUpdateId`, `U`, `u`, `t`, `a`, `f` and `l` in the API are these numbers without conversion.
+
+**Guarantee.**
+
+- On one connection, the IDs of a stream never go down.
+- After a client has received an ID from any gateway, no gateway answers a later request as if that ID did not exist yet. The first event of a new connection or subscription, and the newest item of an answer about the current state, never have a lower `u`, `lastUpdateId`, `t` or `a`. Pages of past trades contain lower IDs, of course, and a batch may begin (`U`) below the client's snapshot, as the documented procedure expects.
+- One ID has one meaning. The same `u` is the same book on every gateway, and the same depth batch has the same `U`, `u`, `E` and levels. The same trade or aggregate trade is equal on every gateway, from memory and from history.
+
+Two connections that are open at the same time can be at different points of the stream. No rule covers the order between them.
 
 **Why.**
 
-- *They rise across restarts.* The next start time is larger than the last ID as long as a symbol gets less than one ID per microsecond on average. A run of one symbol without a rate limit reached about 0.47 IDs per microsecond. The normal rate is 166 per second. The bridge guard below catches the rest.
-- *They stay below 2^53.* Unix time in microseconds is about 1.8 × 10^15 today and reaches 2^53 (9.0 × 10^15) in the year 2255.
+- *Three checks prevent a step back.* The clock normally gives a higher number than every earlier run. The ID file covers a clock that was set back, also when the engine and the gateway restart together. The bridge covers a lost ID file, because the log knows the highest ID.
+- *They stay below 2^53.* Unix time in microseconds is about 1.8 × 10^15 today and reaches 2^53 in the year 2255.
 - *They are equal on every gateway*, because only the engine assigns them.
 
 IDs are not contiguous across a restart. They jump forward. A client pages with `fromId` as "this ID or later", so a jump skips nothing that exists. The trade count of a ticker is a real count, not `lastId - firstId + 1`.
 
+### Rules for the engine
+
+1. **Run.** Each `hello` carries `run`, 16 random hex digits chosen when the process starts, and `id_base`. A new connection to the same process shows the same `run`. A restart shows another one.
+2. **ID file.** With `--id-file PATH`, the engine locks the file and reads the limit L, the highest ID that it was allowed to use. It takes `id_base` = max(clock, L + 1), stores `id_base` + 1,000,000 as the new limit, calls `fsync` and only then sends its first event. When fewer than 500,000 IDs are left, it raises the limit by 1,000,000 in the same way. It never assigns an ID above the stored limit. If the file cannot be written, it retries and stops before it reaches the limit.
+3. **Missing file.** The engine does not start if the file is missing or unreadable. `--id-file-create` creates a missing one. In `-connect` mode an operator uses it for the first start only. The compose file always sets it, because there the bridge catches a lost file. `--id-base N` takes the place of the clock, so the engine starts at max(N, L + 1).
+4. **Largest ID.** The largest ID is 2^53 - 1 = 9,007,199,254,740,991. If a new limit would be higher, the engine does not start, or it finishes the current action and exits with an error. It never wraps around. The gateways then follow rule 7 below. Only a clock after the year 2255 or a wrong `--id-base` can cause this, because the remaining 7.2 × 10^15 IDs last 1.4 million years at 166 per second. Clients cannot accept lower numbers, so the way out is a new deployment with an empty log and a new address.
+5. **Without `--id-file`**, IDs start at the clock and `hello` says `"id_durable":false`.
+
+### Rules for the bridge
+
+Each checkpoint stores `run` and `max_id`, the highest ID of any kind and any symbol in the log, including `id_base`. A disconnect marker, a `hello` and a restart of the bridge do not clear them. Today a marker empties the whole checkpoint. The other content of a checkpoint follows the rules for a gateway below, so it equals the state of a gateway after the same record. On start and after a failed write, the bridge rebuilds this state from the latest checkpoint and the records after it, before it accepts a `hello`. A record whose write failed still counts for `run` and `max_id`, because Kafka may store it later.
+
+On each connection the bridge checks the `hello` before it writes anything. It then writes the `hello` and waits until Kafka has acknowledged it before it writes the rest. No record of a run is therefore in the log without its `hello`.
+
+| `hello` | Decision |
+|---|---|
+| Same `run` as the log | Accepted. The process has only counted on. |
+| Another `run`, `id_base` higher than `max_id` | Accepted. Every ID of the new run is higher than every old one. |
+| Another `run`, `id_base` equal to `max_id` or lower | Refused |
+| An ID above 2^53 - 1, here or in a later event | Refused |
+
+The check uses `id_base` and not the `u` of the new book. A new run that started too low would otherwise be accepted as soon as it had counted up to the old `u`, and one `u` would stand for two books.
+
+When the bridge refuses an engine, it writes nothing, not even a disconnect marker. It logs `max_id` and retries. Gateways on the log, `/v1` included, stay unready meanwhile, as in any outage of the bridge. The operator restarts the engine with `--id-base` set to `max_id` + 1.
+
 ### Rules for a gateway
 
 1. **Start of an engine.** A `hello` without `"snapshot":true` means that every book is empty at `id_base`.
-2. **Merge.** When the log itself has a hole (a disconnect marker, a missing `seq` or a new epoch), all gateways miss the same events. The gateway compares its old book with the new `book` event and publishes the difference as one ordinary depth update with `U` = last sent `u` + 1 and `u` = the new `u`. Clients continue without a resync.
-3. **Restart.** When only this gateway missed events, it closes every stream connection with code 1012 and starts from the new state. This happens when it restores a later checkpoint or skips offsets, and at each new engine connection in `-connect` mode. Another gateway may have shown a client a state from inside the hole, so a merge would not be safe.
-4. **No way back.** A gateway refuses a `book` whose `u` is lower than its own, and a live `hello` whose `id_base` is lower. It becomes unready and logs the reason.
-5. **Freshness.** Data age is the gateway's clock minus the `ts` of the newest applied event. When it passes `-max-data-age` (5 seconds), the gateway closes every stream connection with 1012 and answers REST requests and new WebSocket upgrades with 503. This needs synchronized clocks. `/metrics` shows the age. 0 turns the check off, for example for a finite `-stdin` input.
-6. **Pending trades.** At a hole, the gateway first publishes the recorded trades that no `level` event has followed yet, and their aggregate. ClickHouse holds the same trades, so a restored gateway gets the same values.
-7. **Removed symbols.** When a new `hello` no longer lists a symbol, the gateway closes the connections that subscribe to it with 1012. Freshness is measured for the whole feed and would not notice.
+2. **No way back.** A gateway repeats the bridge's check with the highest ID among the events it has used and the checkpoint it has restored. If the check fails, it uses no event of that run, becomes unready and logs the reason.
+3. **Merge.** When the log itself has a hole, all gateways miss the same events. A hole is a disconnect marker, a missing `seq`, a new epoch, or a `level` whose `u` is not one higher than the book's. The last case matters because snapshot events reuse a `seq`, so a lost `book` leaves no gap in `seq`. A running gateway waits in the hole for the next `hello` and restores no checkpoint. After the `hello` it uses no `level` of a symbol until the symbol's `book` has arrived. Trades are complete without a book, so rule 8 applies to them in a hole as well. The hole ends the open depth batch. The gateway then compares its old book with the new `book` event and publishes the difference at once as a batch of its own, with `U` = `u` of the old book + 1 and `u` = the new `u`. If no ID was used in between, there is nothing to send. Clients continue without a resync.
+4. **Restart.** When only this gateway missed events, it closes every stream connection of the new endpoints with code 1012 and starts from the new state. This happens when it restores a later checkpoint or skips offsets, and at each new engine connection in `-connect` mode. Another gateway may have shown a client a state from inside the hole, so a merge would not be safe.
+5. **Common batches.** A depth batch ends at the first event in the log whose engine `ts` lies in another window than the `ts` before it. The window number is `ts` divided by the length of the window (10 ms, 50 ms, 100 ms or 1 second), rounded down. The gateway's own timer has no part in it, so all gateways cut at the same record. In a quiet market the heartbeat ends the last batch, at most 100 ms late. A gateway that restored its state takes the window of the first record it reads as the open one. It begins to serve when the next 1-second window starts, because its first batch is incomplete.
+6. **Read to the end first.** Before a gateway answers a request for market data, accepts a stream connection or confirms a `SUBSCRIBE`, it asks Kafka for the end of the log. It sends this question after the request has arrived, and it waits until it has applied every record below the answer. What a client has seen came from a gateway that read below that end, so this gateway now has it too. A record counts as applied when everything it causes has been queued for all subscribers. Queries show a trade only after that, and timed streams (klines, tickers, average price) take their values and publish them in one step under the mutex that the feed uses. One question serves all requests that wait for it, and a new one starts at most every 5 ms. A request that waits longer than 1 second gets 503, a `SUBSCRIBE` gets an error reply.
+7. **Freshness.** At least once per second, the gateway asks for the end of the log. If the end has grown since the previous question and the gateway has applied everything below it, its data was current at the time of the previous question. The time since then is the data age. In `-connect` mode the data age is the time since the last event was read. While the gateway waits for a `hello` or for the `book` of any symbol, or has refused the run, the data age keeps growing, whatever else the log contains. When it passes `-max-data-age` (5 seconds), the gateway closes every stream connection of the new endpoints with 1012 and answers their requests and upgrades with 503. Only the gateway's own monotonic clock is used, so no clocks need to be synchronized. `/metrics` shows the age. It is the distance to the end of the log. The distance between the engine and the log is a metric of the bridge and is the same for all gateways. 0 turns the check off, for example for a finite `-stdin` input.
+8. **Trades.** A gateway publishes the trades of an action, and one aggregate per `aid`, when the action ends. The end is the next `level` of the symbol, a disconnect marker or a `hello`. A missing `seq` does not end it. The gateway also uses the trades and the ends of actions that the log contains between a missing `seq` and the next `hello`. ClickHouse stores exactly these trades, so an aggregate in memory equals the rows with its `aid`, and a restored gateway has the same trades as one that never stopped.
+9. **Removed symbols.** When a new `hello` no longer lists a symbol, the gateway closes the connections that subscribe to it with 1012. Freshness is measured for the whole feed and would not notice.
 
-### Rule for the bridge
+### Rule for a client
 
-`lfbridge` refuses an engine whose IDs are lower than those in the log.
+A new connection needs a new snapshot. This is step 3 of the documented order book procedure, and every close code in [section 7](#7-several-gateways) repeats it. The same holds after a new `SUBSCRIBE` to a depth stream. A client that keeps its old book across connections is outside the procedure and outside the guarantee. The same applies to a value that a client kept from `@bookTicker` or another latest-value stream. These streams send the next change and not the current value, so the client asks REST for the current value after it has subscribed.
 
-- Each checkpoint stores the highest `u`, `tid` and `aid` per symbol in a field of its own, `max_ids`. A disconnect marker, a `hello` and a restart of the bridge do not clear it. Today a marker empties the whole checkpoint. On start, the bridge also reads the records after the checkpoint.
-- On each connection the bridge holds the snapshot back until it has compared every `book` with `max_ids`. If one is lower, it writes nothing, not even a disconnect marker, logs the highest known ID and retries. Gateways on the log, `/v1` included, stay unready meanwhile, as in any outage of the bridge.
-- A lower ID means that the engine's clock was set back, or that it was ahead during an earlier run. The operator corrects the clock and restarts the engine. If the clock is already right, the new engine flag `--id-base` starts the IDs above the logged one. Tests use the same flag for repeatable IDs.
+### Without Kafka
+
+- One engine feeds one gateway. Stop the old gateway before you start the new one. Several gateways behind a load balancer need `-kafka`, because there is no common log end to wait for.
+- With one gateway, rule 6 holds by itself. The snapshot of a new engine connection is newer than everything the engine sent before.
+- The gateway answers the new endpoints only if `hello` says `"id_durable":true`. Otherwise it answers 503 and logs that `--id-file` is missing. `/v1` is not affected. The gateway flag `-allow-clock-ids` lifts this for local trials and for recorded `-stdin` input. The guarantee does not hold with that flag.
+
+### Conditions
+
+The guarantee needs these conditions. A later configuration must keep them.
+
+- One bridge writes to a topic.
+- Kafka does not lose acknowledged records. This needs `acks=all`, a replication factor of 3 and `min.insync.replicas` of 2. The compose file runs one broker. There the guarantee covers a restart of Kafka but not a crash of its host, because Kafka does not write each record to disk before it acknowledges it.
+- Unclean leader election stays off, which is Kafka's default. The end of the log then never goes back after a leader change ([KIP-207](https://cwiki.apache.org/confluence/display/KAFKA/KIP-207%3A+Offsets+returned+by+ListOffsetsResponse+should+be+monotonically+increasing+even+during+a+partition+leader+change)).
+- Each gateway reaches the current leader of the partition. A broker that is cut off from the other brokers but still answers one gateway can report an old end. That gateway sees no growth of the log and stops at the limit of rule 7. Until then rule 6 does not protect its clients. A single broker cannot have this fault.
+- Nobody replaces the ID file by an older copy in `-connect` mode. An old copy, a clock that was set back and a restart of both processes together would leave nothing to compare with.
+- Deleting the ID file and the log together creates a new deployment. Only the clock protects its first `id_base`.
 
 ### Open connections when the epoch changes
 
-| Mode | Engine or bridge restarts | Outage longer than 5 s |
+| Event | `-kafka` | `-connect`, `-stdin`, spawned engine |
 |---|---|---|
-| `-kafka` | Connections stay open. The next depth event covers the hole. Trades made while the bridge was away were never recorded, so trade IDs jump. | Closed with 1012. |
-| `-connect`, `-stdin`, spawned engine | Closed with 1012 at the new `hello`. The client reconnects and takes a new snapshot. IDs are higher than before. | Closed with 1012. |
+| The bridge or its connection restarts, same `run` | Stay open. The merge covers the hole. | Closed with 1012 at the new `hello` |
+| The engine restarts, new `run` with a higher `id_base` | Stay open. The merge removes the old levels and sets the new ones. | Closed with 1012 at the new `hello`. The next snapshot has higher IDs. |
+| The new run is refused | Closed with 1012 when the data age passes 5 seconds, then 503 | Closed with 1012 at the new `hello`, then 503 |
+| The engine has stopped | Closed with 1012 when the data age passes 5 seconds, then 503 | same |
+| Only this gateway missed events | Closed with 1012 | same |
+
+Trades that were made while the bridge was away were never recorded, so trade IDs jump. A client that is behind the log waits for a signal for at most about 7 seconds with Kafka. This is the limit of 5 seconds, 1 second between two questions and 1 second for the slower depth stream. In `-connect` mode it is about 11 seconds, if the gateway first stands still for 5 seconds and the engine then fails.
 
 ### Walk-through
 
-The numbers are the output of the model described below. One engine started at 2026-12-24 00:00:00 UTC, so `id_base` is 1,798,070,400,000,000. The client is connected to gateway A and takes REST snapshots from gateway B.
+The numbers are the output of the model described below. One engine started at 2026-12-24 00:00:00 UTC, so `id_base` is 1,798,070,400,000,000. One hour later the client is connected to gateway A.
 
 | Step | A sends `U` | A sends `u` | Client's book |
 |---|---|---|---|
-| Normal operation, 17 changes in 100 ms | 1,798,070,400,598,682 | 1,798,070,400,598,698 | equal to the engine |
-| **Bridge restarts.** 500 changes and 169 trades are never recorded. | 1,798,070,400,598,699 | 1,798,070,400,599,198 | equal, one event with 13 levels |
-| **Engine restarts** at 01:00:10. New `id_base` 1,798,074,010,000,000. | 1,798,070,400,599,199 | 1,798,074,010,000,008 | equal, 12 levels: old levels removed, new ones set |
-| **Gateway A restarts.** The client reconnects to A while A is behind B. Its snapshot from B has `lastUpdateId` 1,798,074,010,000,025. | 1,798,074,010,000,009 | 1,798,074,010,000,020 | event ignored, `u` is lower |
-| A catches up. | 1,798,074,010,000,021 | 1,798,074,010,000,026 | equal, `U` ≤ own ID + 1 |
+| Normal batch | 1,798,070,400,598,697 | 1,798,070,400,598,701 | equal to the engine |
+| **Bridge restarts.** 500 changes and 381 trades are never recorded. | 1,798,070,400,598,702 | 1,798,070,400,599,201 | equal, one batch with 13 levels |
+| **Engine restarts** at 01:00:11.5. New `id_base` 1,798,074,011,526,000. | 1,798,070,400,599,202 | 1,798,074,011,526,008 | equal, 15 levels: old levels removed, new ones set |
 
-The client then moves from A to B without a new snapshot. Its own ID is …031 and B is behind.
+**Gateway switch, the new gateway is behind.** A has sent trade …526,007, aggregate trade …526,004 and `u` …526,020. The client now connects to B, which has applied 54 of 74 records.
 
-| Step | B sends `U` | B sends `u` | Client's book |
+| Step | B's newest trade | What B does |
+|---|---|---|
+| The connection arrives. Kafka answers that the log ends at 74. | none of this run | waits, sends nothing |
+| B has applied 62 records. | 1,798,074,011,526,003 | waits, sends nothing |
+| B has applied 74 records. | 1,798,074,011,526,007 | accepts the connection |
+| The next action trades. | 1,798,074,011,526,010 | sends trades …526,008 to …526,010 and aggregates …526,005 and …526,006, all new to the client |
+| The client takes its snapshot. | | `lastUpdateId` is 1,798,074,011,526,021, and the book is equal |
+
+**Gateway switch in a quiet market.** The client disconnects with `u` …526,021. One more change happens, and B sends `U` = `u` = …526,022 before the client subscribes. After that there are only heartbeats. The new snapshot has `lastUpdateId` …526,022 and is complete at once. Without a snapshot the client's book would stay one change behind until the next change, …526,023, shows the gap. This is why a new connection needs a new snapshot.
+
+**Restarts that could go back.**
+
+| Case | Highest ID before | New `id_base` | Result |
 |---|---|---|---|
-| **Gateway switch**, B is behind | 1,798,074,010,000,027 | 1,798,074,010,000,028 | ignored, `u` is lower |
-| B passes the client. | 1,798,074,010,000,029 | 1,798,074,010,000,032 | equal, `U` ≤ own ID + 1 |
+| `-connect`. Engine and gateway restart together, and the clock is one hour back (1,798,070,418,128,000). | 1,798,074,011,526,023 used, 1,798,074,012,526,000 in the file | 1,798,074,012,526,001 | The first snapshot has `u` 1,798,074,012,526,007, which is higher. |
+| `-kafka`. The ID file is lost, and after six changes the new book has the old `u`. | `max_id` 1,798,074,013,526,008 | 1,798,074,013,526,002, book `u` 1,798,074,013,526,008 | Refused, because `id_base` counts |
+| `-kafka`. The ID file is lost, and the clock gives exactly the highest known ID. | `max_id` 1,798,074,013,526,008 | 1,798,074,013,526,008 | Refused, because it is not higher |
+| The operator then passes `--id-base` 1,798,074,013,526,009. | The refused run stored 1,798,074,014,526,008. | 1,798,074,014,526,009 | Accepted. The first book has `u` 1,798,074,014,526,015. |
+| The clock is in the year 2256. | any | above 9,007,199,253,740,991 | The engine does not start. |
 
-If B is ahead instead, the first `U` is larger than the client's ID + 1. The documented procedure then tells the client to start again. It never freezes, because B's `u` keeps rising past the client's ID, or B closes the connection after 5 seconds without fresh data.
+**Evidence.** A throwaway model ran one engine with an ID file, a bridge, a log with checkpoints, two gateways (one in `-connect` mode) and four clients that follow the documented procedure. It checked every 100 ms that no client received a lower `u`, `t`, `a` or `lastUpdateId` than before its request, that two gateways never sent different content under one ID, that trades and aggregates equal the trades stored in the log, that each book equals the engine's book at the same `u`, and that no connected client stayed behind longer than stated above. The faults were restarts of each part alone and of the engine and all gateways together, clocks set back by an hour, runs that start at the highest known ID or up to 11 below it, lost ID files, failed writes (also of a full book), outages in the middle of an action, stalled gateways and quiet markets. The model is not part of the repository.
 
-**Evidence.** A throwaway model ran one engine, a bridge, a log, two gateways and four clients that follow the documented procedure. It checked after every 100 ms step that no ID went backwards, that each book equals the engine's book at the same `u`, and that no connected client stayed behind without a signal. The model is not part of the repository.
+| Run | Histories | Histories with a violation |
+|---|---|---|
+| All rules, `-kafka` | 20,000 | 0 |
+| All rules, `-connect` | 20,000 | 0 |
+| The bridge compares the book's `u` with "not lower" instead of `id_base` with "higher" | 5,000 | 173 |
+| `-connect` without an ID file | 5,000 | 4,220 |
+| A gateway answers without reading to the end first | 5,000 | 4,543 |
+| A client keeps its book on a new connection | 5,000 | 4,477 |
+| Each gateway ends batches with its own timer | 5,000 | 5,000 |
+| A restored gateway sends its first, incomplete batch | 5,000 | 3,575 |
+| Merge also when only one gateway missed events | 5,000 | 4,381 |
+| A lost `book` or a jump of `u` is not treated as a hole | 5,000 | 368 |
+| The data age does not grow while a gateway waits for a `hello` or `book` | 5,000 | 79 |
+| Trades between a missing record and the next `hello` are not used | 5,000 | 4,114 |
+| A hole does not end the open batch, so a second outage can hold a merge back | 25,000 | 16 |
+| No freshness limit | 5,000 | 791 |
 
-| Run of 5,000 random histories | Histories with a violation |
-|---|---|
-| Rules 1 to 5 and the bridge rule, `-kafka` | 0 |
-| Rules 1 to 5, `-connect` | 0 |
-| IDs start at 1 after a restart | 4,999 |
-| No merge, only later changes are sent | 5,000 |
-| Merge also when only one gateway missed events | 1,113 |
-| No freshness limit | 3,762 |
-| No bridge guard while clocks go back | 4,568 |
-
-The model has no trades in flight and no changing symbol list, so it does not cover rules 6 and 7. The `market` work item turns all these cases into tests of the real code.
+The model has one symbol, no ClickHouse and no timed streams, and it does not reach the largest ID. It therefore does not cover gateway rule 9 and engine rule 4, and it covers the restore of trades only from the log. The `engine` and `market` work items turn all these cases into tests of the real code.
 
 **Rejected.**
 
 - *`seq` as the update ID.* It restarts at 1. A client ignores events with a lower `u`, so its book would freeze without an error.
+- *The clock alone.* It can be set back. In `-connect` mode nothing would notice after a restart of both processes.
+- *A counter in a file alone.* A lost file would restart it at 1. With the clock as the second source, a lost file does no harm while the clock is right.
 - *Epoch and sequence packed in one number.* The nanosecond epoch alone is larger than 2^53.
 - *IDs from Kafka offsets.* They do not exist in `-connect` mode and restart when the topic is created again.
-- *A persistent counter in the engine.* It adds a file that can be lost or restored from an old copy. The clock with the bridge guard needs no storage.
-- *A jump of `U` that makes every client start again after each hole.* 10,000 clients would request a snapshot in the same moment. The model also found wrong books in 39 of 5,000 histories with this rule.
+- *A readiness check instead of rule 6.* A gateway with fresh data can still be some records behind another one, and those records decide whether an ID goes back.
+- *Sticky sessions or a resume token.* The Binance protocol has no field for a token, and a sticky session ends with its gateway.
+- *Sending the last batch again to each new subscriber*, so that a client could keep its book. A gateway that has just restored its state has no last batch. The snapshot is already part of the procedure.
+- *A jump of `U` that makes every client start again after each hole.* 10,000 clients would request a snapshot in the same moment.
 
 ## 3. Fan-out
 
-**Decision.** A new package, `internal/fanout`, holds a map from stream name to subscribers and one writer per connection. It knows nothing about Binance payloads. `internal/hub` stays as it is for `/v1`.
+**Decision.** A new package, `internal/fanout`, holds a map from stream name to subscribers and one writer per connection. It knows nothing about Binance payloads. `internal/hub` stays as it is for `/v1`, except that it drops `book`.
 
 | Topic | Decision |
 |---|---|
@@ -193,13 +268,15 @@ The model has no trades in flight and no changing symbol list, so it does not co
 | Encoding | One stream has several variants: JSON raw, JSON combined, both again in microseconds, and SBE. Each message is encoded at most once per variant, and only if that variant has a subscriber. |
 | Sharing | The encoder's result is a complete unmasked WebSocket frame, header included. It never changes afterwards, and all receivers queue a pointer to it. |
 | Locks | One mutex per stream guards its list, and one per connection guards its queue. The order is stream, then connection. The registry lock covers the creation of a stream, the set of connections and the draining state. No lock is held during a socket write. |
-| Writes | A connection writes at once if its last write is at least 20 ms old. Otherwise it waits until those 20 ms have passed and sends everything queued with one `writev` (`net.Buffers`). The flag is `-ws-flush-interval`. |
-| Queue | It starts empty and grows on demand to 1,024 ordered frames. |
-| Slow client, ordered streams | On overflow, or when a write makes no progress for 10 seconds, the connection closes with 1013 `slow consumer`. |
-| Slow client, latest-value streams | When the current socket write has been blocked for longer than the flush interval, a new frame replaces the unsent one of its stream in the same queue position. A client that keeps up gets every frame. |
-| Close and removal | A publisher that finds a full queue only marks the connection as closed and wakes its writer. The connection's own goroutine then leaves its streams, without holding its queue lock. `Subscribe` checks the mark again under the stream lock. `Accept` checks the draining state under the registry lock. |
+| Writes | A connection writes at once if its last write is at least 20 ms old. Otherwise it waits until those 20 ms have passed and sends what is queued with `writev` (`net.Buffers`), at most 64 entries per call. The flag is `-ws-flush-interval`. |
+| Queue | It starts empty and grows on demand to 1,024 entries of 16 bytes. Entries that are being written count as well. |
+| Age limit | A frame that the kernel has not accepted completely 5 seconds after its publication closes the connection with 1013 `slow consumer`. The writer sets the write deadline from the oldest frame it holds. The flag is `-ws-max-queue-age`. |
+| Bytes for one client | Replies, and client messages above 512 bytes, count against one limit for the whole gateway, `-request-memory`. A request that finds no room gets 503. A connection that sends a long message is not read until there is room. |
+| Slow client, ordered streams | On overflow of the queue or at the age limit, the connection closes with 1013. |
+| Slow client, latest-value streams | When the current socket write has been blocked for longer than the flush interval, a new frame replaces the unsent one of its stream in the same queue position. A client that keeps up gets every frame. A client that reads slowly stays connected. One that accepts nothing for 5 seconds is closed by the age limit. |
+| Close and removal | A publisher that finds a full queue only marks the connection as closed and wakes its writer. The connection's own goroutine then leaves its streams, without holding its queue lock. `Subscribe` checks the mark again under the stream lock. `Accept` checks the draining state under the registry lock. After the close frame, the gateway waits at most 1 second for the client and then resets the connection (`SO_LINGER` 0). Otherwise the kernel would keep the unsent data of a dead client after the close. A connection counts against `-ws-max-connections` until then. |
 | Compression | Off. The server does not negotiate `permessage-deflate`. |
-| Per connection | Two goroutines, reader and writer. The read buffer has 512 bytes and grows only for a longer request. There is no write buffer. `SO_SNDBUF` is 64 KiB. |
+| Per connection | Two goroutines, reader and writer. The read buffer has 512 bytes and grows only for a longer request. There is no write buffer. `SO_SNDBUF` is 64 KiB and `SO_RCVBUF` is 8 KiB. |
 | Ping and pong | The writer sends a ping frame through the same queue. The reader accepts only a pong with the payload of a sent ping, because Binance does not count unsolicited pongs. Neither goroutine waits for the other. |
 
 The mode of each stream follows from its content. A message that contains the complete current value may be replaced. A message that later messages build on may not.
@@ -212,9 +289,9 @@ The mode of each stream follows from its content. A message that contains the co
 **Why.**
 
 - *Batching.* A write of one 170-byte frame took 1.9 µs and a write of eleven took 2.3 µs. The number of writes decides the cost, not the number of messages. At the reference load, 20 ms cuts 110.6 messages per second to 42.8 writes and adds 7.6 ms on average.
-- *One walk.* Queueing one shared frame for 10,000 in-memory receivers took 0.12 ms on one goroutine. Subscribing to the same stream waits at most that long.
+- *One walk.* Queueing one shared frame for 10,000 in-memory receivers took 0.12 ms on one goroutine. Subscribing to the same stream waits about that long, plus the time to encode.
 - *Encoding inside `Publish`.* The registry calls the encoder under the stream lock. A client that subscribes with a new variant therefore cannot fall between the check "does anybody want this variant" and the delivery.
-- *A slow client stays cheap.* Payload bytes are shared. A full queue holds 1,024 entries of 16 bytes.
+- *A slow client stays cheap.* Payload bytes are shared. A full queue holds 1,024 entries of 16 bytes. The entries alone would not limit the bytes, because one slow client can hold old frames that everybody else has sent. The age limit does: no frame is held longer than 5 seconds, which is about 5 MB for all streams together ([section 8](#memory)).
 
 **Library.** `github.com/gobwas/ws` v1.4.0 (MIT, with `httphead` and `pool`, also MIT) does the handshake and parses frame headers. liquiflow writes its own prepared frames to the `net.Conn`.
 
@@ -225,12 +302,14 @@ The mode of each stream follows from its content. A message that contains the co
 - *`coder/websocket` for the new endpoints.* It writes a header and flushes for each message and accepts no prepared frame.
 - *`gorilla/websocket` with `PreparedMessage`.* It shares the frame but still makes one write per message.
 - *A copy-on-write subscriber list.* Each of 10,000 reconnecting clients would copy a list of up to 80 KB.
-- *An epoll loop without goroutines per connection.* It would save about 60 MB of stacks and add code for each operating system. Memory is not the limit.
+- *An epoll loop without goroutines per connection.* It would save about 60 MB of stacks and add code for each operating system. The stacks are a small part of the memory.
 - *Dropping frames of ordered streams.* The client's book would be wrong until it noticed the gap.
 
 ## 4. Derived data
 
 **Decision.** Each gateway computes derived data in memory from the same events. ClickHouse stores history and restores a gateway. Kafka restores only the book and the IDs.
+
+**Why.** Three symbols cost each gateway about 30 MB and little CPU, all gateways get the same values from the same log, and no further service can fail.
 
 | Data | Live source | After a gateway restart |
 |---|---|---|
@@ -243,7 +322,7 @@ The mode of each stream follows from its content. A message that contains the co
 | Rolling windows (1 minute to 7 days), trading day | 1-minute bars | follows from the bars |
 | Older klines, trades and aggregate trades, other time zones | ClickHouse query | no state |
 
-- The gateway recomputes each window from its bars once per second. A day has 1,440 minute bars per symbol, so no incremental window structure is needed.
+- The gateway recomputes each window from its bars once per second. A day has 1,440 minute bars per symbol, so no incremental window structure is needed. The 24-hour ticker uses second bars only for the incomplete minute at each end.
 - The 24-hour ticker moves in steps of 1 second. Its `openTime` is the start of a second.
 - One bar needs about 100 bytes. Three symbols need about 30 MB.
 - An aggregate trade is complete when the `level` event of its action arrives. It needs no timer.
@@ -260,13 +339,13 @@ Two trials ran on ClickHouse 25.8.33. In the first, 92,160 of 1,152,000 trades w
 
 An existing volume needs a migration, because the schema file runs only on an empty one. The migration adds the columns with `ALTER TABLE md.trades` and then changes the view with `ALTER TABLE md.trades_mv MODIFY QUERY`. The view stays attached, so no trade is lost. The migration must run before the engine is upgraded. In the trial, a trade that arrived between the two statements was stored with `tid` 0. Trades recorded before the upgrade have `tid` 0 as well. The new API leaves them out, and `/v1` still returns them.
 
-**Restore without a gap or a duplicate.** The checkpoint has a field `last_trade` per symbol: the newest trade that a `level` event or a hole has completed. Unlike `tid` in `book`, it is always a recorded trade, also right after an engine restart. It is called L here.
+**Restore without a gap or a duplicate.** The checkpoint has a field `last_trade` per symbol: the newest recorded trade whose action has ended (gateway rule 8). Unlike `tid` in `book`, it is always a recorded trade, also right after an engine restart. It is called L here.
 
-1. The gateway restores the checkpoint and reads the log. Book streams start. It keeps every trade that it applies itself. Their IDs are higher than L.
+1. The gateway restores the checkpoint and reads the log. Book streams start at the first new 1-second window. It keeps every trade that it applies itself. Their IDs are higher than L.
 2. It polls ClickHouse until L has arrived there. ClickHouse reads the same log, a few seconds later.
 3. Bars before the minute of L come from `md.klines_1m`, or from `md.trades` if the view has not written them yet.
 4. The minute of L and the recent trades come from rows with 0 < `tid` ≤ L, followed by the gateway's own trades.
-5. After every loss that only this gateway had (rule 3 in section 2), it repeats these steps. Without a checkpoint, the ID before the first trade it reads takes the place of L, and it waits for that first trade.
+5. After every loss that only this gateway had (gateway rule 4 in section 2), it repeats these steps. Without a checkpoint, the ID before the first trade it reads takes the place of L, and it waits for that first trade.
 
 **Answers while history is missing.**
 
@@ -293,7 +372,7 @@ A 24-hour volume that is too low looks correct, so an error is better.
 | Address | Paths |
 |---|---|
 | `-addr` (`:8080`) | `/api/v3/*`, `/ws`, `/ws/<stream>`, `/stream`, `/ws-api/v3`, `/v1/*`, `/healthz`, `/readyz`, `/metrics` |
-| `-sbe-addr` (off by default, `127.0.0.1` in compose) | `/ws`, `/ws/<stream>`, `/stream` with SBE data in binary frames and control replies in JSON text frames |
+| `-sbe-addr` (off by default, published on `127.0.0.1` in compose) | `/ws`, `/ws/<stream>`, `/stream` with SBE data in binary frames and control replies in JSON text frames |
 
 **Why.** Binance uses the same paths on `stream.binance.com` and `stream-sbe.binance.com`. A client changes only the host, so liquiflow must separate them by address. `@trade` and `@depth` exist on both sides with different content. The flag is off by default so that two gateways on one host do not compete for a port. TLS ends at the load balancer.
 
@@ -301,7 +380,7 @@ A 24-hour volume that is too low looks correct, so an error is better.
 
 ## 6. Limits
 
-**Decision.** Each limit is a gateway flag with the documented value as its default. 0 turns a limit off.
+**Decision.** Each limit in the table is a gateway flag with the documented value as its default. 0 turns a limit off, and the memory result of section 8 then no longer holds. The queue of 1,024 entries and the client message of 64 KiB are constants.
 
 | Flag | Default | When exceeded |
 |---|---|---|
@@ -311,8 +390,10 @@ A 24-hour volume that is too low looks correct, so an error is better.
 | `-rest-weight-limit` | 6,000 per IP and minute, REST and WebSocket API together. Opening a WebSocket API connection costs 2. | HTTP 429 with `Retry-After` and code -1003 |
 | `-ws-max-lifetime` | 24 hours | Close 1001 |
 | `-ws-ping-interval`, `-ws-pong-timeout` | 20 seconds, 60 seconds | Close 1008 |
-| `-ws-max-connections` | 12,000 per gateway (not from Binance) | HTTP 503 |
+| `-ws-max-connections` | 11,000 per gateway (not from Binance) | HTTP 503 |
 | `-ws-accept-rate` | 2,000 upgrades per second and gateway (not from Binance) | HTTP 503 with `Retry-After` |
+| `-ws-max-queue-age` | 5 seconds (not from Binance) | Close 1013 |
+| `-request-memory` | 256 MiB for all clients together (not from Binance) | Status 503 |
 | `-trusted-proxies` | none (not from Binance) | The peer address is the client IP. |
 
 A client message is limited to 64 KiB, which is enough for 1,024 stream names. A longer one closes the connection with 1009. The weights of the endpoints are in the [tables below](#rest).
@@ -325,9 +406,9 @@ A client message is limited to 64 KiB, which is enough for 1,024 stream names. A
 
 ## 7. Several gateways
 
-**Decision.** Gateways share nothing. A load balancer sends a client to any gateway with `/readyz` 200. No session is sticky.
+**Decision.** Gateways share nothing. A load balancer sends a client to any gateway with `/readyz` 200. No session is sticky. Several gateways need `-kafka`. A client that changes to another gateway takes a new depth snapshot, and rule 6 of [section 2](#rules-for-a-gateway) keeps its IDs from going back.
 
-`/readyz` is 200 when the data is fresh, the restore has finished or 60 seconds have passed, and the gateway is not draining. `/healthz` keeps its meaning.
+`/readyz` is 200 when the data is fresh, the first complete 1-second window has begun, the restore has finished or 60 seconds have passed, and the gateway is not draining. `/healthz` keeps its meaning.
 
 **Planned stop.**
 
@@ -351,15 +432,15 @@ The flag `-drain` sets the 30 seconds. The process manager must allow 40 seconds
 
 **Reconnect storms.** A planned stop of 10,000 clients causes 333 reconnects per second. After a crash all clients return at once, and two limits protect the other gateways. `-ws-accept-rate` spreads the upgrades, and `-ws-max-connections` refuses what does not fit in memory. The depth snapshots cost little, because each is a copy of a small book. With N gateways, plan for (N - 1) × 10,000 clients so that the loss of one leaves room.
 
-**Why losing one gateway loses no data.** A gateway holds only copies. The engine and the bridge do not wait for it. The log keeps every recorded event for the Kafka retention time, and all gateways use the same IDs. The client takes a new depth snapshot from another gateway. It fetches the trades it missed with `aggTrades` or `historicalTrades` and the last ID it saw plus one. In `-connect` mode the IDs also agree, but trades from before the start of the other gateway are not available there.
+**Why losing one gateway loses no data.** A gateway holds only copies. The engine and the bridge do not wait for it. The log keeps every recorded event for the Kafka retention time, and all gateways use the same IDs. The client takes a new depth snapshot from another gateway. It fetches the trades it missed with `aggTrades` or `historicalTrades` and the last ID it saw plus one. Without Kafka there is no second gateway, and trades from before the start of the gateway are not available.
 
 **Close codes.**
 
 | Code | Meaning | Client action |
 |---|---|---|
-| 1001 | Planned stop or 24-hour limit | Reconnect |
-| 1008 | Too many messages, or no pong | Correct the client |
-| 1009 | Message too long | Correct the client |
+| 1001 | Planned stop or 24-hour limit | Reconnect and take a new snapshot |
+| 1008 | Too many messages, or no pong | Correct the client, reconnect and take a new snapshot |
+| 1009 | Message too long | Correct the client, reconnect and take a new snapshot |
 | 1012 | The gateway's state restarted or is stale | Reconnect and take a new snapshot |
 | 1013 | The client was too slow | Reconnect and take a new snapshot |
 
@@ -369,13 +450,21 @@ A client that does not read may see a broken connection instead of the code. It 
 
 ## 8. Capacity model
 
-**Decision.** One gateway for 10,000 clients is sized at 8 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. By calculation this meets both targets: memory at most 4 GiB, and p99 fan-out delay at most 250 ms. A core means one core of the measured machine.
+**Decision.** One gateway for 10,000 clients is sized at 8 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. The calculation gives 3.72 GiB with every memory budget full, and 126 ms from an event to the socket of a healthy connection. The targets are 4 GiB and a p99 of 250 ms. The host must also allow this much TCP memory ([Memory](#memory)). A core means one core of the measured machine.
+
+**What the result is.** It is an estimate with conditions, not a measurement and not a bound for every client. Nobody has run 10,000 clients.
+
+| | Included | Not included |
+|---|---|---|
+| Delay | from the moment the gateway has read the event, or the event that ends a depth batch, until the kernel has accepted the frame for the client's socket | engine, bridge and Kafka before that; the network and the client after that |
+| Connections | healthy ones, whose socket accepts each write at once | connections with a full send buffer, see [below](#connections-that-are-not-healthy) |
+| Memory | the Go process and the kernel's socket memory, with every budget below full at the same time | Kafka, ClickHouse, TLS in the gateway, REST connections, clients of `/v1` (each costs a queue of 8,192 slots) |
 
 **Reference load.** C = 10,000 clients on one gateway. Each subscribes to `btcusdt@aggTrade`, `btcusdt@bookTicker` and `btcusdt@depth@100ms`. The engine runs at 500 actions per second over three symbols.
 
 ### Event counts
 
-The counts come from `liquiflow-engine --rate 0 --max-actions 100000 --seed 1`, scaled to 500 actions per second (199.8 seconds). Sizes are those of our own JSON with 8 decimals and 16-digit IDs.
+The counts come from `liquiflow-engine --rate 0 --max-actions 100000 --seed 1`, scaled to 500 actions per second (99,894 counted actions, 199.8 seconds). Sizes are those of our own JSON with 8 decimals and 16-digit IDs.
 
 | BTC-USD | Per second | Payload, average bytes |
 |---|---|---|
@@ -390,7 +479,7 @@ Seeds 2, 3 and 7 gave 107 to 109 messages per second. A run of 5,000,000 actions
 
 ### Unit costs
 
-These are short runs in one process on an Apple M1 Max with Go 1.26.0, at a load average of about 6. Each time is the higher of two passes. The memory values come from one pass.
+These are short runs in one process on an Apple M1 Max with Go 1.26.0, at a load average of about 6. Each pass reports the fastest of 20 to 50 runs, and each time in the table is the higher of two passes. The memory values come from one pass. The two passes for `writev` gave 2.09 and 2.49 µs, so differences below 0.4 µs are noise.
 
 | Symbol | Meaning | Value |
 |---|---|---|
@@ -405,6 +494,7 @@ These are short runs in one process on an Apple M1 Max with Go 1.26.0, at a load
 - m is the number of messages per client and second, and p is their payload in bytes per second.
 - g is the number of moments per second at which at least one message becomes ready. It is 67.6 here.
 - f is the flush interval, N the number of cores, and S = 3 the safety factor for times.
+- N' = 0.75 · N. Go's garbage collector uses 25% of the cores while it marks, and the delay is calculated as if it always did.
 
 | Quantity | Formula |
 |---|---|
@@ -412,34 +502,78 @@ These are short runs in one process on an Apple M1 Max with Go 1.26.0, at a load
 | Messages per second | C · m |
 | Bandwidth | C · (p + m · header + W · 66), with 2 or 4 header bytes per frame and 66 bytes of Ethernet, IP and TCP headers per write |
 | CPU cores | S · C · W · (t_flush + t_write) |
-| Time of one round (one message to all clients) | T = C · t_push + C · (t_flush + t_write) / N |
-| Worst fan-out delay | D = f + 2 · S · T |
-| Go memory | 2 · (base + C · (heap + stack + queue)), because `GOGC=100` lets the heap double |
-| Kernel memory | C · 128 KiB, because Linux doubles `SO_SNDBUF` |
+| Time of one round (one message to all clients) | T = C · t_push + C · (t_flush + t_write) / N' |
+| Fan-out delay of a healthy connection | D = A + max(f, S · T) + 2 · S · T + R |
+| Live Go memory | L = B + C · (heap + stack + queue) |
+| Kernel memory | K = C · (send buffer + receive buffer + socket structures) |
+| Process memory | `GOMEMLIMIT` + K + 64 MiB for the program itself, as long as L stays below `GOMEMLIMIT` |
 
-D is a bound for the p99, apart from the delays listed under [Not measured yet](#not-measured-yet). A message waits at most one flush interval, then for the round in progress, then for its own round. This holds while S · T is shorter than f.
+A is a budget of 5 ms to apply an event, encode it and walk the subscriber lists. R is a budget of 50 ms for timers, the scheduler and pauses of the garbage collector. Both are [not measured](#not-measured-yet).
 
-### Result
+Each connection has at most one entry in the run queue. A message waits until its connection may write again and then for one round. The second round is a reserve, because Go does not promise to run goroutines in the order in which they became ready. If a round takes longer than f, each connection writes once per round with more frames per write, so the queue of the scheduler does not grow.
+
+### Delay
+
+| Part | Calculation | Result |
+|---|---|---|
+| Apply, encode and walk the lists (A) | budget | 5 ms |
+| Wait for the flush interval or the round | max(20, 3 × 7.9) | 23.7 ms |
+| Two rounds | 2 × 3 × 7.9 | 47.3 ms |
+| Timers, scheduler and collector pauses (R) | budget | 50 ms |
+| **Fan-out delay of a healthy connection** | | **126 ms**, target 250 ms |
+
+One round takes T = 0.12 ms + 10,000 × 4.66 µs / 6 = 7.9 ms. The 124 ms that are left can absorb a larger R, or unit costs of 8.2 times the measured values instead of 3.
+
+#### Connections that are not healthy
+
+A write waits only when the socket's send buffer is full. The buffer holds between 1.3 seconds (busiest second, combined payload, 1,300 bytes of kernel overhead per write) and 6.9 seconds (average, raw payload, no overhead) of the reference streams. This range is an estimate. A connection is therefore healthy as long as the client has acknowledged everything that was sent more than about 1.3 seconds ago. A client that reads more slowly than the streams run is not healthy, even if it acknowledges all the time.
+
+- A write that waits 500 ms is possible on a connection that is not healthy, and the gateway does not close it yet. Its messages reach the socket up to 5 seconds late, and the client later still. After 5 seconds the age limit of [section 3](#3-fan-out) closes the connection.
+- The value of 126 ms is therefore no p99 over all deliveries. The p99 over all deliveries stays within 250 ms only while fewer than 1% of them go to connections that are not healthy. For the reference load this means fewer than 100 of the 10,000 clients.
+- `/metrics` counts the connections whose current write waits and shows the delay as a histogram, so that an operator can check this condition.
+
+### Memory
+
+The code enforces the limit in each line, except where "budget" or "test" is written.
+
+| Part | What limits it | Amount |
+|---|---|---|
+| Shared frames that a slow client still holds | A frame leaves every queue within 5 seconds. All streams of all three symbols in all variants are about 1 MB per second, so 5 MB. Merges of three books with 50,000 levels each add 41 MB. Sizes are assumed. | budget 64 MiB |
+| Client messages above 512 bytes, and replies for one client | `-request-memory`, one counter for REST and WebSocket. The largest reply is about 480 KB. | 256 MiB |
+| Kafka client | fetch size | budget 64 MiB |
+| Bars, books, recent trades, `/v1` journal | fixed sizes | budget 72 MiB |
+| **B, common part** | | **456 MiB** |
+| Heap per connection with subscriptions and limits, and one write of 64 entries | A test of the `fanout` work item fails above 64 KiB. The design budget is 16 KiB. | test 64 KiB |
+| Stacks per connection | 5.9 KB measured when idle | budget 16 KiB |
+| Queue per connection | 1,024 entries of 16 bytes | 16 KiB |
+| **L, live Go memory** | 456 MiB + 10,000 × 96 KiB | **1.36 GiB** |
+| Go process | `GOMEMLIMIT=2304MiB`, 1.65 times L | 2.25 GiB |
+| Program outside the Go runtime | assumed | budget 64 MiB |
+| Send buffers, all full | `SO_SNDBUF` 64 KiB, which Linux doubles | 1.22 GiB |
+| Receive buffers, all full | `SO_RCVBUF` 8 KiB, which Linux doubles | 0.15 GiB |
+| Socket structures | assumed 4 KiB per connection | budget 0.04 GiB |
+| **Process and kernel** | | **3.72 GiB**, target 4 GiB |
+
+- `GOMEMLIMIT` is a soft limit of the Go runtime. The gateway sets it at start, unless the environment does. It holds because the live memory is far below it. The collector has 65% of headroom in the worst case. With the design budget of 16 KiB per connection the live memory is 0.90 GiB, and the collector starts at twice that, as `GOGC=100` says.
+- The queue limit counts entries, not bytes. The bytes are limited by the age limit for shared frames and by `-request-memory` for frames with one receiver.
+- At `-ws-max-connections` (11,000) the sum is 3.87 GiB and the headroom 55%. With 12,000 it would pass 4 GiB.
+- Linux limits the memory of all TCP sockets together to about 9% of the machine's memory by default (`net.ipv4.tcp_mem`). The 1.4 GiB above, and the 1.55 GiB at 11,000 connections, need a machine with more than 16 GiB or a higher value of this setting.
+- The present design needs 2 × 10,000 × 220,240 bytes = 4.1 GiB for idle connections alone.
+
+### CPU and bandwidth
 
 The replay of the recorded messages gave W = 42.8. The formula gives 42.0.
 
-| Quantity | Calculation | Result | Target |
-|---|---|---|---|
-| Messages | 10,000 × 110.6 | 1.11 million per second | |
-| Bandwidth, raw | 10,000 × (18,630 + 325 + 2,825) | 218 MB/s, 1.74 Gbit/s | |
-| Bandwidth, combined | 10,000 × (22,870 + 442 + 2,825) | 261 MB/s, 2.09 Gbit/s | |
-| CPU | 3 × 10,000 × 42.8 × 4.66 µs | 6.0 of 8 cores | |
-| CPU, busiest second (W ≤ 50) | 3 × 10,000 × 50 × 4.66 µs | 7.0 of 8 cores | |
-| One round, T | 0.12 ms + 10,000 × 4.66 µs / 8 | 5.9 ms, 17.8 ms with S | shorter than f |
-| Worst fan-out delay | 20 + 2 × 17.8 | 56 ms | at most 250 ms |
-| Go memory, design budget | 2 × (200 MiB + 10,000 × (16 + 8 + 16) KiB) | 1.15 GiB | |
-| Go memory, at the test limit of 64 KiB of heap | 2 × (200 MiB + 10,000 × (64 + 8 + 16) KiB) | 2.07 GiB | |
-| Kernel buffers, every client slow | 10,000 × 128 KiB | 1.22 GiB | |
-| **Memory, worst case** | 2.07 + 1.22 | **3.29 GiB** | at most 4 GiB |
+| Quantity | Calculation | Result |
+|---|---|---|
+| Messages | 10,000 × 110.6 | 1.11 million per second |
+| Bandwidth, raw | 10,000 × (18,630 + 325 + 2,825) | 218 MB/s, 1.74 Gbit/s |
+| Bandwidth, combined | 10,000 × (22,870 + 442 + 2,825) | 261 MB/s, 2.09 Gbit/s |
+| CPU | 3 × 10,000 × 42.8 × 4.66 µs | 6.0 of 8 cores |
+| CPU, busiest second (W ≤ 50) | 3 × 10,000 × 50 × 4.66 µs | 7.0 of 8 cores |
+| CPU while the collector marks | 6.0 + 2 | 8 of 8 cores |
 
-- The base of 200 MiB covers the `/v1` journal, bars, books, retained frames and the Kafka client.
-- At `-ws-max-connections` (12,000) the worst case is 3.87 GiB.
-- The present design needs 2 × 10,000 × 220,240 bytes = 4.1 GiB for idle connections alone.
+While the collector marks, and above all in the busiest second, the cores are saturated. A round then takes 23.7 ms, which is longer than the flush interval, and each write carries more frames. The delay above already assumes this. The CPU numbers leave out the feed, encoding, statistics, readers and pings, which do not grow with the number of messages times the number of clients.
 
 The choice of the flush interval follows from the same numbers.
 
@@ -453,8 +587,8 @@ The choice of the flush interval follows from the same numbers.
 
 ### Sensitivity
 
-- *Event rate.* W cannot pass 1/f = 50, so five times the events cost about one sixth more writes. Bandwidth grows in proportion, to about 8 Gbit/s. The network is the first limit.
-- *Unit costs.* If they are four times the measured values instead of three, the 8 cores are full. Rounds then take longer than 20 ms, each write carries more frames, and the delay grows. Connections are not lost.
+- *Event rate.* W cannot pass 1/f = 50, so five times the events cost about one sixth more writes. Bandwidth grows in proportion, to 7.8 Gbit/s raw and 9.6 Gbit/s combined. The network is the first limit.
+- *Unit costs.* With four times the measured values the 8 cores are full and D is 150 ms. D reaches 250 ms at 8.2 times. Each write then carries more frames. Connections are not lost.
 - *Several hot symbols.* Clients that split over symbols cause shorter rounds. Clients that subscribe to three symbols triple p.
 
 ### Not measured yet
@@ -463,35 +597,42 @@ The choice of the flush interval follows from the same numbers.
 |---|---|---|
 | Heap of a real connection with subscriptions and limits | budget 16 KiB, test limit 64 KiB | `fanout` |
 | Write cost on Linux with a real network interface | loopback on macOS × 3 | a later test on separate machines |
-| Encoding time per message | left out, about 700 encodings per second in total | `streams-1`, `sbe` |
-| SBE message sizes | not included | `sbe` |
-| Garbage collection and scheduling delay | left out | `capacity` |
+| Time to apply and encode (A), about 700 encodings per second and variant, 3,500 if all variants are in use | budget 5 ms | `streams-1`, `sbe` |
+| Timers, scheduler and collector pauses (R) | budget 50 ms | `capacity` for one process, a later test under load |
+| Sizes of kline, ticker, partial depth and SBE frames | assumed, only for the budget of shared frames | `streams-2`, `sbe` |
+| Stack of a busy connection | budget 16 KiB | `capacity` |
+| Even use of all cores, order of goroutines, t_push and t_flush on Linux | N' cores in full, one round in reserve, measured values × 3 | a later test on separate machines |
+| CPU for feed, encoding, statistics, readers and pings | left out of the CPU numbers | `capacity` |
+| Kernel memory of a socket, and how it counts small segments | 4 KiB, 1.3 to 6.9 seconds | a later test on separate machines |
+| Share of clients that are not healthy | condition, below 1% | operation |
 | Handshake cost during a reconnect storm | not included | `capacity` |
-| Kernel memory of an idle socket | not included | a later test on separate machines |
 
-`cmd/lfcapacity` will replace the assumptions with values from the finished code. TLS in the gateway is not included. Clients of `/v1` are not included either, because each one still costs a queue of 8,192 slots.
+`cmd/lfcapacity` will replace those assumptions that a single process can measure with values from the finished code.
 
-**Rejected.** A load test was ruled out for now, because this machine cannot carry it. A flush interval of 50 ms halves the CPU again but adds 16 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system.
+**Rejected.** A load test was ruled out for now, because this machine cannot carry it. A flush interval of 50 ms halves the CPU again but adds 16 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system. A shorter age limit, such as 250 ms, would bound the delay of every delivered message, but it would disconnect clients on a mobile network for each short pause.
 
 ## Packages
 
 ```text
-engine/src/          level, book and heartbeat events, tid, aid, instruments, --id-base
+engine/src/          level, book and heartbeat events, tid, aid, instruments, run, ID file
 internal/feed/       new event types
-internal/bridge/     ID guard, snapshot held back until it passes
-internal/kafkalog/   full book, max_ids and last_trade in the checkpoint; shared or local loss
+internal/bridge/     check of each hello against run and max_id
+internal/kafkalog/   full book, run, max_id and last_trade in the checkpoint; shared or local loss; log end
 internal/hub/        /v1 only; drops book events
+internal/server/     existing routes; accepts level and heartbeat in ?types=; mounts the new endpoints
+internal/metrics/    gets a histogram type
 internal/market/     full book, trades, aggregate trades, best bid and ask, decimal strings
 internal/stats/      bars, klines, tickers, average price, restore from ClickHouse
 internal/history/    ClickHouse queries by trade ID and by bar
 internal/fanout/     stream registry, connection reader and writer, limits, drain
+internal/budget/     the counter behind -request-memory
 internal/sbe/        SBE encoders
 internal/spot/       REST, streams, WebSocket API, request weight, errors
 cmd/lfcapacity/      capacity calculation
 examples/            local order book client, SBE decoder client
 ```
 
-`internal/fanout` and `internal/sbe` import no other liquiflow package except `internal/metrics`. `internal/market` does not import `internal/spot`.
+`internal/fanout` and `internal/sbe` import no other liquiflow package except `internal/metrics` and `internal/budget`. `internal/market` does not import `internal/spot`.
 
 ## Interfaces between the work items
 
@@ -526,7 +667,7 @@ type BBO struct{ Bid, Ask Level } // a zero Level is an empty side
 // Update is the effect of one order action, or a merge after a hole.
 type Update struct {
 	Sym        *Symbol
-	U          int64 // update ID after this update
+	LastID     int64 // update ID (u) after this update
 	Time       int64
 	Trades     []Trade
 	AggTrades  []AggTrade
@@ -536,13 +677,27 @@ type Update struct {
 
 type Listener interface {
 	OnUpdate(*Update) // on the feed goroutine; must not block or keep the slices
-	OnRestart()       // this gateway alone missed events: close all streams with 1012
+	// OnBatchEnd ends the depth batches of this window length: the engine ts
+	// entered a new window, the log has a hole, or a merge was just delivered.
+	OnBatchEnd(window time.Duration)
+	OnRemoved(*Symbol) // gateway rule 9: close the streams of this symbol
+	OnRestart()        // this gateway alone missed events: close all streams with 1012
 }
 
+func NewState(l Listener) *State
 func (s *State) Apply(ev feed.Event)
-func (s *State) Restore(epoch string, seq uint64, events []feed.Event)
+func (s *State) Restore(cp kafkalog.Checkpoint, events []feed.Event)
 func (s *State) Disconnected()
-func (s *State) Err() error // nil while the data is complete and fresh
+
+// Err is nil while the data is complete and fresh and the first complete
+// window has begun.
+func (s *State) Err() error
+
+// Sync returns when every record is applied that was in the log when Sync was
+// called. The caller calls it after a request has arrived and before it answers
+// or subscribes (gateway rule 6). Without Kafka it returns at once.
+func (s *State) Sync(ctx context.Context) error
+
 func (s *State) Depth(sym *Symbol, limit int) (u int64, bids, asks []Level, err error)
 func (s *State) RecentTrades(sym *Symbol, limit int) ([]Trade, error)
 ```
@@ -559,7 +714,9 @@ const (
 
 type Variant uint8 // meaning defined by the caller
 
-type Frame struct{ /* complete unmasked WebSocket frame, never modified */ }
+// Frame is a complete unmasked WebSocket frame and the time of its publication,
+// from which the age limit counts. It is never modified.
+type Frame struct{ /* ... */ }
 
 func NewFrame(binary bool, payload []byte) *Frame
 
@@ -570,6 +727,9 @@ func (r *Registry) Stream(name string, mode Mode) *Stream
 // Publish calls encode at most once for each variant that has a subscriber.
 // It never waits for a socket.
 func (s *Stream) Publish(encode func(Variant) *Frame)
+
+// Close closes every connection that subscribes to the stream.
+func (s *Stream) Close(code int, reason string)
 
 type ConnOptions struct {
 	OnText      func(*Conn, []byte) // on the reader goroutine
@@ -587,9 +747,23 @@ func (c *Conn) Subscribe(v Variant, streams ...*Stream) error
 // Unsubscribe also removes an unsent Latest frame.
 func (c *Conn) Unsubscribe(streams ...*Stream)
 
-func (c *Conn) Send(f *Frame) error // replies, ordered
+// Send queues a reply, ordered. Its bytes count against the request memory until
+// the kernel has them.
+func (c *Conn) Send(f *Frame) error
+
 func (r *Registry) CloseAll(code int, reason string)
-func (r *Registry) Drain(ctx context.Context, notice *Frame, window time.Duration)
+
+// Drain sends each connection its own form of serverShutdown and closes them
+// evenly over the window.
+func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration)
+```
+
+```go
+package budget
+
+// Bytes is the counter behind -request-memory. cmd/liquiflow creates one and
+// gives it to fanout and spot. The first work item that needs it adds it.
+func (b *Bytes) Reserve(n int) (release func(), ok bool)
 ```
 
 ```go
@@ -604,11 +778,13 @@ type Result interface {
 }
 ```
 
+The `stats` and `sbe` work items define the API of their packages. `internal/stats` lets its caller read the values and publish them in one step under the mutex of the symbol (gateway rule 6). The encoders of `internal/sbe` append to the caller's buffer and do not allocate.
+
 These conventions apply to all work items.
 
 - Prices and quantities in JSON are strings with exactly 8 decimals. Values are computed as integers and never as floating point numbers.
 - SBE uses the exponent -8 for prices and quantities, so its mantissas are the JSON digits without the point.
-- `E` of trade and depth events is the engine's `ts` of the newest event included. For trades it is equal on every gateway. Depth windows start at different times on each gateway, so their `U`, `u` and `E` differ while the books at the same `u` do not. `E` of timed streams is the gateway's clock.
+- `E` of trade and depth events is the engine's `ts` of the newest event included. Depth batches end at the same record on every gateway, so `U`, `u` and `E` are equal everywhere. Partial depth streams use the same windows. `E` of timed streams is the gateway's clock.
 - `T` of a trade is its `ts`. The buyer is the maker when `aggressor` is `sell`.
 - Kline and ticker timers may fire at different times on two gateways. The values for the same trades are equal.
 
@@ -616,14 +792,14 @@ These conventions apply to all work items.
 
 | Work item | Delivers | Needs |
 |---|---|---|
-| `engine` | events of section 1, bridge rule, checkpoint with `max_ids` and `last_trade` | this document |
+| `engine` | events of section 1, ID file, bridge rules, checkpoint with `run`, `max_id` and `last_trade`, compose settings | this document |
 | `fanout` | `internal/fanout`, metrics, micro-benchmarks | this document |
 | `sbe` | `internal/sbe`, conformance script | this document |
-| `market` | `internal/market`, the cases of section 2 as tests | `engine` |
+| `market` | `internal/market`, `/readyz`, the cases of section 2 as tests | `engine` |
 | `rest-1` | exchange information, depth, recent trades, price and book tickers, request weight | `market` |
 | `stats` | `internal/stats`, ClickHouse schema and migration | `market` |
 | `streams-1` | control messages, trade, book ticker and depth streams | `market`, `fanout` |
-| `rest-2` | historical trades, klines, statistics | `rest-1`, `stats` |
+| `rest-2` | historical and aggregate trades, klines, statistics | `rest-1`, `stats` |
 | `streams-2` | kline, ticker and average price streams | `streams-1`, `stats` |
 | `streams-sbe` | SBE listener | `streams-1`, `sbe` |
 | `ws-api` | `/ws-api/v3`, SBE for REST and WebSocket API | `rest-2`, `fanout`, `sbe` |
