@@ -1,4 +1,5 @@
-// Cancel and replace of an order queued behind others at the same price.
+// Orders queued at the same price fill in entry order, and one queued behind
+// others can still be cancelled or replaced.
 // liquibook used to start its search at multimap::find(), which libc++ may
 // point into the middle of an equal-price run, so such an order was reported
 // "not found" while still on the book (fixed in our fork's order_book.h).
@@ -102,10 +103,56 @@ void replace_behind_same_price() {
   }
 }
 
+// Asks A x 5 then B x 7 at 100, then a buy for 8: A fills in full before B
+// gets the other 3. A has the higher id, so id order would fail too.
+void same_price_fills_in_entry_order() {
+  CaptureOutput out;
+  liquiflow::EventSink sink(out);
+  Market m("TEST", sink);
+
+  auto a = std::make_shared<SimOrder>(2, false, 100, 5, false);
+  auto b = std::make_shared<SimOrder>(1, false, 100, 7, false);
+  assert(m.submit(a));
+  assert(m.submit(b));
+  assert(m.book().depth().asks()->aggregate_qty() == 12);
+  assert(m.book().depth().asks()->order_count() == 2);
+
+  out.lines.clear();
+  auto buy = std::make_shared<SimOrder>(3, true, 100, 8, false);
+  assert(m.submit(buy));
+
+  const std::string type = "\"type\":\"trade\"";
+  std::vector<std::string> trades;
+  for (const auto& l : out.lines) {
+    const size_t at = l.find(type);
+    if (at != std::string::npos) trades.push_back(l.substr(at));
+  }
+  const std::string head = type + ",\"sym\":\"TEST\",\"px\":100,\"qty\":";
+  const std::string taker = ",\"aggressor\":\"buy\",\"taker\":3,\"maker\":";
+  assert(trades.size() == 2);
+  assert(trades[0].find(head + "5" + taker + "2}") == 0);
+  assert(trades[1].find(head + "3" + taker + "1}") == 0);
+  assert(a->open_qty() == 0);
+  assert(b->open_qty() == 4);
+  assert(buy->open_qty() == 0);
+
+  // Only B's other 4 are left at 100.
+  const auto* asks = m.book().depth().asks();
+  assert(asks[0].price() == 100);
+  assert(asks[0].aggregate_qty() == 4);
+  assert(asks[0].order_count() == 1);
+  assert(asks[1].price() == liquibook::book::INVALID_LEVEL_PRICE);
+  assert(m.book().asks().size() == 1);
+  assert(m.book().asks().begin()->second.ptr() == b);
+  assert(m.book().bids().empty());
+  assert(m.resting_count() == 1);
+}
+
 }  // namespace
 
 int main() {
   cancel_behind_same_price();
   replace_behind_same_price();
+  same_price_fills_in_entry_order();
   std::puts("same-price-book: ok");
 }

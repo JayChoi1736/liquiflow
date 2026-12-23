@@ -34,3 +34,9 @@ jobs:
 
       - name: viewer test
         run: node --test internal/server/viewer.test.cjs
+
+      - name: engine build
+        run: make engine
+
+      - name: engine ctest
+        run: ctest --test-dir engine/build --output-on-failure
