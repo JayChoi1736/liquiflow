@@ -15,18 +15,20 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 )
 
-// healthSubscribers returns the subscribers field of GET /healthz.
-func healthSubscribers(t *testing.T, s *Server) int64 {
+// healthCount returns an integer field of GET /healthz.
+func healthCount(t *testing.T, s *Server, field string) int64 {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
-	var body struct {
-		Subscribers *int64 `json:"subscribers"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Subscribers == nil {
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("/healthz body %q: %v", rec.Body.String(), err)
 	}
-	return *body.Subscribers
+	var n int64
+	if err := json.Unmarshal(body[field], &n); err != nil {
+		t.Fatalf("/healthz %s in %q: %v", field, rec.Body.String(), err)
+	}
+	return n
 }
 
 // waitSubscribers waits until /metrics and /healthz both report want.
@@ -35,7 +37,7 @@ func waitSubscribers(t *testing.T, s *Server, want int64) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		m, ok := scrape(t, s)["liquiflow_subscribers"]
-		h := healthSubscribers(t, s)
+		h := healthCount(t, s, "subscribers")
 		if ok && m == want && h == want {
 			return
 		}
@@ -89,4 +91,56 @@ func TestSubscriberMetricMatchesHealth(t *testing.T) {
 	// Unsubscribe: the SSE client disconnects.
 	cancel()
 	waitSubscribers(t, s, 0)
+}
+
+// The drop counter goes up by exactly one when a full queue ends a
+// subscription, stays put when a client disconnects, and always equals
+// /healthz dropped_subscribers.
+func TestDroppedSubscribersMetricCountsOnlyQueueOverflow(t *testing.T) {
+	h := hub.New(2)
+	h.Publish(feed.Event{Type: feed.TypeHello, Symbols: []string{"BTC-USD"}, Raw: []byte(`{"seq":1,"type":"hello","symbols":["BTC-USD"]}`)})
+	s := &Server{Hub: h}
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+
+	wantDropped := func(when string, want int64) {
+		t.Helper()
+		m, ok := scrape(t, s)["liquiflow_dropped_subscribers_total"]
+		if h := healthCount(t, s, "dropped_subscribers"); !ok || m != want || h != want {
+			t.Fatalf("%s: liquiflow_dropped_subscribers_total=%d (present %v), /healthz dropped_subscribers=%d; want both %d", when, m, ok, h, want)
+		}
+	}
+	connectAndDisconnect := func() {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/stream", nil)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		waitSubscribers(t, s, 1)
+		cancel()
+		waitSubscribers(t, s, 0)
+	}
+
+	wantDropped("at start", 0)
+	connectAndDisconnect()
+	wantDropped("after a client disconnect", 0)
+
+	slow := h.Subscribe(hub.Filter{})
+	for seq := uint64(2); h.Stats().Subscribers == 1; seq++ {
+		h.Publish(feed.Event{Type: feed.TypeTrade, Seq: seq, Sym: "BTC-USD", Raw: []byte(fmt.Sprintf(`{"seq":%d,"type":"trade","sym":"BTC-USD"}`, seq))})
+	}
+	for range slow.C {
+	}
+	if !errors.Is(slow.Err(), hub.ErrSlowConsumer) {
+		t.Fatalf("slow subscriber ended with %v, want ErrSlowConsumer", slow.Err())
+	}
+	wantDropped("after a queue overflow", 1)
+
+	h.Unsubscribe(slow)
+	connectAndDisconnect()
+	wantDropped("after another client disconnect", 1)
 }

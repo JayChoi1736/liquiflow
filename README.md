@@ -204,6 +204,7 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | Metric | Process | Type | Unit | Meaning |
 |---|---|---|---|---|
 | `liquiflow_subscribers` | gateway | gauge | subscribers | SSE and WebSocket streams registered with the gateway's hub for live events. It reads the same counter as `/healthz` `subscribers`, so it falls when a client disconnects or a slow consumer is dropped. |
+| `liquiflow_dropped_subscribers_total` | gateway | counter | subscribers | SSE and WebSocket streams the gateway ended because their queue (`-queue`) was full. A client that disconnects is not counted. It reads the same counter as `/healthz` `dropped_subscribers`. |
 | `liquiflow_archive_replay_slots_in_use` | gateway | gauge | slots | Replays served from the Kafka event log that are open, plus in-progress lookups that decide 503 vs 409 for a cursor this gateway has not reached. A slot is taken before the log is opened and returned when the replay hands over to live delivery, ends, or the open fails. |
 | `liquiflow_archive_replay_slots_available` | gateway | gauge | slots | Free slots. `in_use + available` is always 32, the per-gateway limit. Both come from one read, so a scrape never shows another sum. |
 | `liquiflow_archive_replay_slot_rejections_total` | gateway | counter | requests | Replays answered **503** because all 32 slots were in use. |
