@@ -24,6 +24,10 @@ FROM debian:${DEBIAN}-slim AS engine
 RUN useradd --system --uid 10001 --no-create-home liquiflow \
  && mkdir -p /run/liquiflow && chown liquiflow /run/liquiflow
 COPY --from=engine-build /src/engine/build/liquiflow-engine /usr/local/bin/
+# liquiflow's MIT license, and Liquibook's notice, which its license requires
+# with binary redistributions.
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/liquiflow-engine/
+COPY licenses/liquibook.txt /usr/share/doc/liquiflow-engine/licenses/
 USER liquiflow
 # Publish on a Unix socket in a volume shared with the gateway, so the engine
 # needs no TCP port (and no token) on a network.
@@ -45,6 +49,7 @@ FROM alpine:3.22 AS gateway
 RUN adduser -S -D -H -u 10001 liquiflow \
  && mkdir -p /run/liquiflow && chown liquiflow /run/liquiflow
 COPY --from=gateway-build /out/liquiflow /out/lfbench /usr/local/bin/
+COPY LICENSE /usr/share/doc/liquiflow-gateway/
 USER liquiflow
 EXPOSE 8080
 # /healthz is 503 until the engine has connected and sent hello.
@@ -57,6 +62,7 @@ CMD ["-addr", ":8080", "-connect", "unix:/run/liquiflow/engine.sock"]
 FROM alpine:3.22 AS bridge
 RUN adduser -S -D -H -u 10001 liquiflow
 COPY --from=gateway-build /out/lfbridge /usr/local/bin/
+COPY LICENSE /usr/share/doc/liquiflow-bridge/
 USER liquiflow
 ENTRYPOINT ["lfbridge"]
 CMD ["-connect", "unix:/run/liquiflow/engine.sock", "-brokers", "kafka:9092"]

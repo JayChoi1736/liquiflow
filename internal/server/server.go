@@ -36,7 +36,8 @@ type Server struct {
 	OriginPatterns []string
 	// Heartbeat is how often an idle stream gets a keep-alive.
 	Heartbeat time.Duration
-	// History serves /v1/candles and /v1/trades; nil answers them with 503.
+	// History serves /v1/candles, /v1/trades and /v1/stats; nil answers
+	// them with 503.
 	History History
 	// Archive serves replay cursors older than the hub's journal; nil
 	// answers them with 409.
@@ -68,6 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/ws", s.handleWS)
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)
+	mux.HandleFunc("GET /v1/stats/{symbol}", s.handleStats)
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(static))

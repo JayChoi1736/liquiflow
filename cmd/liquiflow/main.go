@@ -48,7 +48,7 @@ func main() {
 		journalMB     = flag.Int("journal-mb", hub.DefaultJournalBytes>>20, "maximum retained raw event MiB for replay")
 		origins       = flag.String("ws-origins", "", "comma-separated extra WebSocket origin patterns (\"*\" for any)")
 		logLevel      = flag.String("log-level", "info", "debug, info, warn or error")
-		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles and /v1/trades, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
+		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles, /v1/trades and /v1/stats, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 	)
 	flag.Parse()

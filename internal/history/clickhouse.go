@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -35,6 +36,16 @@ type Trade struct {
 	Px        int64  `json:"px"`
 	Qty       uint64 `json:"qty"`
 	Aggressor string `json:"aggressor"`
+}
+
+// Stats aggregates the trades in a time range. Volume is Σqty and Value is
+// Σ(px×qty) in ticks × qty units, both exact for any number of trades; VWAP
+// is Value/Volume in ticks, nil when Volume is 0.
+type Stats struct {
+	Trades uint64   `json:"trades"`
+	Volume *big.Int `json:"volume"`
+	Value  *big.Int `json:"value"`
+	VWAP   *float64 `json:"vwap"`
 }
 
 // ClickHouse queries the HTTP interface. Queries are sent as GET, which
@@ -79,6 +90,20 @@ ORDER BY ts, epoch, seq
 LIMIT {limit:UInt32}
 FORMAT JSONEachRow`
 
+// sum() keeps its argument's type and wraps on overflow, so both sums are
+// widened. count() is a UInt64, so at most 2^64−1 trades: Σqty < 2^128 fits
+// UInt128 and |Σ(px×qty)| < 2^191 fits Int256. Without GROUP BY an empty
+// range still yields one row of 0s.
+const statsSQL = `SELECT
+    count() AS trades,
+    sum(toUInt128(qty)) AS volume,
+    sum(toInt256(px) * qty) AS value
+FROM md.trades FINAL
+WHERE sym = {sym:String}
+  AND ts >= fromUnixTimestamp64Nano({from:Int64}, 'UTC')
+  AND ts < fromUnixTimestamp64Nano({to:Int64}, 'UTC')
+FORMAT JSONEachRow`
+
 // Candles aggregates trades in [from, to) into buckets of step, aligned to
 // the Unix epoch (so 1d buckets are UTC days).
 func (c *ClickHouse) Candles(ctx context.Context, sym string, step time.Duration, from, to time.Time, limit int) ([]Candle, error) {
@@ -115,6 +140,23 @@ func (c *ClickHouse) Trades(ctx context.Context, sym string, from, to time.Time,
 		return nil
 	})
 	return out, err
+}
+
+// Stats aggregates trades in [from, to): a trade at exactly to is left out.
+func (c *ClickHouse) Stats(ctx context.Context, sym string, from, to time.Time) (Stats, error) {
+	st := Stats{Volume: new(big.Int), Value: new(big.Int)}
+	err := c.query(ctx, statsSQL, map[string]string{
+		"sym": sym, "from": ns(from), "to": ns(to),
+	}, func(d *json.Decoder) error { return d.Decode(&st) })
+	if err != nil {
+		return Stats{}, err
+	}
+	if st.Volume.Sign() > 0 {
+		// Nearest float64 to the exact quotient.
+		vwap, _ := new(big.Rat).SetFrac(st.Value, st.Volume).Float64()
+		st.VWAP = &vwap
+	}
+	return st, nil
 }
 
 func ns(t time.Time) string { return strconv.FormatInt(t.UnixNano(), 10) }

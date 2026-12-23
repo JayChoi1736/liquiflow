@@ -45,6 +45,7 @@ run-gateway: gateway $(if $(GATEWAY_AUTH),$(ENGINE_TOKEN))
 	$(GATEWAY_BIN) -addr $(HTTP_ADDR) -connect $(ENGINE_ADDR) $(GATEWAY_AUTH)
 
 test: engine gateway
+	scripts/check_notices.sh
 	ctest --test-dir $(ENGINE_BUILD) --output-on-failure
 	ENGINE_BIN=$(ENGINE_BIN) GATEWAY_BIN=$(GATEWAY_BIN) python3 -m unittest discover -s engine/tests -p 'test_*.py' -v
 	go vet ./...
