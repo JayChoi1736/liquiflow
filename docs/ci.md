@@ -14,3 +14,5 @@
 The `dev` and `main` rulesets require the `go` check, so renaming the job means updating the rulesets too. Branches and the release workflows (`release-rc.yml`, `release-promote.yml`) are described in [release.md](release.md).
 
 PR CI does not run the engine Python tests or the engine sanity run. `make test` runs them together with all the checks above, locally and in `release-rc.yml` for every release candidate.
+
+Neither runs `scripts/sbe_conformance.sh`, because it downloads the Binance schema files. Run it after a change in `internal/sbe`.

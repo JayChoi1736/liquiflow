@@ -959,9 +959,9 @@ The choice of the flush interval follows from the same numbers.
 |---|---|---|
 | Heap of a real connection with subscriptions and limits | budget 16 KiB, test limit 64 KiB | `fanout` |
 | Write cost on Linux with a real network interface | loopback on macOS × 3 | a later test on separate machines |
-| Time to apply and encode (A), about 700 encodings per second and variant, 3,500 if all variants are in use | budget 5 ms | `streams-1`, `sbe` |
+| Time to apply and encode (A), about 700 encodings per second and variant, 3,500 if all variants are in use. Only the encoding of SBE events is [measured](#sbe-streams). | budget 5 ms | `streams-1` |
 | Timers, scheduler and collector pauses (R) | budget 50 ms | `capacity` for one process, a later test under load |
-| Sizes of kline, ticker, partial depth and SBE frames | assumed, only for the budget of shared frames | `streams-2`, `sbe` |
+| Sizes of kline, ticker and partial depth frames in JSON | assumed, only for the budget of shared frames | `streams-2` |
 | Stack of a busy connection | budget 16 KiB | `capacity` |
 | Even use of all cores, order of goroutines, t_push and t_flush on Linux | N' cores in full, one round in reserve, measured values × 3 | a later test on separate machines |
 | CPU for feed, encoding, statistics, readers and pings | left out of the CPU numbers | `capacity` |
@@ -1207,11 +1207,11 @@ func (a *API) Query(ctx context.Context, method string, p Params) (Result, *Erro
 
 type Result interface {
 	AppendJSON(dst []byte, microseconds bool) []byte
-	AppendSBE(dst []byte) []byte
+	sbe.Message // AppendSBE(dst []byte) ([]byte, error)
 }
 ```
 
-The `stats` and `sbe` work items define the API of their packages. `internal/stats` lets its caller read the values and publish them in one step under the mutex of the symbol (gateway rule 6). The encoders of `internal/sbe` append to the caller's buffer and do not allocate.
+The `stats` and `sbe` work items define the API of their packages. `internal/stats` lets its caller read the values and publish them in one step under the mutex of the symbol (gateway rule 6). The encoders of `internal/sbe` append to the caller's buffer and allocate only if it is too small. They return an error if a string or a group is longer than its length field allows. In an SBE session, the WebSocket API therefore refuses a request with an `id` of more than 254 bytes, and its error response has an empty `id`.
 
 These conventions apply to all work items.
 
@@ -1306,6 +1306,19 @@ The schema is 1:0. All of these streams are on `-sbe-addr`.
 | `<symbol>@bestBidAsk` | supported | real time | `BestBidAskStreamEvent` | latest |
 | `<symbol>@depth` | supported | 10 ms | `DepthDiffStreamEvent` | ordered |
 | `<symbol>@depth20` | supported | 50 ms | `DepthSnapshotStreamEvent` | latest |
+
+The size of an event follows from the schema. Here n is the number of trades, or of levels on both sides together, and s is the length of the symbol (7 for BTCUSDT).
+
+| Message | Bytes | Example |
+|---|---|---|
+| `TradesStreamEvent` | 33 + 25n + s | 65 for one trade |
+| `BestBidAskStreamEvent` | 59 + s | 66 |
+| `DepthDiffStreamEvent` | 43 + 16n + s | 146 for 6 levels |
+| `DepthSnapshotStreamEvent` | 35 + 16n + s | 682 for 40 levels |
+
+- One side of a depth event holds at most 65,534 levels. The encoder returns an error for more. The listener then closes the stream with 1012, because one update ID cannot be split over two events.
+- Encoding one of these examples takes less than 1 µs and no allocation, so 700 encodings take less than 1 ms. The slowest of 13 short runs per example of `go test -run '^$' -bench StreamEvents ./internal/sbe` needed 0.75 µs, on an Apple M1 Max with other work on all cores.
+- `scripts/sbe_conformance.sh` downloads the official schema files and compares every field of the messages that `internal/sbe` encodes.
 
 ### WebSocket API
 
