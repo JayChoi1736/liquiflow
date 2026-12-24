@@ -43,7 +43,7 @@ With Docker (no local toolchain needed; the submodule must be checked out):
 docker compose up --build   # viewer at http://localhost:8080
 ```
 
-This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. A one-shot service, `engine-setup`, first creates the engine's [ID file](#ids-that-survive-a-restart) if there is none. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles`, `/v1/trades` and `/v1/stats`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
+This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. A one-shot service, `engine-setup`, first creates the engine's [ID file](#ids-that-survive-a-restart) if there is none. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles`, `/v1/trades` and `/v1/stats`. `docker compose --profile multi-gateway up` adds a second gateway on ports 8081 and 8091 (`HTTP_PORT_B`, `SBE_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `SBE_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8090, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
 
 Other setups:
 
@@ -155,6 +155,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
 | `GET /api/v3/…` | the [spot market data API](#spot-market-data-api), with `-source` |
 | `GET /ws`, `GET /ws/{stream}`, `GET /stream?streams=…` | its [WebSocket streams](#websocket-streams), with `-source` |
+| the same three paths on `-sbe-addr` | its [SBE streams](#sbe-streams), with `-source` |
 
 **Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
 
@@ -278,6 +279,34 @@ websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTic
 
 [`examples/local-book`](examples/local-book/main.go) keeps a local order book from `GET /api/v3/depth` and the depth stream by the documented procedure: `go run ./examples/local-book -symbol BTCUSDT`.
 
+### SBE streams
+
+With `-sbe-addr`, the gateway serves the documented [SBE market data streams](https://github.com/binance/binance-spot-api-docs/blob/master/sbe-market-data-streams.md) on an address of their own, because they have the same paths as the JSON streams. The compose file publishes them on `127.0.0.1:8090`.
+
+```sh
+bin/liquiflow -engine engine/build/liquiflow-engine -source any -sbe-addr :8090
+go run ./examples/sbe-decoder -url ws://localhost:8090 -streams btcusdt@trade/btcusdt@depth
+```
+
+| Stream | Sent | Message |
+|---|---|---|
+| `<symbol>@trade` | for the trades of an order | `TradesStreamEvent` |
+| `<symbol>@bestBidAsk` | when the best bid or ask changes. A client that is behind gets only the newest prices. | `BestBidAskStreamEvent` |
+| `<symbol>@depth` | the changes of the book every 10 ms, if there are any | `DepthDiffStreamEvent` |
+| `<symbol>@depth20` | the best 20 levels every 50 ms, also without a change | `DepthSnapshotStreamEvent` |
+
+- **Market data** comes in binary frames with [schema 1:0](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/stream_1_0.xml). Times are in microseconds. All IDs, times, prices and quantities are those of the JSON streams.
+- **Requests and replies**, such as `SUBSCRIBE`, and the `serverShutdown` event are JSON in text frames. The `-ws` limits count the connections of both addresses together.
+- **No API key** is needed. An `X-MBX-APIKEY` header is ignored.
+- **The `eventTime` of `@depth20`** is the time of the engine's newest event. In a quiet market, two messages can have the same one.
+
+[`examples/sbe-decoder`](examples/sbe-decoder/main.go) prints the events. Its [`decode.go`](examples/sbe-decoder/decode.go) shows how to read them without generated code. To check the frames of a running gateway against the official schema, record some and give the file to the conformance script. The script downloads the schema files:
+
+```sh
+go run ./examples/sbe-decoder -for 10s -record frames.jsonl
+scripts/sbe_conformance.sh frames.jsonl
+```
+
 ## Configuration
 
 | Engine (`liquiflow-engine`) | Default | |
@@ -298,6 +327,7 @@ websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTic
 | `-connect ADDR` | — | engine address (reconnects automatically) |
 | `-engine-token-file PATH` | — | token for a TCP `-connect` (re-read on every reconnect) |
 | `-addr` | `:8080` | HTTP listen address |
+| `-sbe-addr ADDR` | — (off) | listen address of the [SBE streams](#sbe-streams), e.g. `:8090`; needs `-source` |
 | `-queue` | 8192 | per-client queue length before disconnect |
 | `-clickhouse URL` | — | ClickHouse HTTP URL for history, and with `-kafka` and `-source` for the older trades of the spot API; password from `$LIQUIFLOW_CLICKHOUSE_PASSWORD` |
 | `-clickhouse-user` | `default` | ClickHouse user |
