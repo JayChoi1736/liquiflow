@@ -411,6 +411,9 @@ func (s *Streams) Drain(ctx context.Context, delay, window time.Duration) {
 	case <-ctx.Done():
 	}
 	s.Registry.Drain(ctx, func(c *fanout.Conn, left time.Duration) *fanout.Frame {
+		if ses, ok := c.Session().(*apiSession); ok {
+			return ses.shutdown(left)
+		}
 		ses, ok := c.Session().(*session)
 		if !ok {
 			return nil

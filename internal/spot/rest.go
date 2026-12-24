@@ -1,7 +1,7 @@
 package spot
 
 import (
-	"encoding/json"
+	"cmp"
 	"errors"
 	"net/http"
 	"strconv"
@@ -27,8 +27,8 @@ var paths = map[string]method{
 	"uiKlines":          {[]string{"symbol", "interval", "startTime", "endTime", "timeZone", "limit"}, (*API).klines},
 	"avgPrice":          {[]string{"symbol"}, (*API).avgPrice},
 	"ticker/24hr":       {[]string{"symbol", "symbols", "type", "symbolStatus"}, (*API).ticker24h},
-	"ticker/tradingDay": {[]string{"symbol", "symbols", "timeZone", "type", "symbolStatus"}, (*API).tickerTradingDay},
-	"ticker":            {[]string{"symbol", "symbols", "windowSize", "type", "symbolStatus"}, (*API).tickerWindow},
+	"ticker/tradingDay": {[]string{"symbol", "symbols", "timeZone", "type", "symbolStatus"}, tickerTradingDay("symbol", "symbols")},
+	"ticker":            {[]string{"symbol", "symbols", "windowSize", "type", "symbolStatus"}, tickerWindow("symbol", "symbols")},
 	"ticker/price":      {[]string{"symbol", "symbols", "symbolStatus"}, (*API).tickerPrice},
 	"ticker/bookTicker": {[]string{"symbol", "symbols", "symbolStatus"}, (*API).tickerBook},
 }
@@ -40,16 +40,17 @@ const replyTimeout = 10 * time.Second
 // ServeHTTP answers a request whose path begins with Prefix.
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
-	body, release, err := a.respond(w.Header(), r)
+	h := w.Header()
+	enc, wrong := headers(r.Header)
+	body, release, err := a.respond(h, r, enc, wrong)
 	if err != nil {
 		e := refusal(err)
 		status = e.Status
-		body, _ = json.Marshal(e)
+		body, _ = enc.append(nil, e) // every message is short enough for SBE
 	} else {
 		defer release()
 	}
-	h := w.Header()
-	h.Set("Content-Type", "application/json;charset=UTF-8")
+	h.Set("Content-Type", enc.contentType())
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	c := http.NewResponseController(w)
@@ -68,35 +69,38 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // respond returns the body of a successful reply. The caller calls release when
-// the client has it. h gets the headers about the request weight.
-func (a *API) respond(h http.Header, r *http.Request) (body []byte, release func(), err error) {
+// the client has it. h gets the headers about the request weight. wrong is the
+// error in the headers of the request, if there is one.
+func (a *API) respond(h http.Header, r *http.Request, enc encoding, wrong error) (body []byte, release func(), err error) {
 	weight, answer, err := a.read(h, r)
 	used, wait := a.weights.charge(fanout.ClientIP(r, a.opts.TrustedProxies), weight, time.Now())
 	h.Set("X-MBX-USED-WEIGHT-1M", strconv.Itoa(used))
 	if wait > 0 {
 		h.Set("Retry-After", strconv.Itoa(wait))
-		return nil, nil, &Error{
-			Status: http.StatusTooManyRequests, Code: codeTooManyRequests,
-			Msg: "This IP has used its weight of " + strconv.Itoa(a.opts.WeightLimit) + " for this minute. Retry-After says how long to wait.",
-		}
+		return nil, nil, a.overWeight()
 	}
-	if err != nil {
-		return nil, nil, err
-	}
-	microseconds, err := timeUnit(r.Header.Get("X-MBX-TIME-UNIT"))
-	if err != nil {
+	if err = cmp.Or(err, wrong); err != nil {
 		return nil, nil, err
 	}
 	result, err := answer(r.Context())
 	if err != nil {
 		return nil, nil, err
 	}
-	body = result.AppendJSON(nil, microseconds)
+	if body, err = enc.append(nil, result); err != nil {
+		return nil, nil, err
+	}
 	release, ok := a.opts.Memory.Reserve(len(body))
 	if !ok {
 		return nil, nil, errors.New("too many replies wait for their clients")
 	}
 	return body, release, nil
+}
+
+func (a *API) overWeight() *Error {
+	return &Error{
+		Status: http.StatusTooManyRequests, Code: codeTooManyRequests,
+		Msg: "This IP has used its weight of " + strconv.Itoa(a.opts.WeightLimit) + " for this minute. Try again in the next minute.",
+	}
 }
 
 // read finds out what r asks for and what it costs, also if it is wrong.
@@ -114,15 +118,4 @@ func (a *API) read(h http.Header, r *http.Request) (weight int, answer answer, e
 		return 1, nil, err
 	}
 	return a.plan(m, values)
-}
-
-// timeUnit reads the header X-MBX-TIME-UNIT.
-func timeUnit(header string) (microseconds bool, err error) {
-	switch header {
-	case "", "MILLISECOND", "millisecond":
-		return false, nil
-	case "MICROSECOND", "microsecond":
-		return true, nil
-	}
-	return false, badRequest(codeBadTimeUnit, "X-MBX-TIME-UNIT must be MILLISECOND or MICROSECOND.")
 }

@@ -65,9 +65,9 @@ type Server struct {
 	// Stats restores the trades and bars from before the start. /readyz waits
 	// for it for a minute. nil leaves that out.
 	Stats *stats.Stats
-	// Spot answers the paths of the spot API under spot.Prefix; nil turns
-	// them off.
-	Spot http.Handler
+	// Spot answers the paths of the spot API under spot.Prefix and at
+	// spot.WebSocketPath; nil turns them off.
+	Spot *spot.API
 
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
@@ -98,11 +98,11 @@ func (s *Server) Handler() http.Handler {
 	if s.Spot == nil {
 		return mux
 	}
-	// The spot API answers every method itself. In the same mux its pattern
+	// The spot API answers every method itself. In the same mux its patterns
 	// would conflict with "GET /".
 	all := http.NewServeMux()
 	all.Handle("/", mux)
-	all.Handle(spot.Prefix, s.Spot)
+	s.Spot.Handle(all)
 	return all
 }
 
