@@ -1317,7 +1317,7 @@ The size of an event follows from the schema. Here n is the number of trades, or
 | `DepthSnapshotStreamEvent` | 35 + 16n + s | 682 for 40 levels |
 
 - One side of a depth event holds at most 65,534 levels. The encoder returns an error for more. The listener then closes the stream with 1012, because one update ID cannot be split over two events.
-- Encoding one of these examples took 0.03 to 0.33 µs and no allocation. These are 10 runs of 0.2 seconds each of `go test -run '^$' -bench StreamEvents ./internal/sbe` on an Apple M1 Max, at a load average of about 15.
+- Encoding one of these examples takes less than 1 µs and no allocation, so 700 encodings take less than 1 ms. The slowest of 13 short runs per example of `go test -run '^$' -bench StreamEvents ./internal/sbe` needed 0.75 µs, on an Apple M1 Max with other work on all cores.
 - `scripts/sbe_conformance.sh` downloads the official schema files and compares every field of the messages that `internal/sbe` encodes.
 
 ### WebSocket API
