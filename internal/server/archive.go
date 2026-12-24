@@ -179,6 +179,9 @@ func (s *Server) metrics() []metrics.Metric {
 	if s.Fanout != nil {
 		ms = append(ms, s.Fanout.Metrics()...)
 	}
+	if s.Market != nil {
+		ms = append(ms, s.Market.Metrics()...)
+	}
 	return ms
 }
 

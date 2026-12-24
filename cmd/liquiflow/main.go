@@ -31,6 +31,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/history"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
+	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/server"
 )
 
@@ -51,6 +52,8 @@ func main() {
 		logLevel      = flag.String("log-level", "info", "debug, info, warn or error")
 		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles, /v1/trades and /v1/stats, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
+		source        = flag.String("source", "", "serve the spot API for this source only: the one that liquiflow-engine --id-file-create has printed, or \"any\" for local trials (empty turns the spot API off)")
+		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")
 	)
 	flag.Parse()
 
@@ -69,6 +72,14 @@ func main() {
 	}
 	if sources > 1 {
 		slog.Error("-connect, -stdin and -kafka are mutually exclusive")
+		os.Exit(2)
+	}
+	if err := checkSource(*source, *kafka != "", *stdin); err != nil {
+		slog.Error("bad -source", "err", err)
+		os.Exit(2)
+	}
+	if *maxDataAge < 0 {
+		slog.Error("-max-data-age must not be negative")
 		os.Exit(2)
 	}
 
@@ -105,6 +116,26 @@ func main() {
 		}
 		srv.KafkaLag = src.Lag
 	}
+	// The state of the spot API follows the same events as the hub. With
+	// -kafka it reads the log itself, because it applies nothing before Kafka
+	// has proven it.
+	publish, disconnected := h.Publish, h.Reset
+	if *source != "" {
+		state := market.NewState(nil, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge})
+		srv.Market = state
+		go state.Watch(ctx)
+		if src != nil {
+			events := market.NewLog(state, kafkaOpts, *kafkaTopic, *kafkaCPTopic)
+			go func() {
+				if err := events.Run(ctx); ctx.Err() == nil {
+					slog.Error("the spot API is off until this gateway is restarted", "err", err)
+				}
+			}()
+		} else {
+			publish = func(ev feed.Event) { h.Publish(ev); state.Apply(ev) }
+			disconnected = func() { state.Disconnected(); h.Reset() }
+		}
+	}
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
@@ -118,20 +149,20 @@ func main() {
 			return
 		}
 		if *connect != "" {
-			r := &feed.Remote{Addr: *connect, TokenFile: *tokenFile, OnConnect: h.Reset, OnDisconnect: h.Reset}
-			feedDone <- r.Run(ctx, h.Publish)
+			r := &feed.Remote{Addr: *connect, TokenFile: *tokenFile, OnConnect: h.Reset, OnDisconnect: disconnected}
+			feedDone <- r.Run(ctx, publish)
 			return
 		}
 		if *stdin {
-			err := feed.Read(ctx, os.Stdin, h.Publish)
+			err := feed.Read(ctx, os.Stdin, publish)
 			if err == nil {
 				slog.Info("stdin closed; feed ended (still serving cached state)")
 			}
 			feedDone <- err
 			return
 		}
-		p := &feed.Process{Path: *engine, Args: flag.Args(), OnStart: h.Reset, OnDisconnect: h.Reset}
-		feedDone <- p.Run(ctx, h.Publish)
+		p := &feed.Process{Path: *engine, Args: flag.Args(), OnStart: h.Reset, OnDisconnect: disconnected}
+		feedDone <- p.Run(ctx, publish)
 	}()
 
 	go func() {
