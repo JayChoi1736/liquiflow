@@ -19,8 +19,8 @@ type collector struct {
 	got     []string // may be read after done
 }
 
-func collect(g *gateway, path string) *collector {
-	c := &collector{client: g.dial(path), replies: make(chan struct{}), done: make(chan struct{})}
+func collect(client *client) *collector {
+	c := &collector{client: client, replies: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
 		for {
@@ -81,7 +81,7 @@ func TestGatewaysSendTheSame(t *testing.T) {
 	for range 300 {
 		record(step())
 	}
-	clients := []*collector{collect(first, path)}
+	clients := []*collector{collect(first.dial(path)), collect(first.dialSBE("/ws/" + sbeStreamNames))}
 	for i := range 3000 {
 		record(step())
 		if i%500 == 499 {
@@ -96,31 +96,35 @@ func TestGatewaysSendTheSame(t *testing.T) {
 			epoch++
 			record(e.Snapshot())
 		}
-		if len(clients) == 1 && second.streams.State.Err() == nil {
-			clients = append(clients, collect(second, path))
+		if len(clients) == 2 && second.streams.State.Err() == nil {
+			clients = append(clients, collect(second.dial(path)), collect(second.dialSBE("/ws/"+sbeStreamNames)))
 		}
 		for _, c := range clients {
 			c.catchUp()
 		}
 	}
-	for _, c := range clients {
+	for i, c := range clients {
 		c.catchUp()
 		_ = c.conn.CloseNow()
 		<-c.done
-		checkContiguous(t, c.got)
-	}
-
-	sent := map[string]bool{}
-	for _, msg := range clients[0].got {
-		sent[msg] = true
-	}
-	for _, msg := range clients[1].got {
-		if !sent[msg] {
-			t.Fatalf("only the second gateway has sent %s", msg)
+		if i%2 == 0 {
+			checkContiguous(t, c.got)
 		}
 	}
-	if n := len(clients[1].got); n < 1000 {
-		t.Fatalf("the second gateway has sent only %d messages", n)
+
+	for i, format := range []string{"JSON", "SBE"} {
+		sent := map[string]bool{}
+		for _, msg := range clients[i].got {
+			sent[msg] = true
+		}
+		for _, msg := range clients[i+2].got {
+			if !sent[msg] {
+				t.Fatalf("%s: only the second gateway has sent %q", format, msg)
+			}
+		}
+		if n := len(clients[i+2].got); n < 1000 {
+			t.Fatalf("%s: the second gateway has sent only %d messages", format, n)
+		}
 	}
 }
 

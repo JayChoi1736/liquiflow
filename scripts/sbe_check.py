@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Check SBE messages against the official schema files.
 
-usage: sbe_check.py SAMPLES SCHEMA...
+usage: sbe_check.py [--frames] SAMPLES SCHEMA...
 
 SAMPLES has one JSON object per line, written by TestWriteSamples of internal/sbe.
 The decoder knows the rules of SBE and takes everything else from the schema
 files: templates, field order, types, sizes, null values, group and data headers.
 Each decoded field must be equal to the value that went into the encoder, and the
 samples must have shown the limits, null and empty values of each field.
+
+With --frames, SAMPLES has the frames that examples/sbe-decoder -record has received
+from a gateway, and the values that it has decoded. They need not show everything.
 """
 
 import json
@@ -295,10 +298,11 @@ def check_message(schemas, sample):
         yield f"{want['message']}: {e}"
 
 
-def main(samples_path, *schema_paths):
+def main(samples_path, *schema_paths, frames=False):
     schemas = {s.key: s for s in map(Schema, schema_paths)}
-    if set(schemas) != set(SCOPE):
-        raise SystemExit(f"schemas {sorted(schemas)}, want {sorted(SCOPE)}")
+    scope = {(1, 0): SCOPE[1, 0]} if frames else SCOPE
+    if set(schemas) != set(scope):
+        raise SystemExit(f"schemas {sorted(schemas)}, want {sorted(scope)}")
 
     errors, counts = [], Counter()
     with open(samples_path, encoding="utf-8") as samples:
@@ -312,23 +316,28 @@ def main(samples_path, *schema_paths):
                 found = check_message(schemas, sample)
             errors += [f"sample {number}: {e}" for e in found]
 
-    for key, templates in SCOPE.items():
+    for key, templates in scope.items():
         for template in templates:
             element = schemas[key].messages[template]
             name = element.get("name")
             print(f"{key[0]}:{key[1]} {template:>5} {name:<28} {counts[name]:>4} samples")
+            if frames:
+                continue
             if "message" not in schemas[key].seen[name]:
                 errors.append(f"{name}: never decoded")
             errors += schemas[key].missing(element, name)
 
+    if not counts:
+        errors.append("no samples")
     if errors:
         print(*errors[:40], sep="\n", file=sys.stderr)
         raise SystemExit(f"sbe: {len(errors)} errors")
-    print(f"sbe: ok, {sum(map(len, SCOPE.values()))} messages, "
+    print(f"sbe: ok, {sum(map(len, scope.values()))} messages, "
           f"{sum(counts.values()) - counts['constant']} samples, {counts['constant']} constants")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 3:
+    args = [a for a in sys.argv[1:] if a != "--frames"]
+    if len(args) < 2:
         raise SystemExit(__doc__)
-    main(*sys.argv[1:])
+    main(*args, frames="--frames" in sys.argv)

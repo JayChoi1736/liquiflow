@@ -30,7 +30,8 @@ const instruments = `[{"sym":"BTC-USD","base":"BTC","quote":"USDT","px_dec":2,"q
 type gateway struct {
 	*testing.T
 	streams *Streams
-	url     string
+	url     string // of the JSON streams
+	sbeURL  string // of the SBE streams
 	seq     int
 	epoch   string
 	ids     map[string]int   // trades that trade has made
@@ -50,16 +51,19 @@ func newGateway(t *testing.T, kafka bool, limits func(*fanout.Options)) *gateway
 	mux := http.NewServeMux()
 	s.Handle(mux)
 	g := &gateway{T: t, streams: s, epoch: "1", prev: map[string]int64{}, ids: map[string]int{}}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		g.opening.Add(1)
-		defer g.opening.Done()
-		mux.ServeHTTP(w, r)
-	}))
-	t.Cleanup(func() {
-		s.Registry.CloseAll(1001, "")
-		srv.Close()
-	})
-	g.url = srv.URL
+	serve := func(h http.Handler) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			g.opening.Add(1)
+			defer g.opening.Done()
+			h.ServeHTTP(w, r)
+		}))
+		t.Cleanup(func() {
+			s.Registry.CloseAll(1001, "")
+			srv.Close()
+		})
+		return srv.URL
+	}
+	g.url, g.sbeURL = serve(mux), serve(s.SBEHandler())
 	return g
 }
 
@@ -108,6 +112,15 @@ const (
 // serving returns a gateway with two books that answers.
 func serving(t *testing.T, limits func(*fanout.Options)) *gateway {
 	t.Helper()
+	g := servingWithoutTimer(t, limits)
+	go g.streams.State.Watch(t.Context())
+	return g
+}
+
+// servingWithoutTimer returns a gateway whose windows end only with events, so
+// that a test decides what is in each batch.
+func servingWithoutTimer(t *testing.T, limits func(*fanout.Options)) *gateway {
+	t.Helper()
 	g := newGateway(t, false, limits)
 	g.begin(-time.Millisecond, instruments, btcBook, ethBook)
 	g.event(0, "heartbeat", "")
@@ -122,10 +135,15 @@ type client struct {
 	conn *websocket.Conn
 }
 
-// dial returns a connection that has its streams.
-func (g *gateway) dial(path string) *client {
+// dial returns a connection to the JSON streams that has its streams.
+func (g *gateway) dial(path string) *client { g.Helper(); return g.open(g.url + path) }
+
+// dialSBE is dial for the SBE streams.
+func (g *gateway) dialSBE(path string) *client { g.Helper(); return g.open(g.sbeURL + path) }
+
+func (g *gateway) open(url string) *client {
 	g.Helper()
-	conn, _, err := websocket.Dial(g.Context(), g.url+path, &websocket.DialOptions{HTTPHeader: http.Header{"X-Mbx-Apikey": {"ignored"}}})
+	conn, _, err := websocket.Dial(g.Context(), url, &websocket.DialOptions{HTTPHeader: http.Header{"X-Mbx-Apikey": {"ignored"}}})
 	if err != nil {
 		g.Fatal(err)
 	}
