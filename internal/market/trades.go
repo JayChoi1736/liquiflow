@@ -6,8 +6,8 @@ import (
 	"sort"
 )
 
-// maxTrades is how many trades of a symbol stay in memory.
-const maxTrades = 10_000
+// MaxTrades is how many trades of a symbol stay in memory.
+const MaxTrades = 10_000
 
 // ErrTrades says that this gateway cannot give all trades that an answer
 // needs. The answer is then an error, never a shorter list.
@@ -27,6 +27,7 @@ type tape struct {
 	// itself (L in gateway rule 10), and own that first one, 0 if there is
 	// none yet.
 	last, own int64
+	filled    bool  // AddHistory has added what there is before own
 	cut       int64 // an aggregate that lacks its first trades; it is left out
 }
 
@@ -70,7 +71,7 @@ func (t *tape) add(tr Trade, whole bool) {
 }
 
 func (t *tape) trim() {
-	for len(t.trades) > maxTrades && len(t.aggs) > 1 {
+	for len(t.trades) > MaxTrades && len(t.aggs) > 1 {
 		first := t.aggs[0]
 		n := 0
 		for t.trades[n].AggID == first.ID {
@@ -84,10 +85,7 @@ func (t *tape) trim() {
 // prepend adds older trades that end at last. next is the trade before them.
 func (t *tape) prepend(older []Trade, next int64) {
 	t.trades = slices.Concat(older, t.trades)
-	t.aggs = nil
-	for _, tr := range t.trades {
-		t.aggs = tr.addTo(t.aggs)
-	}
+	t.aggs = Aggregate(t.trades)
 	t.before, t.beforeAgg = next, older[0].AggID-1
 	t.trim()
 }

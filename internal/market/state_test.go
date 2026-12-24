@@ -654,14 +654,14 @@ func TestHistoryIsAdded(t *testing.T) {
 func TestFullMemory(t *testing.T) {
 	var m tape
 	m.begin(0, 0)
-	for id := int64(1); id <= maxTrades+500; id++ {
+	for id := int64(1); id <= MaxTrades+500; id++ {
 		m.add(Trade{ID: id, AggID: 1 + (id-1)/3, Prev: id - 1, Time: id}, true)
 	}
 	first := m.trades[0]
-	if len(m.trades) > maxTrades || len(m.trades) < maxTrades-2 || (first.ID-1)%3 != 0 || m.before != first.ID-1 || m.beforeAgg != first.AggID-1 {
+	if len(m.trades) > MaxTrades || len(m.trades) < MaxTrades-2 || (first.ID-1)%3 != 0 || m.before != first.ID-1 || m.beforeAgg != first.AggID-1 {
 		t.Fatalf("%d trades from %+v, before %d of %d", len(m.trades), first, m.before, m.beforeAgg)
 	}
-	if m.aggs[0].FirstID != first.ID || m.aggs[len(m.aggs)-1].LastID != maxTrades+500 {
+	if m.aggs[0].FirstID != first.ID || m.aggs[len(m.aggs)-1].LastID != MaxTrades+500 {
 		t.Fatalf("aggregates from %+v to %+v", m.aggs[0], m.aggs[len(m.aggs)-1])
 	}
 	if _, complete := pick(m.trades, tradeKey, Range{Limit: 5, FromID: m.before, Start: -1, End: -1}, m.before, false); complete {
