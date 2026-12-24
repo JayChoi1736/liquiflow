@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"math/rand/v2"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -417,6 +418,73 @@ func TestArraysHaveChanges(t *testing.T) {
 	step(24*time.Hour+time.Minute, "ticker_1d BTCUSDT", "ticker_1d ETHUSDT")
 }
 
+// An array has a symbol if and only if a number in the stream of the symbol is
+// not what it was a second ago. With few prices and one quantity, many trades
+// leave the 24 hours when an equal one arrives.
+func TestArraysListDifferences(t *testing.T) {
+	g := serving(t, nil)
+	g.streams.MaxMessages = 0
+	names := slices.Clone(arrayNames)
+	for _, name := range arrayNames {
+		kind := strings.TrimSuffix(name[1:], "@arr")
+		names = append(names, "btcusdt@"+kind, "ethusdt@"+kind)
+	}
+	c := g.dial("/stream?streams=" + strings.Join(names, "/"))
+	times := regexp.MustCompile(`"[EOC]":\d+`)
+	numbers, replaced := map[string]string{}, 0
+	tick := func(at time.Duration, traded map[string]bool) {
+		t.Helper()
+		g.event(at, "heartbeat", "")
+		var got, want []string
+		for _, m := range c.drain() {
+			if kind, all := strings.CutPrefix(m.Stream, "!"); all {
+				var items []struct {
+					Symbol string `json:"s"`
+				}
+				if err := json.Unmarshal(m.Data, &items); err != nil {
+					t.Fatal(err)
+				}
+				for _, item := range items {
+					got = append(got, strings.ToLower(item.Symbol)+"@"+strings.TrimSuffix(kind, "@arr"))
+				}
+				continue
+			}
+			now := times.ReplaceAllString(string(m.Data), "")
+			if numbers[m.Stream] != now {
+				want = append(want, m.Stream)
+			} else if sym, kind, _ := strings.Cut(m.Stream, "@"); kind == "miniTicker" && traded[sym] {
+				replaced++
+			}
+			numbers[m.Stream] = now
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("after %s: the arrays list %q, but the numbers of %q have changed", at, got, want)
+		}
+	}
+	rng := rand.New(rand.NewPCG(5, 6))
+	px := map[string]int{"BTC-USD": 6500000, "ETH-USD": 350000}
+	for hour := range 150 {
+		at := time.Duration(hour) * time.Hour
+		tick(at, nil)
+		traded := map[string]bool{}
+		for i, sym := range []string{"BTC-USD", "ETH-USD"} {
+			if hour%(1+3*i) == 0 {
+				if rng.IntN(20) == 0 {
+					px[sym] ^= 100
+				}
+				g.trade(at+100*time.Millisecond, sym, px[sym], 10, "buy")
+				traded[[]string{"btcusdt", "ethusdt"}[i]] = true
+			}
+		}
+		tick(at+time.Second, traded)
+	}
+	if replaced == 0 {
+		t.Error("no trade has replaced an equal one")
+	}
+}
+
 // lateHistory is ClickHouse with the trades of recorded. It fails until it is
 // up, and each of its bars has one trade.
 type lateHistory struct {
@@ -631,6 +699,7 @@ func TestArraysAfterStart(t *testing.T) {
 		{"nothing changes", 0, recent, nil, nil},
 		{"one symbol trades", 0, recent, []tradeAt{{btc, 500 * time.Millisecond}}, btcArrays},
 		{"a trade leaves 24 hours", 0, append([]tradeAt{{eth, 500*time.Millisecond - 24*time.Hour}}, recent...), nil, []string{"miniTicker ETHUSDT"}},
+		{"an equal trade replaces one", 0, append([]tradeAt{{btc, 500*time.Millisecond - 24*time.Hour}, {btc, -12 * time.Hour}}, recent...), []tradeAt{{btc, 500 * time.Millisecond}}, btcArrays[1:]},
 		// From 01:00:59 to 01:01:00, the window moves on from 00:00 to 00:01.
 		{"a trade leaves 1 hour", 48 * time.Second, append([]tradeAt{{eth, 19*time.Second - time.Hour}}, recent...), nil, []string{"ticker_1h ETHUSDT"}},
 	} {
