@@ -166,7 +166,20 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 
 Both counters start at 0 when the gateway process starts and are kept only in memory: they reset on every gateway restart and are per gateway. A new engine `hello` while already ready (for example a new epoch in the Kafka log without a disconnect marker) changes neither. Reading them: `engine_ready:false` with both counters 0 means the feed has never been ready since start; `feed_disconnects` equal to `feed_reconnects` with `engine_ready:true` means every outage so far recovered; `feed_disconnects` growing between two reads means repeated outages. `-stdin` never disconnects, so its counters stay 0.
 
-**Spot API readiness.** With `-source`, the gateway also keeps the full book and the recent trades of each symbol for the [spot market data API](#spot-market-data-api). `/readyz` answers `{"ready":true}` with HTTP 200 while this state is complete and current, else 503 with an `error`, for example when the log has another source, when Kafka cannot prove the end of its log, when the data is older than `-max-data-age`, or when the gateway shuts down. The [design](docs/spot-api-architecture.md#rules-for-a-gateway) has all reasons. `/v1` and `/healthz` do not depend on it, so a load balancer for `/v1` keeps using `/healthz`.
+**Spot API readiness.** With `-source`, the gateway also keeps the full book, the recent trades and the bars of the last 32 days of each symbol for the [spot market data API](#spot-market-data-api). `/readyz` answers `{"ready":true}` with HTTP 200 while this state is complete and current, else 503 with an `error`, for example when the log has another source, when Kafka cannot prove the end of its log, when the data is older than `-max-data-age`, or when the gateway shuts down. The [design](docs/spot-api-architecture.md#rules-for-a-gateway) has all reasons. `/v1` and `/healthz` do not depend on it, so a load balancer for `/v1` keeps using `/healthz`.
+
+<a id="spot-api-history"></a>**Spot API values from before the start.** With `-kafka` and `-clickhouse`, a gateway that starts gets the older trades and bars from ClickHouse. Until they have arrived, `/readyz` answers 503, but for a minute at most, so that a broken ClickHouse does not keep every gateway out of service. Klines, tickers, average prices and older trades are refused for as long as the gateway cannot prove that they are complete, for example because ClickHouse is away, lacks a trade or is not configured. A gateway never returns a value that is too low. The live book, the recent trades and the values that its own trades cover are not affected.
+
+**Upgrading a ClickHouse volume.** The schema file runs only on an empty volume. Before you start a new bridge and engine on a volume from before the trade IDs, add the new columns and tables. No row is lost, and a second run changes nothing:
+
+```sh
+docker compose up -d --wait clickhouse
+cat deploy/clickhouse/upgrade-trade-ids.sql deploy/clickhouse/01-schema.sql |
+  docker compose exec -T clickhouse sh -c \
+    'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery'
+```
+
+`/v1` works with and without the upgrade. The spot API leaves out trades from before it, because they have no IDs. To start with an empty history instead, remove the volume `clickhouse-data`.
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
@@ -225,7 +238,7 @@ curl -g 'localhost:8080/api/v3/ticker/price?symbols=["BTCUSDT","ETHUSDT"]'
 - **Times** are in milliseconds, or in microseconds with the header `X-MBX-TIME-UNIT: MICROSECOND`.
 - **Errors** have the body `{"code":…,"msg":"…"}`. Look at `code`, because the text can change.
 - **Limits.** A client IP may use a weight of 6,000 per minute (`-rest-weight-limit`). Each reply shows the used weight in `X-MBX-USED-WEIGHT-1M`. Above the limit, requests get 429 until the seconds in `Retry-After` have passed. Behind a load balancer, set `-trusted-proxies`. Otherwise all clients count as one.
-- **503 with code -1001** means that the gateway cannot prove that its data is complete and current. Repeat the request. `trades` also gets it while the gateway has received fewer trades since its start than `limit` asks for, and `ticker/price` until each requested symbol has traded.
+- **503 with code -1001** means that the gateway cannot prove that its data is complete and current. Repeat the request. A gateway that has started gets the older trades [from ClickHouse](#spot-api-history). Without them, `trades` also gets a 503 while the gateway has received fewer trades since its start than `limit` asks for, and `ticker/price` until each requested symbol has traded.
 
 The [design](docs/spot-api-architecture.md#rest) lists what is planned and how liquiflow decides the points that the documentation leaves open.
 
@@ -275,7 +288,7 @@ websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTic
 | `-engine-token-file PATH` | — | token for a TCP `-connect` (re-read on every reconnect) |
 | `-addr` | `:8080` | HTTP listen address |
 | `-queue` | 8192 | per-client queue length before disconnect |
-| `-clickhouse URL` | — | ClickHouse HTTP URL for history; password from `$LIQUIFLOW_CLICKHOUSE_PASSWORD` |
+| `-clickhouse URL` | — | ClickHouse HTTP URL for history, and with `-kafka` and `-source` for the older trades of the spot API; password from `$LIQUIFLOW_CLICKHOUSE_PASSWORD` |
 | `-clickhouse-user` | `default` | ClickHouse user |
 | `-kafka LIST` | — | read the `lfbridge` event log from these brokers instead of an engine; serve old replay cursors from it |
 | `-kafka-topic`, `-kafka-checkpoint-topic` | `md.events`, `md.checkpoints` | event log and checkpoint topics |
@@ -482,11 +495,13 @@ cmd/liquiflow/     gateway
 cmd/lfbench/       throughput/latency probe for the event stream
 cmd/lfbridge/      engine events -> Kafka event log, checkpoints
 internal/          feed (ingest, reconnect), hub (/v1 fan-out), server (HTTP),
-                   market (books and trades for the spot API), spot (its REST
-                   paths and streams), fanout (its WebSocket connections), budget,
+                   market (books and trades for the spot API), stats (its
+                   klines, tickers and older trades), spot (its REST paths and
+                   streams), fanout (its WebSocket connections), budget,
                    bridge (Kafka producer), kafkalog (log reader, checkpoints,
                    archive replay), history (ClickHouse queries)
 deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)
+scripts/history_test.sh  history tests with a real Kafka and ClickHouse (Docker)
 third_party/       liquibook (submodule)
 ```
 

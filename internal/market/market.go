@@ -84,6 +84,14 @@ func (t Trade) addTo(aggs []AggTrade) []AggTrade {
 	})
 }
 
+// Aggregate returns the aggregates of trades, which are in the order of their IDs.
+func Aggregate(trades []Trade) (aggs []AggTrade) {
+	for _, t := range trades {
+		aggs = t.addTo(aggs)
+	}
+	return aggs
+}
+
 // BBO is the best bid and ask. A zero Level is an empty side.
 type BBO struct{ Bid, Ask Level }
 

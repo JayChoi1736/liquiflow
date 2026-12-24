@@ -764,5 +764,18 @@ func (s *State) AddHistory(sym *Symbol, last int64, older []Trade, next int64) b
 	if len(older) > 0 && sy.tape.before == last {
 		sy.tape.prepend(older, next)
 	}
+	sy.tape.filled = true
 	return true
+}
+
+// Restored reports whether AddHistory has completed the restore of the trades
+// after the last one that Wanted returns.
+func (s *State) Restored(sym *Symbol) bool {
+	sy := s.view.Load().states[sym]
+	if sy == nil {
+		return false
+	}
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	return sy.tape.filled
 }
