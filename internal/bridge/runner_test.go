@@ -1295,7 +1295,7 @@ func (r *rig) reads() int { return strings.Count(r.log.String(), "event log read
 type slowConn struct{ net.Conn }
 
 func (c slowConn) Write(p []byte) (int, error) {
-	time.Sleep(5 * time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
 	return c.Conn.Write(p)
 }
 
