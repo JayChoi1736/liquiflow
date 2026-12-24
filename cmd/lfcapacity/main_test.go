@@ -58,6 +58,81 @@ func TestArguments(t *testing.T) {
 	}
 }
 
+func TestIncompleteInputs(t *testing.T) {
+	type object = map[string]any
+	calculate := func(change func(in, load object)) (string, error) {
+		in := object{}
+		if err := json.Unmarshal(measured, &in); err != nil {
+			t.Fatal(err)
+		}
+		change(in, in["loads"].([]any)[0].(object))
+		data, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(t.TempDir(), "inputs.json")
+		if err := os.WriteFile(file, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		err = run([]string{"-cores", "8", "-inputs", file}, &out)
+		return out.String(), err
+	}
+	refused := func(want string, change func(in, load object)) {
+		t.Helper()
+		out, err := calculate(change)
+		if err == nil || errors.Is(err, errTargets) || !strings.Contains(err.Error(), want) || out != "" {
+			t.Errorf("no error with %q, but %v and the output\n%s", want, err, out)
+		}
+	}
+
+	if out, err := calculate(func(_, _ object) {}); !errors.Is(err, errTargets) {
+		t.Errorf("complete inputs: error %v\n%s", err, out)
+	}
+	refused("nanoseconds.write_1.fastest, nanoseconds.write_1.median, nanoseconds.write_3.fastest, nanoseconds.write_3.median, nanoseconds.write_11.fastest, nanoseconds.write_11.median",
+		func(in, _ object) {
+			for _, key := range []string{"write_1", "write_3", "write_11"} {
+				delete(in["nanoseconds"].(object), key)
+			}
+		})
+
+	complete := object{}
+	if err := json.Unmarshal(measured, &complete); err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range []string{"nanoseconds", "bytes"} {
+		for key := range complete[group].(object) {
+			refused(group+"."+key, func(in, _ object) { delete(in[group].(object), key) })
+		}
+		refused(group+".", func(in, _ object) { delete(in, group) })
+	}
+	refused("delivery_allocs", func(in, _ object) { delete(in, "delivery_allocs") })
+	for key, value := range complete["loads"].([]any)[0].(object) {
+		if _, number := value.(float64); number {
+			refused("loads[0]."+key, func(_, load object) { delete(load, key) })
+		}
+	}
+	for _, value := range []any{nil, 0, -6320} {
+		refused("nanoseconds.write_3.fastest", func(in, _ object) {
+			in["nanoseconds"].(object)["write_3"].(object)["fastest"] = value
+		})
+	}
+
+	refused("ready_ms", func(_, load object) { delete(load, "ready_ms") })
+	for _, end := range []string{"", " NaN", " 5", " 1001"} {
+		refused("ready_ms", func(_, load object) {
+			ready := load["ready_ms"].(string)
+			if end == "" {
+				ready = ready[:len(ready)/2]
+			}
+			load["ready_ms"] = ready + end
+		})
+	}
+	refused("share", func(_, load object) { load["share"] = 2 })
+	refused(`"reference"`, func(in, _ object) { in["loads"] = in["loads"].([]any)[1:] })
+	refused(`"reference"`, func(in, _ object) { delete(in, "loads") })
+}
+
 // example has round numbers, so that the results can be checked by hand.
 func example() (*Inputs, Host, Load) {
 	in := &Inputs{}
