@@ -293,12 +293,12 @@ go run ./examples/sbe-decoder -url ws://localhost:8090 -streams btcusdt@trade/bt
 | `<symbol>@trade` | for the trades of an order | `TradesStreamEvent` |
 | `<symbol>@bestBidAsk` | when the best bid or ask changes. A client that is behind gets only the newest prices. | `BestBidAskStreamEvent` |
 | `<symbol>@depth` | the changes of the book every 10 ms, if there are any | `DepthDiffStreamEvent` |
-| `<symbol>@depth20` | the best 20 levels every 50 ms | `DepthSnapshotStreamEvent` |
+| `<symbol>@depth20` | the best 20 levels every 50 ms, also without a change | `DepthSnapshotStreamEvent` |
 
 - **Market data** comes in binary frames with [schema 1:0](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/stream_1_0.xml). Times are in microseconds. All IDs, times, prices and quantities are those of the JSON streams.
 - **Requests and replies**, such as `SUBSCRIBE`, and the `serverShutdown` event are JSON in text frames. The `-ws` limits count the connections of both addresses together.
 - **No API key** is needed. An `X-MBX-APIKEY` header is ignored.
-- **In a quiet market** `@depth20` comes every 100 ms.
+- **The `eventTime` of `@depth20`** is the time of the engine's newest event. In a quiet market, two messages can have the same one.
 
 [`examples/sbe-decoder`](examples/sbe-decoder/main.go) prints the events. Its [`decode.go`](examples/sbe-decoder/decode.go) shows how to read them without generated code. To check the frames of a running gateway against the official schema, record some and give the file to the conformance script. The script downloads the schema files:
 

@@ -111,9 +111,17 @@ type Update struct {
 	BBO             *BBO    // nil if unchanged
 }
 
-// Windows are the lengths of the depth batches. Batches of one length end at
-// the same record on every gateway.
+// Windows are the lengths of the depth batches, the shortest one first. Batches
+// of one length end at the same records on every gateway. Those that are
+// shorter than heartbeatGap also end on time if no record arrives.
 var Windows = []time.Duration{10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, time.Second}
+
+const (
+	heartbeatGap = 100 * time.Millisecond // the engine is never silent for longer
+	// maxDelay is how much later than others an event may arrive and still
+	// be in the batch of its window.
+	maxDelay = 5 * time.Millisecond
+)
 
 // Listener receives every change in order. The calls never overlap. They must
 // not block, keep the slices, or call Sync or a method that changes the State.
@@ -123,7 +131,8 @@ type Listener interface {
 	// client never gets a trade from a query before its stream has it.
 	OnUpdate(*Update)
 	// OnBatchEnd ends the depth batches of this window length: the engine ts
-	// has entered a new window, the log has a hole, or a merge was delivered.
+	// has entered a new window, a short window has ended without an event,
+	// the log has a hole, or a merge was delivered.
 	OnBatchEnd(window time.Duration)
 	// OnTime says that the feed time of the symbol has entered a new second.
 	// It comes after the trades of an action that was open at that moment.

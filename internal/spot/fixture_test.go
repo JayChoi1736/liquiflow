@@ -100,6 +100,15 @@ const (
 // serving returns a gateway with two books that answers.
 func serving(t *testing.T, limits func(*fanout.Options)) *gateway {
 	t.Helper()
+	g := servingWithoutTimer(t, limits)
+	go g.streams.State.Watch(t.Context())
+	return g
+}
+
+// servingWithoutTimer returns a gateway whose windows end only with events, so
+// that a test decides what is in each batch.
+func servingWithoutTimer(t *testing.T, limits func(*fanout.Options)) *gateway {
+	t.Helper()
 	g := newGateway(t, false, limits)
 	g.begin(-time.Millisecond, instruments, btcBook, ethBook)
 	g.event(0, "heartbeat", "")

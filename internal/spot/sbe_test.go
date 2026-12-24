@@ -39,7 +39,7 @@ func (c *client) wantSBE(messages ...sbe.Message) {
 }
 
 func TestSBEPayloads(t *testing.T) {
-	g := serving(t, nil)
+	g := servingWithoutTimer(t, nil)
 	clients := []*client{
 		g.dialSBE("/stream?streams=" + sbeStreamNames),
 		g.dialSBE("/ws/" + strings.ReplaceAll(sbeStreamNames, "@", "%40") + "?timeUnit=MILLISECOND"),
@@ -84,7 +84,7 @@ func TestSBEPayloads(t *testing.T) {
 // Changes are sent every 10 ms. The best levels are sent every 50 ms, also
 // without a change, with the time up to which they are right.
 func TestSBESpeed(t *testing.T) {
-	g := serving(t, nil)
+	g := servingWithoutTimer(t, nil)
 	c := g.dialSBE("/ws/btcusdt@depth/btcusdt@depth20")
 	exp := sbe.Exponents{PriceExponent: -8, QtyExponent: -8}
 	book := func(ms, u, ask int64) sbe.Message {
@@ -115,6 +115,22 @@ func TestSBESpeed(t *testing.T) {
 	c.wantSBE(book(70, 503, 60000))
 	quiet(250)
 	c.wantSBE(book(200, 503, 60000))
+}
+
+// The engine sends nothing for up to 100 ms. The changes and the best levels do
+// not wait for its next event.
+func TestSBEQuietMarket(t *testing.T) {
+	g := serving(t, nil)
+	exp := sbe.Exponents{PriceExponent: -8, QtyExponent: -8}
+	partial, diff := g.dialSBE("/ws/btcusdt@depth20"), g.dialSBE("/ws/btcusdt@depth")
+	for range 3 {
+		partial.wantSBE(sbe.DepthSnapshotStreamEvent{EventTime: sbeSecond, BookUpdateID: 500, Exponents: exp, Symbol: "BTCUSDT",
+			Bids: []sbe.Level{{Price: 65000_00000000, Qty: 30000}, {Price: 64999_00000000, Qty: 10000}},
+			Asks: []sbe.Level{{Price: 65001_00000000, Qty: 20000}}})
+	}
+	g.event(time.Millisecond, "level", `,"sym":"BTC-USD","u":501,"bids":[],"asks":[[6500100,40]]`)
+	diff.wantSBE(sbe.DepthDiffStreamEvent{EventTime: sbeSecond + 1000, FirstBookUpdateID: 501, LastBookUpdateID: 501, Exponents: exp, Symbol: "BTCUSDT",
+		Asks: []sbe.Level{{Price: 65001_00000000, Qty: 40000}}})
 }
 
 func TestSBEControl(t *testing.T) {
