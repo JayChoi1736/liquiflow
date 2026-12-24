@@ -416,13 +416,15 @@ func TestArraysHaveChanges(t *testing.T) {
 	step(24*time.Hour+2*time.Second, "miniTicker BTCUSDT")
 	step(24*time.Hour+5*time.Second, "miniTicker BTCUSDT", "miniTicker ETHUSDT")
 	step(24*time.Hour+time.Minute, "ticker_1d BTCUSDT", "ticker_1d ETHUSDT")
+	g.trade(24*time.Hour+2*time.Minute, "BTC-USD", 6500000, 10, "buy")
+	step(72 * time.Hour) // the trade has come and gone
 }
 
 // An array has a symbol if and only if a number in the stream of the symbol is
 // not what it was a second ago. With few prices and one quantity, many trades
 // leave the 24 hours when an equal one arrives.
 func TestArraysListDifferences(t *testing.T) {
-	g := serving(t, nil)
+	g := serving(t, atOnce)
 	g.streams.MaxMessages = 0
 	names := slices.Clone(arrayNames)
 	for _, name := range arrayNames {

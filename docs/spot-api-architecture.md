@@ -1457,7 +1457,7 @@ The replies to control messages have the documented form. Binance shows the `id`
 | `B` of a kline | `"0"`, because the field has no meaning |
 | A ticker without trades in its window | All prices and quantities are 0, and `F` and `L` are -1 |
 | `@avgPrice` while the price stays the same | One message per second |
-| "Changed" in `!miniTicker@arr` and `!ticker_*@arr` | A trade has entered or left the window of the symbol since the last second in which the gateway knew the window, or else since the gateway began to serve. If no symbol has changed, there is no message. The first `!miniTicker@arr` after a restore can lack a symbol whose only change is a trade that left the 24 hours more than a minute before the restore ended. |
+| "Changed" in `!miniTicker@arr` and `!ticker_*@arr` | A field other than `E`, `O` and `C` differs from the last second in which the gateway knew the numbers of the symbol, or else from the moment in which it began to serve. A trade that leaves the window is a change too, but not for the mini ticker if an equal trade arrives in the same second. If no symbol has changed, there is no message. The gateway can calculate the numbers of an earlier moment for one minute. If a restore takes longer, the first `!miniTicker@arr` after it can lack a symbol whose only change is a trade that has left the 24 hours, and can have one whose trades have been replaced by equal ones. |
 | `Origin` header | Ignored. The data is public, and there are no cookies. |
 
 ### SBE streams
