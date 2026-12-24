@@ -33,6 +33,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/server"
+	"github.com/JayChoi1736/liquiflow/internal/spot"
 )
 
 func main() {
@@ -54,7 +55,9 @@ func main() {
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 		source        = flag.String("source", "", "serve the spot API for this source only: the one that liquiflow-engine --id-file-create has printed, or \"any\" for local trials (empty turns the spot API off)")
 		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")
+		limits        wsConfig
 	)
+	limits.flags(flag.CommandLine)
 	flag.Parse()
 
 	var lvl slog.Level
@@ -82,8 +85,16 @@ func main() {
 		slog.Error("-max-data-age must not be negative")
 		os.Exit(2)
 	}
+	if err := limits.check(); err != nil {
+		slog.Error("bad limits", "err", err)
+		os.Exit(2)
+	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// ctx ends the feed. After a signal, the streams still get data until
+	// their connections are closed.
+	ctx, end := context.WithCancel(context.Background())
+	defer end()
+	stopping, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if *journalEvents < 0 || *journalMB < 0 || *journalMB > int(^uint(0)>>1)/(1<<20) {
@@ -92,7 +103,7 @@ func main() {
 	}
 	h := hub.NewWithJournal(*queue, *journalEvents, *journalMB<<20)
 
-	srv := &server.Server{Hub: h, Fanout: fanout.New(fanout.DefaultOptions())}
+	srv := &server.Server{Hub: h, Fanout: fanout.New(limits.Options)}
 	if *clickhouse != "" {
 		srv.History = &history.ClickHouse{
 			URL:      strings.TrimRight(*clickhouse, "/"),
@@ -121,7 +132,9 @@ func main() {
 	// has proven it.
 	publish, disconnected := h.Publish, h.Reset
 	if *source != "" {
-		state := market.NewState(nil, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge})
+		srv.Streams = &spot.Streams{Registry: srv.Fanout, MaxMessages: limits.maxMessages}
+		state := market.NewState(srv.Streams, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge})
+		srv.Streams.State = state
 		srv.Market = state
 		go state.Watch(ctx)
 		if src != nil {
@@ -166,7 +179,17 @@ func main() {
 	}()
 
 	go func() {
-		<-ctx.Done()
+		<-stopping.Done()
+		stop() // another signal ends the program at once
+		if srv.Streams != nil {
+			delay := drainDelay
+			if limits.drain == 0 {
+				delay = 0
+			}
+			slog.Info("shutting down; another signal ends the gateway at once", "wait", delay, "drain", limits.drain)
+			srv.Streams.Drain(ctx, delay, limits.drain)
+		}
+		end()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)

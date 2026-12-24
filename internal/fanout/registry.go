@@ -70,6 +70,9 @@ type ConnOptions struct {
 	// MaxMessages is the number of messages that the client may send per
 	// second. Text, ping and pong count. 0 means no limit.
 	MaxMessages int
+	// Session is what the caller wants to know about the connection later, for
+	// example in the notice of Drain. Conn.Session returns it.
+	Session any
 }
 
 // Registry holds the streams and the connections of a gateway.
@@ -112,6 +115,9 @@ func New(o Options) *Registry {
 	}
 	return r
 }
+
+// Options returns the limits that the registry was made with.
+func (r *Registry) Options() Options { return r.opts }
 
 // Stream returns the stream with this name and creates it if needed. mode
 // counts only then. Streams are never removed, so the caller checks names from

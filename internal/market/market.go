@@ -121,6 +121,8 @@ type Listener interface {
 	// It comes after the trades of an action that was open at that moment.
 	OnTime(sym *Symbol, ts int64)
 	// OnRemoved closes the streams of a symbol that the engine has dropped.
+	// Symbols already lacks it, and subscriptions must check that after they
+	// have been added.
 	OnRemoved(*Symbol)
 	// OnRestart closes all streams, because nothing proves any more that they
 	// are current. Err already says so, and subscriptions must check it after
