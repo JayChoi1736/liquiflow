@@ -154,7 +154,7 @@ func main() {
 	if *source != "" {
 		srv.Streams = &spot.Streams{Registry: srv.Fanout, MaxMessages: limits.maxMessages}
 		values, state := stats.New(srv.Streams, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
-		srv.Streams.State = state
+		srv.Streams.State, srv.Streams.Stats = state, values
 		srv.Market, srv.Stats = state, values
 		srv.Spot = spot.New(state, values, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted, Memory: limits.RequestMemory})
 		go state.Watch(ctx)

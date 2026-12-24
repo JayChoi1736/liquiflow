@@ -67,6 +67,14 @@ func (s *Stream) Publish(encode func(Variant) *Frame) {
 	}
 }
 
+// HasSubscribers reports whether anybody subscribes to the stream, so that a
+// caller can leave out a value that nobody gets.
+func (s *Stream) HasSubscribers() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.size > 0
+}
+
 // Close closes every connection that subscribes to the stream.
 func (s *Stream) Close(code ws.StatusCode, reason string) {
 	s.mu.Lock()

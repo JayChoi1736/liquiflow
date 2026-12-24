@@ -97,7 +97,7 @@ func newExchange(t *testing.T, kafka bool, gateways int) *exchange {
 	for range gateways {
 		g := &gateway{streams: &spot.Streams{Registry: fanout.New(fanout.DefaultOptions()), MaxMessages: 5}}
 		values, state := stats.New(g.streams, market.Config{Source: market.SourceAny, Kafka: kafka}, nil)
-		g.state, g.streams.State = state, state
+		g.state, g.streams.State, g.streams.Stats = state, state, values
 		mux := http.NewServeMux()
 		g.streams.Handle(mux)
 		mux.Handle(spot.Prefix, spot.New(state, values, spot.Options{}))

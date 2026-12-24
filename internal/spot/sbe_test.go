@@ -146,6 +146,8 @@ func TestSBEControl(t *testing.T) {
 		unknown("btcusdt@bookTicker"),
 		unknown("btcusdt@depth@100ms"),
 		unknown("btcusdt@depth5"),
+		unknown("btcusdt@kline_1m"),
+		unknown("!miniTicker@arr"),
 		unknown("BTCUSDT@trade"),
 		unknown("sbe:btcusdt@trade"),
 		{`{"method":"LIST_SUBSCRIPTIONS","id":1}`, `{"result":[],"id":1}`},

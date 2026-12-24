@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
+	"sort"
 	"testing"
 	"time"
 
@@ -565,6 +567,59 @@ func TestListenerOrder(t *testing.T) {
 	}
 	if want := []string{"02 n0 true", "03 n0 true"}; !slices.Equal(l.closed, want) {
 		t.Errorf("ended bars %q, want %q", l.closed, want)
+	}
+}
+
+// moments calls check with the present view and an earlier moment, at most a
+// minute ago.
+type moments struct {
+	next
+	rng   *rand.Rand
+	past  []Moment
+	check func(v *View, m Moment)
+}
+
+func (n *moments) OnTime(sym *market.Symbol, now int64) {
+	n.past = slices.DeleteFunc(append(n.past, n.g.Now(sym)), func(m Moment) bool { return m.time < now-minute })
+	_ = n.g.View(sym, func(v *View) { n.check(v, n.past[n.rng.IntN(len(n.past))]) })
+}
+
+// DayAt returns what Day returned at the moment, also if the gateway did not
+// have the older trades then.
+func TestDayAt(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5, 1))
+	x := newExchange(ts("2026-11-20T10:00:00"))
+	x.random(rng, 5000)
+	for _, back := range []int{len(x.events), 3000, 200, 20} {
+		right, between := 0, 0
+		l := &moments{next: next{g: &gateway{t: t}}, rng: rng}
+		l.check = func(v *View, m Moment) {
+			if _, err := v.Day(); err != nil {
+				return
+			}
+			n := sort.Search(len(x.trades), func(i int) bool { return x.trades[i].ID > m.last })
+			got, err := v.DayAt(m)
+			if errors.Is(err, market.ErrTrades) && n > 0 && n < len(x.trades) && x.trades[n].Time/second == x.trades[n-1].Time/second {
+				between++
+				return
+			}
+			want := oracle{trades: x.trades[:n]}.bar(floor(m.time-day, second), math.MaxInt64)
+			if err != nil || got != want {
+				t.Fatalf("%d records before the end, at %s: %v\n got %+v\nwant %+v", back, text(m.time), err, got, want)
+			}
+			right++
+		}
+		l.g.Stats, _ = New(l, market.Config{Source: market.SourceAny, Kafka: true}, &clickhouse{trades: x.trades})
+		start := len(x.events) - 1 - back
+		if start >= 0 {
+			l.g.checkpoint(x, start)
+		}
+		l.g.read(x.events[start+1:][:back/2])
+		l.g.restored()
+		l.g.read(x.events[start+1:][back/2:])
+		if right == 0 || between > right {
+			t.Errorf("%d records before the end: %d right, %d between two trades of a second", back, right, between)
+		}
 	}
 }
 
