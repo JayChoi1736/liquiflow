@@ -25,7 +25,9 @@ type form struct {
 
 // forms returns the ways to ask a. The first one is the model for the others.
 // Other tests compare it with literals.
-func forms(a *API) []form {
+func forms(t *testing.T, a *API) []form {
+	a.opts.Registry = instant(nil)
+	g := serveAPI(t, a)
 	rest := func(t *testing.T, path string, params map[string]string, header ...string) any {
 		t.Helper()
 		w := get(a, urlOf(path, params), header...)
@@ -43,6 +45,43 @@ func forms(a *API) []form {
 			t.Helper()
 			return rest(t, path, params, "Accept", typeSBE, "X-MBX-SBE", "3:5")
 		}},
+		{"WebSocket JSON", overWebSocket(g.dial("?timeUnit=MICROSECOND"), parsed)},
+		{"WebSocket SBE", overWebSocket(g.dial(sbeSession), func(t *testing.T, msg string) any { return decodeSBE(t, []byte(msg)) })},
+	}
+}
+
+// overWebSocket asks on the connection of c.
+func overWebSocket(c *client, decode func(t *testing.T, msg string) any) func(*testing.T, string, map[string]string) any {
+	return func(t *testing.T, path string, params map[string]string) any {
+		t.Helper()
+		method, renamed := map[string]string{
+			"trades": "trades.recent", "historicalTrades": "trades.historical", "aggTrades": "trades.aggregate", "ticker/bookTicker": "ticker.book",
+		}[path]
+		if !renamed {
+			method = strings.ReplaceAll(path, "/", ".")
+		}
+		typed := map[string]any{} // numbers, booleans and lists are not strings here
+		for name, value := range params {
+			typed[name] = value
+			if json.Valid([]byte(value)) {
+				typed[name] = json.RawMessage(value)
+			}
+		}
+		msg, err := json.Marshal(map[string]any{"id": "same", "method": method, "params": typed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &client{t, c.conn}
+		c.send(string(msg))
+		_, answer, err := c.next()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, _ := decode(t, string(answer)).(map[string]any)
+		if reply["id"] != "same" || reply["status"] != 200.0 {
+			t.Fatalf("%s: got %v", msg, reply)
+		}
+		return reply["result"]
 	}
 }
 
@@ -199,7 +238,7 @@ func TestSameValues(t *testing.T) {
 		"midnight": newLogAPI(t, nil, midnight...), "a quiet day": newLogAPI(t, nil, quietDay...), "small": newLogAPI(t, nil, small...),
 		"two symbols": newAPI(t, Options{WeightLimit: math.MaxInt32}, twoSymbols...),
 	} {
-		forms := forms(a)
+		forms := forms(t, a)
 		for _, r := range requests {
 			t.Run(fmt.Sprintf("%s/%s %v", name, r.path, r.params), func(t *testing.T) {
 				want := forms[0].ask(t, r.path, r.params)

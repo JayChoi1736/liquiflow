@@ -226,8 +226,8 @@ func set(n int, names ...string) func(*decoder) any {
 	}
 }
 
-// text reads a text behind its length, which has n bytes.
-func text(n int) func(*decoder) any {
+// varText reads a text behind its length, which has n bytes.
+func varText(n int) func(*decoder) any {
 	return func(d *decoder) any {
 		d.Helper()
 		b := d.next(int(d.uint(n)))
@@ -251,10 +251,13 @@ func nested(n int) func(*decoder) any {
 	}
 }
 
-func entries(l layout) func(*decoder) any {
+func entries(l layout) func(*decoder) any { return entriesOf(4, l) }
+
+// entriesOf reads the entries behind their number, which has size bytes.
+func entriesOf(size int, l layout) func(*decoder) any {
 	return func(d *decoder) any {
 		d.Helper()
-		length, n := int(d.uint(2)), d.uint(4)
+		length, n := int(d.uint(2)), d.uint(size)
 		out := []any{}
 		for range n {
 			out = append(out, d.body(l, length))
@@ -315,15 +318,16 @@ func init() {
 	mini := slices.Concat(exponents, prices, alike(price, zero, "lastPrice"), window)
 	last := slices.Concat(priceExp, alike(price, zero, "price"))
 	book := slices.Concat(exponents, best)
-	one := func(block []field) layout { return layout{block, alike(text(1), nil, "symbol")} }
+	one := func(block []field) layout { return layout{block, alike(varText(1), nil, "symbol")} }
 	all := func(block []field) layout { return layout{rest: alike(entries(one(block)), nil, "..")} }
 
 	rateLimit := layout{block: []field{
 		{"rateLimitType", enum("RAW_REQUESTS", "CONNECTIONS", "REQUEST_WEIGHT", "ORDERS"), nil},
 		{"interval", enum("SECOND", "MINUTE", "HOUR", "DAY"), nil}, {"intervalNum", uint8Number, nil}, {"limit", integer, nil},
 	}}
+	usage := layout{block: slices.Concat(rateLimit.block, alike(integer, nil, "count"))}
 	filters := entries(layout{rest: alike(nested(1), nil, "..")})
-	texts := entries(layout{rest: alike(text(1), nil, "..")})
+	texts := entries(layout{rest: alike(varText(1), nil, "..")})
 	symbol := layout{
 		slices.Concat(
 			[]field{{"status", enum("TRADING", "END_OF_DAY", "HALT", "BREAK", "CANCEL_ONLY"), nil}},
@@ -339,11 +343,11 @@ func init() {
 		),
 		slices.Concat(
 			[]field{{"filters", filters, nil}, {"permissionSets", entries(layout{rest: alike(texts, nil, "..")}), nil}},
-			alike(text(1), nil, "symbol", "baseAsset", "quoteAsset"),
+			alike(varText(1), nil, "symbol", "baseAsset", "quoteAsset"),
 		),
 	}
 	sors := func(d *decoder) any {
-		list := entries(layout{rest: []field{{"symbols", texts, nil}, {"baseAsset", text(1), nil}}})(d)
+		list := entries(layout{rest: []field{{"symbols", texts, nil}, {"baseAsset", varText(1), nil}}})(d)
 		if len(list.([]any)) == 0 {
 			return nil
 		}
@@ -358,9 +362,13 @@ func init() {
 			{"avgPriceMins", signed(4), nil},
 		})},
 
+		50: {
+			[]field{{"", flag, nil}, {"status", func(d *decoder) any { return float64(d.uint(2)) }, nil}},
+			[]field{{"rateLimits", entriesOf(2, usage), nil}, {"id", varText(1), nil}, {"result", nested(4), nil}},
+		},
 		100: {
 			[]field{{"code", signed(2), nil}, {"data.serverTime", integer, omitted{}}, {"data.retryAfter", integer, omitted{}}},
-			[]field{{"msg", text(2), nil}, {"data", nested(4), omitted{}}},
+			[]field{{"msg", varText(2), nil}, {"data", nested(4), omitted{}}},
 		},
 		101: {},
 		102: {block: alike(integer, nil, "serverTime")},
