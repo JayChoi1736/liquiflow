@@ -596,17 +596,17 @@ The model has one symbol, bars of one second and no longer windows, and it does 
 | Index | Each stream has its own subscriber list. A message touches only its receivers. |
 | Encoding | One stream has several variants: JSON raw, JSON combined, both again in microseconds, and SBE. Each message is encoded at most once per variant, and only if that variant has a subscriber. |
 | Sharing | The encoder's result is a complete unmasked WebSocket frame, header included. It never changes afterwards, and all receivers queue a pointer to it. |
-| Locks | One mutex per stream guards its list, and one per connection guards its queue. The order is stream, then connection. The registry lock covers the creation of a stream, the set of connections and the draining state. No lock is held during a socket write. |
-| Writes | A connection writes at once if its last write is at least 20 ms old. Otherwise it waits until those 20 ms have passed and sends what is queued with `writev` (`net.Buffers`), at most 64 entries per call. The flag is `-ws-flush-interval`. |
+| Locks | One mutex per stream guards its list. Each connection has one for its subscriptions and one for its queue. The order is subscriptions, stream, queue. The registry lock covers the creation of a stream, the set of connections, the connection limits and the draining state. No lock is held during a socket write. |
+| Writes | A connection writes at once if its last write is at least 20 ms old. Otherwise it waits until those 20 ms have passed or 64 entries are queued. It sends what is queued with `writev` (`net.Buffers`), at most 64 entries per call. The flag is `-ws-flush-interval`. |
 | Queue | It starts empty and grows on demand to 1,024 entries of 16 bytes. Entries that are being written count as well. |
 | Age limit | A frame that the kernel has not accepted completely 5 seconds after its publication closes the connection with 1013 `slow consumer`. The writer sets the write deadline from the oldest frame it holds. The flag is `-ws-max-queue-age`. |
-| Bytes for one client | Replies, and client messages above 512 bytes, count against one limit for the whole gateway, `-request-memory`. A request that finds no room gets 503. A connection that sends a long message is not read until there is room. |
-| Slow client, ordered streams | On overflow of the queue or at the age limit, the connection closes with 1013. |
-| Slow client, latest-value streams | When the current socket write has been blocked for longer than the flush interval, a new frame replaces the unsent one of its stream in the same queue position. A client that keeps up gets every frame. A client that reads slowly stays connected. One that accepts nothing for 5 seconds is closed by the age limit. |
-| Close and removal | A publisher that finds a full queue only marks the connection as closed and wakes its writer. The connection's own goroutine then leaves its streams, without holding its queue lock. `Subscribe` checks the mark again under the stream lock. `Accept` checks the draining state under the registry lock. After the close frame, the gateway waits at most 1 second for the client and then resets the connection (`SO_LINGER` 0). Otherwise the kernel would keep the unsent data of a dead client after the close. A connection counts against `-ws-max-connections` until then. |
+| Bytes for one client | Replies and pongs, and client messages above 512 bytes, count against one limit for the whole gateway, `-request-memory`. A request that finds no room gets 503. A connection that sends a long message is not read until there is room. Then the client has one minute to complete the message. While the connection waits for room, its pongs are not read either, so it closes with 1008 after more than a minute without room. |
+| Slow client, ordered streams | On overflow of the queue or at the age limit, the connection closes with 1013. The unsent frames are dropped, and a frame that was cut off is completed before the close frame. The client gets an unbroken beginning and then the code. |
+| Slow client, latest-value streams | When the current socket write has been blocked for longer than the flush interval, or the queue is full, a new frame replaces the unsent ones of its stream, in the queue position of the oldest. A full queue without a frame of that stream closes the connection as above. A client that keeps up gets every frame. A client that reads slowly stays connected. One that accepts nothing for 5 seconds is closed by the age limit. |
+| Close and removal | A publisher that finds a full queue only marks the connection as ended and wakes its writer. The writer then leaves the streams, without holding the lock of its queue. After that, `Subscribe` finds a mark under the lock of the subscriptions and returns an error. `Accept` checks the draining state under the registry lock. A connection has 1 second from the start of its end to take what is queued, to take the close frame and to answer it. Then the gateway closes the socket. It resets the connection (`SO_LINGER` 0) unless both sides have sent a close frame. Otherwise the kernel would keep the unsent data of a dead client after the close. A connection counts against `-ws-max-connections` until then. |
 | Compression | Off. The server does not negotiate `permessage-deflate`. |
 | Per connection | Two goroutines, reader and writer. The read buffer has 512 bytes and grows only for a longer request. There is no write buffer. `SO_SNDBUF` is 64 KiB and `SO_RCVBUF` is 8 KiB. |
-| Ping and pong | The writer sends a ping frame through the same queue. The reader accepts only a pong with the payload of a sent ping, because Binance does not count unsolicited pongs. Neither goroutine waits for the other. |
+| Ping and pong | The writer sends a ping frame through the same queue, unless that is full. The reader accepts only a pong with the payload of a sent ping, because Binance does not count unsolicited pongs. A pong also answers the pings before it. Neither goroutine waits for the other. |
 
 The mode of each stream follows from its content. A message that contains the complete current value may be replaced. A message that later messages build on may not.
 
@@ -617,8 +617,8 @@ The mode of each stream follows from its content. A message that contains the co
 
 **Why.**
 
-- *Batching.* A write of one 170-byte frame took 1.9 µs and a write of eleven took 2.3 µs. The number of writes decides the cost, not the number of messages. At the reference load, 20 ms cuts 110.6 messages per second to 42.8 writes and adds 7.6 ms on average.
-- *One walk.* Queueing one shared frame for 10,000 in-memory receivers took 0.12 ms on one goroutine. Subscribing to the same stream waits about that long, plus the time to encode.
+- *Batching.* A complete write of one 170-byte frame took 6.2 µs and a write of eleven took 8.7 µs. The number of writes decides the cost, not the number of messages. At the reference load, 20 ms cuts 110.6 messages per second to 42.8 writes and adds 7.6 ms on average.
+- *One walk.* Queueing one shared frame for 10,000 in-memory receivers took 0.54 ms on one goroutine. Subscribing to the same stream waits about that long, plus the time to encode.
 - *Encoding inside `Publish`.* The registry calls the encoder under the stream lock. A client that subscribes with a new variant therefore cannot fall between the check "does anybody want this variant" and the delivery.
 - *A slow client stays cheap.* Payload bytes are shared. A full queue holds 1,024 entries of 16 bytes. The entries alone would not limit the bytes, because one slow client can hold old frames that everybody else has sent. The age limit does: no frame is held longer than 5 seconds, which is about 5 MB for all streams together ([section 8](#memory)).
 
@@ -626,7 +626,7 @@ The mode of each stream follows from its content. A message that contains the co
 
 **Rejected.**
 
-- *One system call per message.* It needs 2.3 times the CPU ([section 8](#8-capacity-model)).
+- *One system call per message.* It needs about twice the CPU ([section 8](#8-capacity-model)).
 - *One global 20 ms tick for all connections.* All 10,000 writes would start together, and a message in a quiet market would wait for no reason.
 - *`coder/websocket` for the new endpoints.* It writes a header and flushes for each message and accepts no prepared frame.
 - *`gorilla/websocket` with `PreparedMessage`.* It shares the frame but still makes one write per message.
@@ -745,7 +745,7 @@ A 24-hour volume that is too low looks correct, so an error is better.
 | Flag | Default | When exceeded |
 |---|---|---|
 | `-ws-max-streams` | 1,024 per connection | Error reply to `SUBSCRIBE`, HTTP 400 for a URL |
-| `-ws-max-messages` | 5 per second, counting ping, pong and text frames | Close 1008. It does not apply to `/ws-api/v3`, which uses request weight. |
+| `-ws-max-messages` | 5 per second, counting ping, pong and text messages. The fragments of a message count only if they are empty. | Close 1008. It does not apply to `/ws-api/v3`, which uses request weight. |
 | `-ws-connect-limit` | 300 attempts per IP in 5 minutes, all WebSocket paths together | HTTP 429 with `Retry-After` |
 | `-rest-weight-limit` | 6,000 per IP and minute, REST and WebSocket API together. Opening a WebSocket API connection costs 2. | HTTP 429 with `Retry-After` and code -1003 |
 | `-ws-max-lifetime` | 24 hours | Close 1001 |
@@ -756,7 +756,7 @@ A 24-hour volume that is too low looks correct, so an error is better.
 | `-request-memory` | 256 MiB for all clients together (not from Binance) | Status 503 |
 | `-trusted-proxies` | none (not from Binance) | The peer address is the client IP. |
 
-A client message is limited to 64 KiB, which is enough for 1,024 stream names. A longer one closes the connection with 1009. The weights of the endpoints are in the [tables below](#rest).
+A client message is limited to 64 KiB, which is enough for 1,024 stream names. A longer one closes the connection with 1009. The minute to complete a message above 512 bytes ([section 3](#3-fan-out)) is a constant as well. The weights of the endpoints are in the [tables below](#rest).
 
 `-trusted-proxies` lists the networks whose `X-Forwarded-For` header is believed. Behind a load balancer it is required. Without it all clients share one IP and the 301st connection in 5 minutes is refused. An IPv6 client is counted by its /64 network.
 
@@ -801,7 +801,8 @@ The flag `-drain` sets the 30 seconds. The process manager must allow 40 seconds
 | Code | Meaning | Client action |
 |---|---|---|
 | 1001 | Planned stop or 24-hour limit | Reconnect and take a new snapshot |
-| 1008 | Too many messages, or no pong | Correct the client, reconnect and take a new snapshot |
+| 1002, 1003, 1007 | The client broke the WebSocket protocol, sent a binary message or sent text that is not UTF-8 | Correct the client, reconnect and take a new snapshot |
+| 1008 | Too many messages, no pong, or a message that was not completed in time | Correct the client, reconnect and take a new snapshot |
 | 1009 | Message too long | Correct the client, reconnect and take a new snapshot |
 | 1012 | The gateway's state restarted or is stale, or nothing proves that it is current | Reconnect and take a new snapshot |
 | 1013 | The client was too slow | Reconnect and take a new snapshot |
@@ -812,7 +813,7 @@ A client that does not read may see a broken connection instead of the code. It 
 
 ## 8. Capacity model
 
-**Decision.** One gateway for 10,000 clients is sized at 8 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. The calculation gives 3.72 GiB with every memory budget full, and 126 ms from an event to the socket of a healthy connection. The targets are 4 GiB and a p99 of 250 ms. The host must also allow this much TCP memory ([Memory](#memory)). A core means one core of the measured machine.
+**Decision.** One gateway for 10,000 clients is sized at 12 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. The calculation gives 3.72 GiB with every memory budget full, and 136 ms from an event to the socket of a healthy connection. The targets are 4 GiB and a p99 of 250 ms. The host must also allow this much TCP memory ([Memory](#memory)). A core means one core of the measured machine.
 
 **What the result is.** It is an estimate with conditions, not a measurement and not a bound for every client. Nobody has run 10,000 clients.
 
@@ -841,15 +842,24 @@ Seeds 2, 3 and 7 gave 107 to 109 messages per second. A run of 5,000,000 actions
 
 ### Unit costs
 
-These are short runs in one process on an Apple M1 Max with Go 1.26.0, at a load average of about 6. Each pass reports the fastest of 20 to 50 runs, and each time in the table is the higher of two passes. The memory values come from one pass. The two passes for `writev` gave 2.09 and 2.49 µs, so differences below 0.4 µs are noise.
+The benchmarks of `internal/fanout` measure these values with real connections, except for t_push, which has receivers without a socket.
+
+```sh
+go test ./internal/fanout -run '^$' -bench Publish -benchtime 3000x -count 12
+go test ./internal/fanout -run '^$' -bench Deliver -benchtime 100x -count 12
+go test ./internal/fanout -run '^$' -bench Idle -benchtime 2x -count 5
+```
+
+They ran twice, each time in one process, on an Apple M1 Max with Go 1.26.0, while other work kept the machine at a load average between 28 and 113. The times are the fastest of all 24 runs, and the memory values are the higher of two medians. For t_write, each run reports the fastest of its 100 rounds. Only rounds in which every connection waited for its flush interval count, because a write without this wait costs less.
+
+The times depend on the other work on the machine. The median run gave 9.34 µs for t_write and 110 ns for t_push, and the slowest run gave 11.0 µs for t_write. The safety factor below allows 22.7 µs. If you apply the same factor to the medians, the delay is 158 ms and the CPU use is 12.0 cores. The delay target then still holds, but the 12 cores have no reserve. A message needs 5 memory allocations for each variant, for all receivers together.
 
 | Symbol | Meaning | Value |
 |---|---|---|
-| t_push | queue one shared frame for one receiver | 12 ns |
-| t_flush | wake a writer and empty its queue, including the queueing | 2.17 µs |
-| t_write | one `writev` of 3 frames of 170 bytes on loopback | 2.49 µs |
-| h | heap of an idle connection, 50 connections, without stream entries and limits | 2,823 bytes |
-| s | stack of an idle connection (2 goroutines) | 5,898 bytes |
+| t_push | queue one shared frame for one of 10,000 receivers | 54 ns |
+| t_write | CPU time of one complete write of 3 frames of 170 bytes on loopback: queue the frames, wake the writer, wait for the flush interval, `writev` | 7.58 µs |
+| h | heap of an idle connection after a write of 64 frames, with 3 streams and with 1,024 streams | 6,719 and 51,055 bytes |
+| s | stack of an idle connection (2 goroutines) | 7,356 bytes |
 
 ### Formulas
 
@@ -863,8 +873,8 @@ These are short runs in one process on an Apple M1 Max with Go 1.26.0, at a load
 | Writes per client and second | W = 1 / (f + e^(-g·f) / g) |
 | Messages per second | C · m |
 | Bandwidth | C · (p + m · header + W · 66), with 2 or 4 header bytes per frame and 66 bytes of Ethernet, IP and TCP headers per write |
-| CPU cores | S · C · W · (t_flush + t_write) |
-| Time of one round (one message to all clients) | T = C · t_push + C · (t_flush + t_write) / N' |
+| CPU cores | S · C · W · t_write |
+| Time of one round (one message to all clients) | T = C · t_push + C · t_write / N' |
 | Fan-out delay of a healthy connection | D = A + max(f, S · T) + 2 · S · T + R |
 | Live Go memory | L = B + C · (heap + stack + queue) |
 | Kernel memory | K = C · (send buffer + receive buffer + socket structures) |
@@ -879,19 +889,19 @@ Each connection has at most one entry in the run queue. A message waits until it
 | Part | Calculation | Result |
 |---|---|---|
 | Apply, encode and walk the lists (A) | budget | 5 ms |
-| Wait for the flush interval or the round | max(20, 3 × 7.9) | 23.7 ms |
-| Two rounds | 2 × 3 × 7.9 | 47.3 ms |
+| Wait for the flush interval or the round | max(20, 3 × 8.97) | 26.9 ms |
+| Two rounds | 2 × 3 × 8.97 | 53.8 ms |
 | Timers, scheduler and collector pauses (R) | budget | 50 ms |
-| **Fan-out delay of a healthy connection** | | **126 ms**, target 250 ms |
+| **Fan-out delay of a healthy connection** | | **136 ms**, target 250 ms |
 
-One round takes T = 0.12 ms + 10,000 × 4.66 µs / 6 = 7.9 ms. The 124 ms that are left can absorb a larger R, or unit costs of 8.2 times the measured values instead of 3.
+One round takes T = 0.54 ms + 10,000 × 7.58 µs / 9 = 8.97 ms. The 114 ms that are left can absorb a larger R, or unit costs of 7.2 times the measured values instead of 3.
 
 #### Connections that are not healthy
 
 A write waits only when the socket's send buffer is full. The buffer holds between 1.3 seconds (busiest second, combined payload, 1,300 bytes of kernel overhead per write) and 6.9 seconds (average, raw payload, no overhead) of the reference streams. This range is an estimate. A connection is therefore healthy as long as the client has acknowledged everything that was sent more than about 1.3 seconds ago. A client that reads more slowly than the streams run is not healthy, even if it acknowledges all the time.
 
 - A write that waits 500 ms is possible on a connection that is not healthy, and the gateway does not close it yet. Its messages reach the socket up to 5 seconds late, and the client later still. After 5 seconds the age limit of [section 3](#3-fan-out) closes the connection.
-- The value of 126 ms is therefore no p99 over all deliveries. The p99 over all deliveries stays within 250 ms only while fewer than 1% of them go to connections that are not healthy. For the reference load this means fewer than 100 of the 10,000 clients.
+- The value of 136 ms is therefore no p99 over all deliveries. The p99 over all deliveries stays within 250 ms only while fewer than 1% of them go to connections that are not healthy. For the reference load this means fewer than 100 of the 10,000 clients.
 - `/metrics` counts the connections whose current write waits and shows the delay as a histogram, so that an operator can check this condition.
 
 ### Memory
@@ -905,8 +915,8 @@ The code enforces the limit in each line, except where "budget" or "test" is wri
 | Kafka client | fetch size | budget 64 MiB |
 | Bars, books, recent trades, `/v1` journal | fixed sizes | budget 72 MiB |
 | **B, common part** | | **456 MiB** |
-| Heap per connection with subscriptions and limits, and one write of 64 entries | A test of the `fanout` work item fails above 64 KiB. The design budget is 16 KiB. | test 64 KiB |
-| Stacks per connection | 5.9 KB measured when idle | budget 16 KiB |
+| Heap per connection with subscriptions and limits, and one write of 64 entries | `TestIdleConnectionHeap` fails above 64 KiB, also with 1,024 streams. The design budget is 16 KiB, for a few streams. | test 64 KiB |
+| Stacks per connection | 7.4 KB measured when idle | budget 16 KiB |
 | Queue per connection | 1,024 entries of 16 bytes | 16 KiB |
 | **L, live Go memory** | 456 MiB + 10,000 × 96 KiB | **1.36 GiB** |
 | Go process | `GOMEMLIMIT=2304MiB`, 1.65 times L | 2.25 GiB |
@@ -931,39 +941,40 @@ The replay of the recorded messages gave W = 42.8. The formula gives 42.0.
 | Messages | 10,000 × 110.6 | 1.11 million per second |
 | Bandwidth, raw | 10,000 × (18,630 + 325 + 2,825) | 218 MB/s, 1.74 Gbit/s |
 | Bandwidth, combined | 10,000 × (22,870 + 442 + 2,825) | 261 MB/s, 2.09 Gbit/s |
-| CPU | 3 × 10,000 × 42.8 × 4.66 µs | 6.0 of 8 cores |
-| CPU, busiest second (W ≤ 50) | 3 × 10,000 × 50 × 4.66 µs | 7.0 of 8 cores |
-| CPU while the collector marks | 6.0 + 2 | 8 of 8 cores |
+| CPU | 3 × 10,000 × 42.8 × 7.58 µs | 9.7 of 12 cores |
+| CPU, busiest second (W ≤ 50) | 3 × 10,000 × 50 × 7.58 µs | 11.4 of 12 cores |
+| CPU while the collector marks | 9.7 + 3 | 12.7, more than the 12 cores |
 
-While the collector marks, and above all in the busiest second, the cores are saturated. A round then takes 23.7 ms, which is longer than the flush interval, and each write carries more frames. The delay above already assumes this. The CPU numbers leave out the feed, encoding, statistics, readers and pings, which do not grow with the number of messages times the number of clients.
+While the collector marks, the cores are saturated. A round then takes 26.9 ms, which is longer than the flush interval, and each write carries more frames. The delay above already assumes this. The CPU numbers leave out the feed, encoding, statistics, readers and pings, which do not grow with the number of messages times the number of clients.
 
 The choice of the flush interval follows from the same numbers.
 
 | Flush interval | Writes per client and second | Average added delay | Cores with S = 3 |
 |---|---|---|---|
-| none, one write per message (1.90 µs for a single frame) | 110.6 | 0 ms | 13.5 |
-| 0 ms, only what is ready together | 67.6 | 0 ms | 9.5 |
-| 10 ms | 58.4 | 2.3 ms | 8.2 |
-| **20 ms** | **42.8** | **7.6 ms** | **6.0** |
-| 50 ms | 19.9 | 23.6 ms | 2.8 |
+| none, one write per message (6.16 µs for a single frame) | 110.6 | 0 ms | 20.4 |
+| 0 ms, only what is ready together | 67.6 | 0 ms | 15.4 |
+| 10 ms | 58.4 | 2.3 ms | 13.3 |
+| **20 ms** | **42.8** | **7.6 ms** | **9.7** |
+| 50 ms | 19.9 | 23.6 ms | 4.5 |
+
+The first two rows are a little too high, because these writes would not need a timer.
 
 ### Sensitivity
 
 - *Event rate.* W cannot pass 1/f = 50, so five times the events cost about one sixth more writes. Bandwidth grows in proportion, to 7.8 Gbit/s raw and 9.6 Gbit/s combined. The network is the first limit.
-- *Unit costs.* With four times the measured values the 8 cores are full and D is 150 ms. D reaches 250 ms at 8.2 times. Each write then carries more frames. Connections are not lost.
+- *Unit costs.* With 3.7 times the measured values the 12 cores are full and D is 154 ms. D reaches 250 ms at 7.2 times. Each write then carries more frames. Connections are not lost.
 - *Several hot symbols.* Clients that split over symbols cause shorter rounds. Clients that subscribe to three symbols triple p.
 
 ### Not measured yet
 
 | Input | Used here | Measured by |
 |---|---|---|
-| Heap of a real connection with subscriptions and limits | budget 16 KiB, test limit 64 KiB | `fanout` |
 | Write cost on Linux with a real network interface | loopback on macOS × 3 | a later test on separate machines |
 | Time to apply and encode (A), about 700 encodings per second and variant, 3,500 if all variants are in use. Only the encoding of SBE events is [measured](#sbe-streams). | budget 5 ms | `streams-1` |
 | Timers, scheduler and collector pauses (R) | budget 50 ms | `capacity` for one process, a later test under load |
 | Sizes of kline, ticker and partial depth frames in JSON | assumed, only for the budget of shared frames | `streams-2` |
 | Stack of a busy connection | budget 16 KiB | `capacity` |
-| Even use of all cores, order of goroutines, t_push and t_flush on Linux | N' cores in full, one round in reserve, measured values × 3 | a later test on separate machines |
+| Even use of all cores, order of goroutines, t_push and t_write on Linux | N' cores in full, one round in reserve, measured values × 3 | a later test on separate machines |
 | CPU for feed, encoding, statistics, readers and pings | left out of the CPU numbers | `capacity` |
 | Kernel memory of a socket, and how it counts small segments | 4 KiB, 1.3 to 6.9 seconds | a later test on separate machines |
 | Share of clients that are not healthy | condition, below 1% | operation |
@@ -971,7 +982,7 @@ The choice of the flush interval follows from the same numbers.
 
 `cmd/lfcapacity` will replace those assumptions that a single process can measure with values from the finished code.
 
-**Rejected.** A load test was ruled out for now, because this machine cannot carry it. A flush interval of 50 ms halves the CPU again but adds 16 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system. A shorter age limit, such as 250 ms, would bound the delay of every delivered message, but it would disconnect clients on a mobile network for each short pause.
+**Rejected.** A load test was ruled out for now, because this machine cannot carry it. With 8 cores the delay would be 174 ms, but the average load would already need 9.7 cores. A flush interval of 50 ms halves the CPU again but adds 16 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system. A shorter age limit, such as 250 ms, would bound the delay of every delivered message, but it would disconnect clients on a mobile network for each short pause.
 
 ## Packages
 
@@ -1138,7 +1149,13 @@ func (s *State) AddHistory(sym *Symbol, last int64, older []Trade, next int64) b
 ```go
 package fanout
 
-type Mode int
+// Options are the limits of sections 3 and 6. DefaultOptions returns their
+// defaults, without RequestMemory.
+type Options struct{ /* ... */ }
+
+func New(o Options) *Registry
+
+type Mode uint8
 
 const (
 	Ordered Mode = iota // every frame, or the connection closes with 1013
@@ -1162,40 +1179,57 @@ func (r *Registry) Stream(name string, mode Mode) *Stream
 func (s *Stream) Publish(encode func(Variant) *Frame)
 
 // Close closes every connection that subscribes to the stream.
-func (s *Stream) Close(code int, reason string)
+func (s *Stream) Close(code ws.StatusCode, reason string)
 
 type ConnOptions struct {
-	OnText      func(*Conn, []byte) // on the reader goroutine
+	OnText      func(*Conn, []byte) // on the reader goroutine, must not keep the bytes
 	MaxMessages int                 // per second, 0 for /ws-api/v3
 }
 
 // Accept checks the connection limits, upgrades the request and starts the
-// two goroutines of the connection.
+// two goroutines of the connection. After an error it has answered the request.
 func (r *Registry) Accept(w http.ResponseWriter, req *http.Request, o ConnOptions) (*Conn, error)
 
 // Subscribe takes effect before it returns: every later Publish reaches c.
 // For a stream that c already has, it changes the variant.
 func (c *Conn) Subscribe(v Variant, streams ...*Stream) error
 
-// Unsubscribe also removes an unsent Latest frame.
+// Unsubscribe also removes the unsent Latest frames.
 func (c *Conn) Unsubscribe(streams ...*Stream)
+
+func (c *Conn) Streams() []*Stream
 
 // Send queues a reply, ordered. Its bytes count against the request memory until
 // the kernel has them.
 func (c *Conn) Send(f *Frame) error
 
-func (r *Registry) CloseAll(code int, reason string)
+// Close sends what is queued and then a close frame.
+func (c *Conn) Close(code ws.StatusCode, reason string)
+
+func (r *Registry) CloseAll(code ws.StatusCode, reason string)
+
+// StopAccepting refuses new connections with 503 from now on.
+func (r *Registry) StopAccepting()
 
 // Drain sends each connection its own form of serverShutdown and closes them
-// evenly over the window.
+// evenly over the window. Without a notice it only closes them.
 func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration)
+
+func (r *Registry) Metrics() []metrics.Metric
+
+// ClientIP returns the address that the limits for each client count. REST uses
+// it too.
+func ClientIP(req *http.Request, trusted []netip.Prefix) netip.Addr
 ```
 
 ```go
 package budget
 
-// Bytes is the counter behind -request-memory. cmd/liquiflow creates one and
-// gives it to fanout and spot. The first work item that needs it adds it.
+// Bytes is the counter behind -request-memory. cmd/liquiflow creates one with New
+// and gives it to fanout and spot. 0 and a nil *Bytes mean no limit.
+func New(limit int64) *Bytes
+
+// The caller calls release exactly once.
 func (b *Bytes) Reserve(n int) (release func(), ok bool)
 ```
 
@@ -1231,7 +1265,7 @@ These conventions apply to all work items.
 | `market` | `internal/market`, the flag `-source`, the check of the only Kafka broker in the gateway with its cases a to m, refusal at once, `/readyz`, the cases of section 2 as tests | `engine` |
 | `rest-1` | exchange information, depth, recent trades, price and book tickers, request weight | `market` |
 | `stats` | `internal/stats`, ClickHouse schema with `prev` and `source`, chain check, migration, restore of trades and bars. Until it is merged, a gateway answers as without ClickHouse. | `market` |
-| `streams-1` | control messages, trade, book ticker and depth streams | `market`, `fanout` |
+| `streams-1` | control messages, trade, book ticker and depth streams, the flags of [section 6](#6-limits) for WebSocket connections, `-request-memory`, `-ws-flush-interval` and `-drain` | `market`, `fanout` |
 | `rest-2` | historical and aggregate trades, klines, statistics | `rest-1`, `stats` |
 | `streams-2` | kline, ticker and average price streams | `streams-1`, `stats` |
 | `streams-sbe` | SBE listener | `streams-1`, `sbe` |

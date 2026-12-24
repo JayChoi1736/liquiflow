@@ -199,7 +199,7 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 
 ### Metrics
 
-`GET /metrics` on the gateway (its `-addr`) and on `lfbridge` (only with `-metrics-addr`) returns Prometheus text format 0.0.4. Every sample is unlabelled, so each process exports a fixed number of series. Values are read when scraped and live only in memory: they reset when the process restarts. `/healthz` is unchanged.
+`GET /metrics` on the gateway (its `-addr`) and on `lfbridge` (only with `-metrics-addr`) returns Prometheus text format 0.0.4. Labels have a fixed set of values, so each process exports a fixed number of series. Values are read when scraped and live only in memory: they reset when the process restarts. `/healthz` is unchanged.
 
 | Metric | Process | Type | Unit | Meaning |
 |---|---|---|---|---|
@@ -209,6 +209,15 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `liquiflow_archive_replay_slots_available` | gateway | gauge | slots | Free slots. `in_use + available` is always 32, the per-gateway limit. Both come from one read, so a scrape never shows another sum. |
 | `liquiflow_archive_replay_slot_rejections_total` | gateway | counter | requests | Replays answered **503** because all 32 slots were in use. |
 | `liquiflow_kafka_consumer_lag_records` | gateway, `-kafka` only | gauge | records | Events-partition high watermark minus the next offset the gateway will read, both from the latest fetch; never negative. Absent until the first fetch reports a watermark. It counts records whether or not the gateway is synced; while the log is idle it keeps the last value (0 once caught up). |
+| `liquiflow_ws_connections` | gateway | gauge | connections | Open WebSocket connections of the spot API. The clients of `/v1/ws` are not included. The spot API has no endpoints yet, so all `liquiflow_ws_*` values stay 0. |
+| `liquiflow_ws_blocked_connections` | gateway | gauge | connections | Connections whose current write has waited for the client for more than 20 ms (the flush interval). |
+| `liquiflow_ws_streams` | gateway | gauge | streams | Streams with at least one subscriber. |
+| `liquiflow_ws_subscriptions` | gateway | gauge | subscriptions | Subscriptions of all connections together. |
+| `liquiflow_ws_sent_messages_total` | gateway | counter | messages | Messages that the kernel has accepted, including replies, pings and pongs. |
+| `liquiflow_ws_sent_bytes_total` | gateway | counter | bytes | Bytes that the kernel has accepted, including WebSocket headers. |
+| `liquiflow_ws_replaced_messages_total` | gateway | counter | messages | Messages of latest-value streams that a newer one replaced because the client was behind. |
+| `liquiflow_ws_slow_disconnects_total` | gateway | counter | connections | Connections closed with code 1013. The label `reason` is `queue_full` (1,024 messages were waiting) or `queue_age` (a message waited for 5 seconds). |
+| `liquiflow_ws_send_delay_seconds` | gateway | histogram | seconds | Time from the publication of a message until the kernel has accepted it. All messages of one write count with the time of the oldest. |
 | `lfbridge_kafka_produce_pending_records` | `lfbridge` | gauge | records | Engine events handed to the Kafka producer that Kafka has neither acknowledged nor failed (checkpoint records excluded). It rises while Kafka is slow or unreachable; the producer buffer limit caps it, after which the engine connection backs up. |
 
 Lag is counted in records, not seconds: record timestamps are producer time, so an idle market would look like growing lag.
@@ -362,7 +371,8 @@ engine/            C++ engine: books, simulator, encoding, socket publisher
 cmd/liquiflow/     gateway
 cmd/lfbench/       throughput/latency probe for the event stream
 cmd/lfbridge/      engine events -> Kafka event log, checkpoints
-internal/          feed (ingest, reconnect), hub (fan-out), server (HTTP),
+internal/          feed (ingest, reconnect), hub (/v1 fan-out), server (HTTP),
+                   fanout (WebSocket connections of the spot API), budget,
                    bridge (Kafka producer), kafkalog (log reader, checkpoints,
                    archive replay), history (ClickHouse queries)
 deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)

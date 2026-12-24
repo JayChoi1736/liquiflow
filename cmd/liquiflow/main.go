@@ -26,6 +26,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/history"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
@@ -80,7 +81,7 @@ func main() {
 	}
 	h := hub.NewWithJournal(*queue, *journalEvents, *journalMB<<20)
 
-	srv := &server.Server{Hub: h}
+	srv := &server.Server{Hub: h, Fanout: fanout.New(fanout.DefaultOptions())}
 	if *clickhouse != "" {
 		srv.History = &history.ClickHouse{
 			URL:      strings.TrimRight(*clickhouse, "/"),

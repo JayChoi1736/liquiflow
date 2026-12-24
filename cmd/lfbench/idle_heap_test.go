@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"compress/flate"
 	"context"
 	"fmt"
 	"io"
@@ -27,6 +28,12 @@ import (
 const idleClientProcessEnv = "LIQUIFLOW_IDLE_WS_CLIENT"
 
 const gatewayQueue = 8192 // the -queue default in cmd/liquiflow
+
+// depthLine is over the 128 bytes from which the gateway compresses, so a
+// compressed connection gets its compressor from the snapshot.
+const depthLine = `{"seq":2,"ts":2,"type":"depth","sym":"BTC-USD",` +
+	`"bids":[[6499,10,1],[6498,20,2],[6497,30,3],[6496,40,4],[6495,50,5],[6494,60,6],[6493,70,7],[6492,80,8],[6491,90,9],[6490,100,10]],` +
+	`"asks":[[6501,10,1],[6502,20,2],[6503,30,3],[6504,40,4],[6505,50,5],[6506,60,6],[6507,70,7],[6508,80,8],[6509,90,9],[6510,100,10]]}`
 
 func TestMain(m *testing.M) {
 	if os.Getenv(idleClientProcessEnv) != "" {
@@ -107,13 +114,9 @@ type idleGateway struct {
 func startIdleGateway(tb testing.TB) *idleGateway {
 	tb.Helper()
 	g := &idleGateway{hub: hub.New(gatewayQueue)}
-	// The depth event is over the 128 bytes from which the gateway compresses,
-	// so a compressed connection gets its compressor from the snapshot.
 	for _, line := range []string{
 		`{"seq":1,"ts":1,"type":"hello","symbols":["BTC-USD"]}`,
-		`{"seq":2,"ts":2,"type":"depth","sym":"BTC-USD",` +
-			`"bids":[[6499,10,1],[6498,20,2],[6497,30,3],[6496,40,4],[6495,50,5],[6494,60,6],[6493,70,7],[6492,80,8],[6491,90,9],[6490,100,10]],` +
-			`"asks":[[6501,10,1],[6502,20,2],[6503,30,3],[6504,40,4],[6505,50,5],[6506,60,6],[6507,70,7],[6508,80,8],[6509,90,9],[6510,100,10]]}`,
+		depthLine,
 		`{"seq":3,"ts":3,"type":"bbo","sym":"BTC-USD","bid":{"px":6499,"qty":10,"n":1},"ask":{"px":6501,"qty":10,"n":1}}`,
 	} {
 		ev, err := feed.Parse([]byte(line))
@@ -153,6 +156,33 @@ func liveHeap() int64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return int64(m.HeapAlloc)
+}
+
+// compressorHeap returns the heap of one compressor like the one that
+// coder/websocket keeps for a compressed connection. It depends on the Go
+// version: Go 1.27 replaced compress/flate, and its compressor is a third
+// smaller than that of Go 1.26.
+func compressorHeap(tb testing.TB) float64 {
+	tb.Helper()
+	writers := make([]*flate.Writer, 10)
+	before := liveHeap()
+	for i := range writers {
+		w, err := flate.NewWriter(io.Discard, flate.BestSpeed)
+		if err != nil {
+			tb.Fatal(err)
+		}
+		// Go 1.27 allocates a part of the compressor at the first write.
+		if _, err := w.Write([]byte(depthLine)); err != nil {
+			tb.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			tb.Fatal(err)
+		}
+		writers[i] = w
+	}
+	after := liveHeap()
+	runtime.KeepAlive(writers)
+	return float64(after-before) / float64(len(writers))
 }
 
 func measureIdleHeap(tb testing.TB, conns int, compressed bool) idleHeap {
@@ -228,11 +258,14 @@ func TestIdleHeapMeasurement(t *testing.T) {
 	const queueBytes = gatewayQueue * int(unsafe.Sizeof([]byte(nil)))
 	off := measureIdleHeap(t, conns, false).perConn(conns)
 	on := measureIdleHeap(t, conns, true).perConn(conns)
-	t.Logf("heap per idle connection: %.0f B uncompressed, %.0f B compressed", off, on)
+	compressor := compressorHeap(t)
+	t.Logf("heap per idle connection: %.0f B uncompressed, %.0f B compressed; one compressor: %.0f B with %s", off, on, compressor, runtime.Version())
 	if off < float64(queueBytes) {
 		t.Errorf("uncompressed connection costs %.0f B, less than its %d B queue", off, queueBytes)
 	}
-	if on-off < 1<<20 {
-		t.Errorf("compression adds %.0f B per connection, want at least 1 MiB", on-off)
+	// A fixed limit cannot hold for every Go version. 95% leaves room for the
+	// noise of the two measurements, and is above 1 MiB with Go 1.26.
+	if want := 0.95 * compressor; on-off < want {
+		t.Errorf("compression adds %.0f B per connection, want at least %.0f B, 95%% of a compressor", on-off, want)
 	}
 }
