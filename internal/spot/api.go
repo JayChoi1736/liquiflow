@@ -1,6 +1,6 @@
 // Package spot serves the spot market data API over HTTP and WebSocket. Its
 // paths, parameters, field names, control messages and error codes are those of
-// rest-api.md and web-socket-streams.md in
+// rest-api.md, web-socket-api.md and web-socket-streams.md in
 // https://github.com/binance/binance-spot-api-docs. The data is that of
 // internal/market and never comes from Binance. The design is in
 // docs/spot-api-architecture.md.

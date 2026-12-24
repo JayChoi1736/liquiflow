@@ -99,7 +99,7 @@ func (a *API) respond(h http.Header, r *http.Request, enc encoding, wrong error)
 func (a *API) overWeight() *Error {
 	return &Error{
 		Status: http.StatusTooManyRequests, Code: codeTooManyRequests,
-		Msg: "This IP has used its weight of " + strconv.Itoa(a.opts.WeightLimit) + " for this minute. Retry-After says how long to wait.",
+		Msg: "This IP has used its weight of " + strconv.Itoa(a.opts.WeightLimit) + " for this minute. Try again in the next minute.",
 	}
 }
 
