@@ -43,7 +43,7 @@ With Docker (no local toolchain needed; the submodule must be checked out):
 docker compose up --build   # viewer at http://localhost:8080
 ```
 
-This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. A one-shot service, `engine-setup`, first creates the engine's [ID file](#ids-that-survive-a-restart) if there is none. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles`, `/v1/trades` and `/v1/stats`. `docker compose --profile multi-gateway up` adds a second gateway on ports 8081 and 8091 (`HTTP_PORT_B`, `SBE_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `SBE_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8090, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
+This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. A one-shot service, `engine-setup`, first creates the engine's [ID file](#ids-that-survive-a-restart) if there is none. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles`, `/v1/trades` and `/v1/stats`. `docker compose --profile multi-gateway up` adds a second gateway on ports 8081 and 8091 (`HTTP_PORT_B`, `SBE_PORT_B`) to try resuming a cursor on another gateway. Inside the network of the stack, the name `gateways` means both. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `SBE_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8090, 8123, 500 actions/s, `liquiflow-dev`). A port of 0 takes a free one, which `docker compose port gateway 8080` shows. `LIQUIFLOW_TAG` sets the tag of the three images (`latest`), so that two stacks can have different builds. `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
 
 Other setups:
 
@@ -153,10 +153,10 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
 | `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
-| `GET /api/v3/…` | the [spot market data API](#spot-market-data-api), with `-source` |
-| `GET /ws`, `GET /ws/{stream}`, `GET /stream?streams=…` | its [WebSocket streams](#websocket-streams), with `-source` |
-| the same three paths on `-sbe-addr` | its [SBE streams](#sbe-streams), with `-source` |
-| `GET /ws-api/v3` | its [WebSocket API](#websocket-api) for requests, with `-source` |
+| `GET /api/v3/…` | the [spot market data API](docs/spot-api.md#rest), with `-source` |
+| `GET /ws`, `GET /ws/{stream}`, `GET /stream?streams=…` | its [WebSocket streams](docs/spot-api.md#websocket-streams), with `-source` |
+| the same three paths on `-sbe-addr` | its [SBE streams](docs/spot-api.md#sbe-streams), with `-source` |
+| `GET /ws-api/v3` | its [WebSocket API](docs/spot-api.md#websocket-api) for requests, with `-source` |
 
 **Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
 
@@ -222,129 +222,17 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (81
 
 ## Spot market data API
 
-A gateway with `-source` answers part of the REST market data API that [Binance documents](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md), with the same paths, parameters, field names and error codes. The data is that of liquiflow's simulated engine and never comes from Binance. There are no orders and no accounts, and no API key is needed.
+A gateway with `-source` answers the market data part of the [Binance Spot API](https://github.com/binance/binance-spot-api-docs), with the same paths, parameters, field names and error codes. A program for Binance, also one with an official connector, reads liquiflow's simulated market data after a change of the address. The data never comes from Binance. There are no orders and no accounts, and no API key is needed.
 
 ```sh
 bin/liquiflow -engine engine/build/liquiflow-engine -source any   # a local trial
 curl 'localhost:8080/api/v3/depth?symbol=BTCUSDT&limit=5'
-curl -g 'localhost:8080/api/v3/ticker/price?symbols=["BTCUSDT","ETHUSDT"]'
-```
-
-| Path under `/api/v3/` | Parameters | Weight |
-|---|---|---|
-| `ping`, `time` | none | 1 |
-| `exchangeInfo` | `symbol` or `symbols`, or `permissions` and `symbolStatus`; `showPermissionSets` | 20 |
-| `depth` | `symbol`, `limit` (100, at most 7500), `symbolStatus` | 5 up to 100 levels, 25 up to 500, 50 up to 1000, 250 up to 5000, else 500 |
-| `trades` | `symbol`, `limit` (500, at most 1000) | 25 |
-| `historicalTrades` | `symbol`, `limit` (500, at most 1000), `fromId` | 25 |
-| `aggTrades` | `symbol`, `limit` (500, at most 1000), and `fromId`, or `startTime`, `endTime` or both | 4 |
-| `klines`, `uiKlines` | `symbol`, `interval` (`1s` to `1M`), `startTime`, `endTime`, `timeZone` (`0`), `limit` (500, at most 1000) | 2 |
-| `avgPrice` | `symbol` | 2 |
-| `ticker/24hr` | `symbol` or `symbols`, `type` (`FULL` or `MINI`), `symbolStatus` | 2 up to 20 symbols, 40 up to 100, 80 for all |
-| `ticker/tradingDay` | `symbol` or `symbols`, one of them required, `timeZone` (`0`), `type`, `symbolStatus` | 4 for each symbol, at most 200 |
-| `ticker` | `symbol` or `symbols`, one of them required, `windowSize` (`1d`; `1m` to `59m`, `1h` to `23h`, `1d` to `7d`), `type`, `symbolStatus` | 4 for each symbol, at most 200 |
-| `ticker/price`, `ticker/bookTicker` | `symbol` or `symbols`, `symbolStatus` | 2 with `symbol`, else 4 |
-
-- **Symbols** are `BTCUSDT`, `ETHUSDT` and `SOLUSDT`. `/v1` keeps `BTC-USD`, `ETH-USD` and `SOL-USD`.
-- **Times** in replies are in milliseconds, or in microseconds with the header `X-MBX-TIME-UNIT: MICROSECOND`. `startTime` and `endTime` can be in either unit. Both are included in the range.
-- **Pages.** To read all trades, send `fromId=0`, then the last ID plus 1, until the list is empty. This works for `historicalTrades` with `id` and for `aggTrades` with `a`. IDs can have gaps, but no trade is skipped. A gateway without `-kafka` and `-clickhouse` answers 503 to `fromId=0`. There, begin with the first ID that `trades` shows.
-- **Time zones** with a plus sign need `%2B` in a URL: `timeZone=%2B08:00`, or `timeZone=8`.
-- **Errors** have the body `{"code":…,"msg":"…"}`. Look at `code`, because the text can change.
-- **Limits.** A client IP may use a weight of 6,000 per minute (`-rest-weight-limit`). Each reply shows the used weight in `X-MBX-USED-WEIGHT-1M`. Above the limit, requests get 429 until the seconds in `Retry-After` have passed. Behind a load balancer, set `-trusted-proxies`. Otherwise all clients count as one.
-- **503 with code -1001** means that the gateway cannot prove that its data is complete and current. Repeat the request. A gateway that has started gets the older trades [from ClickHouse](#spot-api-history). Without them, `trades`, and `historicalTrades` and `aggTrades` without `fromId`, also get a 503 while the gateway has received fewer trades since its start than `limit` asks for, and `ticker/price` until each requested symbol has traded.
-
-The [design](docs/spot-api-architecture.md#rest) lists what is planned and how liquiflow decides the points that the documentation leaves open.
-
-### WebSocket API
-
-`/ws-api/v3` answers the same requests over a WebSocket connection, as the documentation of the [WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md) describes. Each method has the parameters, the weight and the result of its REST path. `ticker.tradingDay`, and `ticker` with `symbolStatus`, also answer without `symbol` and `symbols`. The request is then about all symbols and costs 4 for each.
-
-```sh
-echo '{"id":1,"method":"ticker.price","params":{"symbol":"BTCUSDT"}}' | websocat -n1 ws://localhost:8080/ws-api/v3
-```
-
-| Method | REST path |
-|---|---|
-| `ping`, `time`, `exchangeInfo`, `depth`, `klines`, `uiKlines`, `avgPrice`, `ticker` | the same name |
-| `trades.recent`, `trades.historical`, `trades.aggregate` | `trades`, `historicalTrades`, `aggTrades` |
-| `ticker.24hr`, `ticker.tradingDay`, `ticker.price`, `ticker.book` | `ticker/24hr`, `ticker/tradingDay`, `ticker/price`, `ticker/bookTicker` |
-
-- **Other methods**, such as those for orders, accounts, sessions and user data, get status 400 with code -1020.
-- **Limits.** REST and the WebSocket API share the weight of a client IP. A new connection costs 2. Above the limit, a request gets status 429, and `error.data.retryAfter` says when to try again. `-ws-max-messages` does not apply.
-- **URL parameters** are `timeUnit`, `returnRateLimits`, and those for SBE below.
-- **Close code 1012** has the same meaning as for the streams. The client connects again and repeats the requests that have no reply.
-
-### SBE for REST and the WebSocket API
-
-Both APIs also answer in Simple Binary Encoding with [schema 3:5](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/spot_3_5.xml) and no other version. The [SBE FAQ](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/sbe_faq.md) has the rules.
-
-```sh
-curl -H 'Accept: application/sbe' -H 'X-MBX-SBE: 3:5' 'localhost:8080/api/v3/depth?symbol=BTCUSDT' -o depth.sbe
-```
-
-The address for the WebSocket API is `ws://localhost:8080/ws-api/v3?responseFormat=sbe&sbeSchemaId=3&sbeSchemaVersion=5`. Requests stay JSON in text frames, and all replies are binary frames.
-
-- **Values** are those of the JSON answers. Prices and quantities have the exponent -8, and times are always in microseconds.
-- **Errors.** With a wrong `X-MBX-SBE` header, a client gets the answer in JSON if its `Accept` header also has `application/json`, else HTTP 400 in SBE. A type with `q=0` counts as missing. A wrong parameter in the WebSocket address gets HTTP 400 in JSON.
-
-### WebSocket streams
-
-The gateway also serves a part of the documented [WebSocket streams](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md).
-
-```sh
 websocat 'ws://localhost:8080/ws/btcusdt@trade'
-websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTicker&timeUnit=MICROSECOND'
 ```
 
-| Stream | Sent |
-|---|---|
-| `<symbol>@trade`, `<symbol>@aggTrade` | for each trade, and for all trades of one taker order at one price |
-| `<symbol>@bookTicker` | when the best bid or ask changes |
-| `<symbol>@depth`, `<symbol>@depth@100ms` | the changes of the book, once per second or every 100 ms, if there are any |
-| `<symbol>@depth5`, `@depth10`, `@depth20`, each also with `@100ms` | the best levels, once per second or every 100 ms |
-| `<symbol>@kline_<interval>`, also with `@+08:00` at the end | the present bar, every second for `1s` and every 2 seconds for `1m` to `1M`. When a bar has ended, one message with `x` = true takes its place |
-| `<symbol>@miniTicker`, `<symbol>@ticker` | the statistics of the last 24 hours, once per second |
-| `<symbol>@ticker_1h`, `@ticker_4h`, `@ticker_1d` | the statistics of a rolling window, once per second |
-| `<symbol>@avgPrice` | the average price of the last 5 minutes, once per second |
-| `!miniTicker@arr`, `!ticker_1h@arr`, `!ticker_4h@arr`, `!ticker_1d@arr` | the same tickers of all symbols whose numbers have changed, once per second, if there are any |
-
-`SUBSCRIBE`, `UNSUBSCRIBE`, `LIST_SUBSCRIPTIONS`, `SET_PROPERTY` and `GET_PROPERTY` work as documented there. The following points are not in that documentation:
-
-- **A stream that does not exist** is an error. The gateway answers `SUBSCRIBE` with `{"code":2,"msg":"Invalid request: unknown stream …","id":…}` and adds none of the streams of the request. In a URL, it answers with HTTP 400.
-- **Close code 1012** means that the gateway cannot prove any more that its data is current, for example after a restart of the engine with `-connect`. New connections get HTTP 503 until it can. The [design](docs/spot-api-architecture.md#7-several-gateways) lists all close codes.
-- **A new connection or a new subscription** to a depth stream needs a new snapshot of the book.
-- **The streams in a URL** can start a moment after the connection is open. A `SUBSCRIBE` has taken effect when its reply arrives.
-- **Klines, tickers and average prices** need the trades of their whole window. While a gateway [gets the older trades](#spot-api-history), these streams send nothing. Afterwards, a kline stream first sends the bars that have ended meanwhile. Without `-kafka` or `-clickhouse`, the values count from the start of the gateway on, and nothing is sent before the first trade of the symbol.
-
-[`examples/local-book`](examples/local-book/main.go) keeps a local order book from `GET /api/v3/depth` and the depth stream by the documented procedure: `go run ./examples/local-book -symbol BTCUSDT`.
-
-### SBE streams
-
-With `-sbe-addr`, the gateway serves the documented [SBE market data streams](https://github.com/binance/binance-spot-api-docs/blob/master/sbe-market-data-streams.md) on an address of their own, because they have the same paths as the JSON streams. The compose file publishes them on `127.0.0.1:8090`.
-
-```sh
-bin/liquiflow -engine engine/build/liquiflow-engine -source any -sbe-addr :8090
-go run ./examples/sbe-decoder -url ws://localhost:8090 -streams btcusdt@trade/btcusdt@depth
-```
-
-| Stream | Sent | Message |
-|---|---|---|
-| `<symbol>@trade` | for the trades of an order | `TradesStreamEvent` |
-| `<symbol>@bestBidAsk` | when the best bid or ask changes. A client that is behind gets only the newest prices. | `BestBidAskStreamEvent` |
-| `<symbol>@depth` | the changes of the book every 10 ms, if there are any | `DepthDiffStreamEvent` |
-| `<symbol>@depth20` | the best 20 levels every 50 ms, also without a change | `DepthSnapshotStreamEvent` |
-
-- **Market data** comes in binary frames with [schema 1:0](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/stream_1_0.xml). Times are in microseconds. All IDs, times, prices and quantities are those of the JSON streams.
-- **Requests and replies**, such as `SUBSCRIBE`, and the `serverShutdown` event are JSON in text frames. The `-ws` limits count the connections of both addresses together.
-- **No API key** is needed. An `X-MBX-APIKEY` header is ignored.
-- **The `eventTime` of `@depth20`** is the time of the engine's newest event. In a quiet market, two messages can have the same one.
-
-[`examples/sbe-decoder`](examples/sbe-decoder/main.go) prints the events. Its [`decode.go`](examples/sbe-decoder/decode.go) shows how to read them without generated code. To check the frames of a running gateway against the official schema, record some and give the file to the conformance script. The script downloads the schema files:
-
-```sh
-go run ./examples/sbe-decoder -for 10s -record frames.jsonl
-scripts/sbe_conformance.sh frames.jsonl
-```
+- [docs/spot-api.md](docs/spot-api.md) is the user guide. It has the quick start, all endpoints, streams and methods, the differences from Binance and the excluded functions.
+- `scripts/compat_check.sh` calls all of them on a local stack in Docker, with the official connectors for Go and Python and with a plain client for what these lack.
+- [docs/spot-api-architecture.md](docs/spot-api-architecture.md) is the design.
 
 ## Configuration
 
@@ -366,7 +254,7 @@ scripts/sbe_conformance.sh frames.jsonl
 | `-connect ADDR` | — | engine address (reconnects automatically) |
 | `-engine-token-file PATH` | — | token for a TCP `-connect` (re-read on every reconnect) |
 | `-addr` | `:8080` | HTTP listen address |
-| `-sbe-addr ADDR` | — (off) | listen address of the [SBE streams](#sbe-streams), e.g. `:8090`; needs `-source` |
+| `-sbe-addr ADDR` | — (off) | listen address of the [SBE streams](docs/spot-api.md#sbe-streams), e.g. `:8090`; needs `-source` |
 | `-queue` | 8192 | per-client queue length before disconnect |
 | `-clickhouse URL` | — | ClickHouse HTTP URL for history, and with `-kafka` and `-source` for the older trades of the spot API; password from `$LIQUIFLOW_CLICKHOUSE_PASSWORD` |
 | `-clickhouse-user` | `default` | ClickHouse user |
@@ -374,7 +262,7 @@ scripts/sbe_conformance.sh frames.jsonl
 | `-kafka-topic`, `-kafka-checkpoint-topic` | `md.events`, `md.checkpoints` | event log and checkpoint topics |
 | `-source S` | — (off) | serve the [spot market data API](#spot-market-data-api), only from this source: the one that `--id-file-create` has printed. `any` accepts every engine and log, for local trials |
 | `-max-data-age D` | `5s` | the spot API answers 503 when its data is older than this; `0` for no limit |
-| `-rest-weight-limit N` | 6000 | request weight that a client IP may use per minute in REST and the [WebSocket API](#websocket-api) together; `0` for no limit |
+| `-rest-weight-limit N` | 6000 | request weight that a client IP may use per minute in REST and the [WebSocket API](docs/spot-api.md#websocket-api) together; `0` for no limit |
 | `-trusted-proxies LIST` | — | networks of the load balancers whose `X-Forwarded-For` header is believed, e.g. `10.0.0.0/8,fd00::/8` |
 | `-ws-max-streams`, `-ws-max-messages` | 1024, 5 | spot API: streams per connection, and messages per second that a client may send to a stream connection (ping and pong count). `0` turns a limit off, here and below |
 | `-ws-max-connections`, `-ws-accept-rate` | 11000, 2000 | spot API: open connections, and new ones per second, for all clients together |
@@ -460,7 +348,7 @@ Credentials never appear in these records: the userinfo of an address (`user:pw@
 |---|---|---|
 | Data sources | Simulated order flow into a matching engine (demo symbols) | Real-time KRX, Nextrade, US and other markets through pluggable adapters; equities, derivatives, indices, FX |
 | Data types | Orders, trades, BBO, top-10 depth | Full depth and order-by-order, auctions, market status, reference, corporate and derived data |
-| Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot, candles, trades and trade statistics (volume, value, VWAP) | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
+| Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot, candles, trades and trade statistics (volume, value, VWAP); a [spot market data API](docs/spot-api.md) in the form of Binance's, over REST, WebSocket and SBE | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
 | Storage | Latest snapshot in memory and a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`); engine events recorded to Kafka, with trades, BBO and depth loaded into ClickHouse (`/v1/candles`, `/v1/trades`, `/v1/stats`) | Order-by-order and reference data, precomputed candles, retention tiers, point-in-time datasets |
 | Recovery | Fresh snapshot on reconnect; with `-kafka`, cursor resume on any gateway and across gateway restarts within Kafka retention (not across engine or bridge restarts) | Resume across bridge restarts with redundant bridges; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
@@ -584,6 +472,7 @@ internal/          feed (ingest, reconnect), hub (/v1 fan-out), server (HTTP),
                    archive replay), history (ClickHouse queries)
 deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)
 scripts/history_test.sh  history tests with a real Kafka and ClickHouse (Docker)
+scripts/compat_check.sh  the spot API with the official connectors (Docker)
 scripts/capacity_inputs.sh  measures the inputs of lfcapacity
 third_party/       liquibook (submodule)
 ```
@@ -602,7 +491,7 @@ make isolation-test # Unix-socket slow-consumer isolation (engine + lfbench)
 
 To measure the Go heap that an idle `/v1/ws` connection costs and estimate a connection budget, see [docs/idle-connection-heap.md](docs/idle-connection-heap.md).
 
-The design of the spot market data API (REST, WebSocket and SBE) is in [docs/spot-api-architecture.md](docs/spot-api-architecture.md). Only the paths and streams in [Spot market data API](#spot-market-data-api) exist so far.
+The design of the spot market data API (REST, WebSocket and SBE) is in [docs/spot-api-architecture.md](docs/spot-api-architecture.md). Its user guide is [docs/spot-api.md](docs/spot-api.md).
 
 `make isolation-test` launches a real engine on a private Unix socket (`--seed 42 --rate 20000 --max-backlog-mb 1`) and runs `lfbench -isolation` with two simultaneous engine clients: one reads continuously, the other waits 4 seconds before reading. The test requires the paused connection to reach EOF, the engine log to say `slow consumer (backlog limit exceeded)`, and the fast connection to receive contiguous live sequence numbers **before and after** the slow disconnect. It exits nonzero on a timeout, sequence gap, premature fast disconnect, or missing backlog-limit log. It checks engine-socket isolation, not the gateway's independent `-queue` limit; the kernel send-buffer size and host load can affect how quickly the slow peer reaches its limit. Override `RATE`, `BACKLOG_MB`, `HOLD`, `TIMEOUT`, `ENGINE_BIN`, `LFBENCH_BIN`, or `TMPDIR` for a local environment. For example: `RATE=20000 BACKLOG_MB=1 HOLD=4s TIMEOUT=25s make isolation-test`.
 

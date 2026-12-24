@@ -11,7 +11,7 @@
 # gateway to the other and runs scripts/sbe_conformance.sh. It prints a list with
 # one line per function and ends with 0 only if nothing has failed or is missing.
 #
-# It needs Docker, Go, Python 3.11 to 3.15 and curl, and takes about 5 minutes
+# It needs Docker, Go, Python 3.11 to 3.15 and curl, and takes about 4 minutes
 # after the first build. It installs the connectors in a temporary directory, from
 # proxy.golang.org and PyPI, and gets the SBE schema files from GitHub. The
 # clients cannot reach another host than this one, so nothing goes to Binance.
@@ -64,7 +64,7 @@ run() { # CLIENT COMMAND...: a client that ends early counts as failed
 
 step "installing the connectors"
 for python in python3 python3.15 python3.14 python3.13 python3.12 python3.11 ''; do
-	[ -n "$python" ] || fail "Python 3.11 to 3.15 is needed"
+	[ -n "$python" ] || { echo "Python 3.11 to 3.15 is needed" >&2; exit 1; }
 	"$python" -c 'import sys; sys.exit(not (3, 11) <= sys.version_info < (3, 16))' 2>/dev/null && break
 done
 "$python" -m venv "$tmp/venv"
@@ -78,7 +78,9 @@ for schema in spot_3_5 stream_1_0; do
 done
 
 step "building the images"
-docker compose build -q
+for target in engine gateway bridge; do
+	docker build -q --target "$target" -t "liquiflow-$target:$id" . >/dev/null
+done
 CGO_ENABLED=0 GOOS=linux GOARCH=$(docker version --format '{{.Server.Arch}}') \
 	go test -c -o "$tmp/local-book.test" ./examples/local-book
 

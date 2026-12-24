@@ -1,6 +1,6 @@
 # Spot market data API: architecture
 
-This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1`, `rest-2`, `streams-1`, `streams-2`, `streams-sbe` and `ws-api` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
+This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. All [work items](#work-items) are done, and [spot-api.md](spot-api.md) is the user guide. Nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
 
 The contract is the public [Binance Spot documentation](https://github.com/binance/binance-spot-api-docs), read at commit `0bdd70b9b4dc52631819a1cb57be5949602e0770` (2026-12-23). That repository has no license, so liquiflow links to it and never copies its schemas, payloads or text.
 
@@ -1270,7 +1270,7 @@ These conventions apply to all work items.
 
 ## Endpoints and streams
 
-"Supported" means planned for this API. The compatibility check must call each supported row.
+The gateway has each function marked "supported". `scripts/compat_check.sh` reads these tables, calls each supported function and fails if one is missing. It takes the control messages from the first sentence of [JSON streams](#json-streams).
 
 ### REST
 

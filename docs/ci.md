@@ -15,4 +15,4 @@ The `dev` and `main` rulesets require the `go` check, so renaming the job means 
 
 PR CI does not run the engine Python tests or the engine sanity run. `make test` runs them together with all the checks above, locally and in `release-rc.yml` for every release candidate.
 
-Neither runs `scripts/sbe_conformance.sh`, because it downloads the Binance schema files. Run it after a change in `internal/sbe`.
+Neither runs `scripts/sbe_conformance.sh`, because it downloads the Binance schema files. Run it after a change in `internal/sbe`. Neither runs `scripts/compat_check.sh`, which needs Docker and downloads the official connectors. Run it after a change in the spot API.
