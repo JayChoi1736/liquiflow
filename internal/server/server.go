@@ -25,6 +25,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/metrics"
+	"github.com/JayChoi1736/liquiflow/internal/spot"
 )
 
 //go:embed web
@@ -53,11 +54,14 @@ type Server struct {
 	// while unknown); nil when the gateway does not read from Kafka.
 	KafkaLag func() (records int64, ok bool)
 	// Fanout holds the WebSocket connections of the spot API, which has no
-	// endpoints yet. /metrics shows its counters unless it is nil.
+	// streams yet. /metrics shows its counters unless it is nil.
 	Fanout *fanout.Registry
 	// Market is the state behind the spot API; nil when the gateway was
 	// started without -source. /readyz shows whether it may be served.
 	Market *market.State
+	// Spot answers the paths of the spot API under spot.Prefix; nil turns
+	// them off.
+	Spot http.Handler
 
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
@@ -79,6 +83,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)
 	mux.HandleFunc("GET /v1/stats/{symbol}", s.handleStats)
+	if s.Spot != nil {
+		// One pattern for all methods would conflict with "GET /".
+		for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete} {
+			mux.Handle(m+" "+spot.Prefix, s.Spot)
+		}
+	}
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(static))
