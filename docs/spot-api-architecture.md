@@ -1,6 +1,6 @@
 # Spot market data API: architecture
 
-This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1` and `streams-1` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
+This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1`, `streams-1` and `streams-sbe` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
 
 The contract is the public [Binance Spot documentation](https://github.com/binance/binance-spot-api-docs), read at commit `0bdd70b9b4dc52631819a1cb57be5949602e0770` (2026-12-23). That repository has no license, so liquiflow links to it and never copies its schemas, payloads or text.
 
@@ -598,7 +598,7 @@ The model has one symbol, bars of one second and no longer windows, and it does 
 | Topic | Decision |
 |---|---|
 | Index | Each stream has its own subscriber list. A message touches only its receivers. |
-| Encoding | One stream has several variants: JSON raw, JSON combined, both again in microseconds, and SBE. Each message is encoded at most once per variant, and only if that variant has a subscriber. |
+| Encoding | A JSON stream has several variants: raw, combined, and both again in microseconds. Each message is encoded at most once per variant, and only if that variant has a subscriber. An SBE stream is a stream of its own with one variant, because the JSON stream with the same name has another speed or puts its trades into other messages. |
 | Sharing | The encoder's result is a complete unmasked WebSocket frame, header included. It never changes afterwards, and all receivers queue a pointer to it. |
 | Locks | One mutex per stream guards its list. Each connection has one for its subscriptions and one for its queue. The order is subscriptions, stream, queue. The registry lock covers the creation of a stream, the set of connections, the connection limits and the draining state. No lock is held during a socket write. |
 | Writes | A connection writes at once if its last write is at least 20 ms old. Otherwise it waits until those 20 ms have passed or 64 entries are queued. It sends what is queued with `writev` (`net.Buffers`), at most 64 entries per call. The flag is `-ws-flush-interval`. |
@@ -1324,7 +1324,7 @@ These conventions apply to all work items.
 
 - Prices and quantities in JSON are strings with exactly 8 decimals. Values are computed as integers and never as floating point numbers.
 - SBE uses the exponent -8 for prices and quantities, so its mantissas are the JSON digits without the point.
-- `E` of trade and depth events is the engine's `ts` of the newest event included. Depth batches end at the same record on every gateway, so `U`, `u` and `E` are equal everywhere. Partial depth streams use the same windows. `E` of timed streams is the gateway's clock.
+- `E` of trade and depth events is the engine's `ts` of the newest event included. Depth batches end at the same record on every gateway, so `U`, `u` and `E` are equal everywhere. Partial depth streams use the same windows. The `eventTime` of an SBE event is the same value in microseconds. In `DepthSnapshotStreamEvent` it is the `ts` of the newest event of any kind before the end of the window. `E` of timed streams is the gateway's clock.
 - `T` of a trade is its `ts`. `T` of an aggregate trade is the `ts` of its first trade. A time range selects aggregates by this `T` and never cuts one. The buyer is the maker when `aggressor` is `sell`.
 - Kline and ticker timers may fire at different times on two gateways. Both take the content from the feed time (gateway rule 11), so a closed bar is equal on both.
 
@@ -1457,9 +1457,22 @@ The size of an event follows from the schema. Here n is the number of trades, or
 | `DepthDiffStreamEvent` | 43 + 16n + s | 146 for 6 levels |
 | `DepthSnapshotStreamEvent` | 35 + 16n + s | 682 for 40 levels |
 
-- One side of a depth event holds at most 65,534 levels. The encoder returns an error for more. The listener then closes the stream with 1012, because one update ID cannot be split over two events.
+- One side of a depth event holds at most 65,534 levels. The encoder returns an error for more. The gateway then closes the SBE connections with this stream with 1012, because one update ID cannot be split over two events. It does the same if a price or quantity times 10^8 needs more than 64 bits.
+- The trades of an action that have the same time in microseconds share one `TradesStreamEvent`, because the message has one `transactTime` for all its trades.
+- The windows end as in section 2, rule 5. In a quiet market only the heartbeats end them, so `@depth20` then comes every 100 ms and a last `@depth` up to 100 ms late.
+- Control messages, limits, close codes and drain are those of the JSON streams. Both listeners count against the same limits.
 - Encoding one of these examples takes less than 1 µs and no allocation, so 700 encodings take less than 1 ms. The slowest of 13 short runs per example of `go test -run '^$' -bench StreamEvents ./internal/sbe` needed 0.75 µs, on an Apple M1 Max with other work on all cores.
 - `scripts/sbe_conformance.sh` downloads the official schema files and compares every field of the messages that `internal/sbe` encodes.
+
+The documentation leaves these points open, or describes them for the JSON streams only.
+
+| Case | Behavior |
+|---|---|
+| Events on `/stream`, or with the property `combined` | The same binary frames as on `/ws`. An event names its symbol and its type itself. The property can be set and read, and changes nothing. |
+| `serverShutdown` on `/stream` | Without the wrapper of a combined stream, because the SBE documentation shows only this form |
+| `timeUnit` | Applies to `serverShutdown`, whose times are in milliseconds by default. Events always have microseconds. |
+| An empty side in `BestBidAskStreamEvent` | Price and quantity 0, because these fields cannot be null |
+| A JSON stream name such as `btcusdt@aggTrade` or `btcusdt@depth@100ms` | An unknown stream, as `btcusdt@bestBidAsk` is on `-addr` |
 
 ### WebSocket API
 
