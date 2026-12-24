@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -552,6 +553,39 @@ func TestConnectionIsLost(t *testing.T) {
 	defer g.feed.Unlock()
 	g.endBatches()
 	checkOrder(t, g.tap, 1)
+}
+
+// A connection is lost before the first check has passed. The gateway reads the
+// log again from its beginning and accepts the older hellos in it again.
+func TestStartIsInterrupted(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	for range 3 { // each hello of the run has a higher last_id
+		r.connect(r.engine, all)
+		r.more(20)
+	}
+	applied := make(chan struct{})
+	var ends atomic.Int32
+	r.answer(func(req kmsg.Request, _ kmsg.Response) error {
+		if req, ok := req.(*kmsg.ListOffsetsRequest); ok && req.Topics[0].Partitions[0].Timestamp == -1 && ends.Add(1) == 2 {
+			select {
+			case <-applied:
+			case <-time.After(10 * time.Second):
+			}
+			r.conns.cut()
+		}
+		return nil
+	})
+	g := r.gateway(0)
+	g.wait("the last hello is applied", func() bool {
+		g.feed.Lock()
+		defer g.feed.Unlock()
+		return g.epoch == r.events[len(r.events)-1].Epoch
+	})
+	close(applied)
+	g.serves()
+	g.isCurrent()
+	g.closed(0)
 }
 
 // Kafka has deleted records that a gateway needs. It starts again from a

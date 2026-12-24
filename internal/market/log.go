@@ -23,8 +23,9 @@ const (
 	askEvery = time.Second           // questions about the end of the log, without a request
 	askAgain = 50 * time.Millisecond // while the end is not proven
 	askGap   = 5 * time.Millisecond  // between any two questions
-	// checkpointTimeout is for one try to read the latest checkpoint.
-	checkpointTimeout = 10 * time.Second
+	// checkpointTimeout is for one try to read the topic of the checkpoints,
+	// which can have those of several days before Kafka compacts it.
+	checkpointTimeout = 2 * time.Minute
 	// maxHeld is how many records wait in memory for the check of a new
 	// connection. A gateway that is further behind starts again.
 	maxHeld = 100_000
@@ -66,6 +67,7 @@ type Log struct {
 	next   int64       // offset of the next record to apply
 	last   *kgo.Record // the one before it, nil if it is not known
 	end    int64       // the highest end that has passed the check
+	maxID  int64       // the highest ID that the state had then
 	before question    // the newest question that has passed it
 }
 
@@ -519,6 +521,12 @@ func (s *session) settle() error {
 			}
 			s.held = nil
 		}
+		id := s.state.maxID()
+		if id < s.maxID {
+			s.again(q.requests)
+			return fmt.Errorf("%w: its highest ID is %d, but was %d", errLost, id, s.maxID)
+		}
+		s.maxID = id
 		// If the log has grown since the question before, the state is not
 		// older than that question.
 		var fresh time.Time
@@ -564,13 +572,19 @@ func (s *State) fail(err error) {
 	s.settle()
 }
 
-// reset drops the state and its proof. The next hello or checkpoint begins a
-// new one.
+// reset drops the state, its proof and the highest ID, because the log is read
+// again from an earlier record. Log checks later that the ID comes back.
 func (s *State) reset() {
 	s.feed.Lock()
 	defer s.feed.Unlock()
-	s.unproven = errNotProven
+	s.unproven, s.refused, s.marks = errNotProven, nil, kafkalog.Marks{}
 	s.restart()
+}
+
+func (s *State) maxID() int64 {
+	s.feed.RLock()
+	defer s.feed.RUnlock()
+	return s.marks.MaxID
 }
 
 func (s *State) setPlace(p feed.Place) {

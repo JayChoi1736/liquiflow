@@ -649,9 +649,12 @@ func (s *State) read(sym *Symbol, f func(*symbol) error) error {
 }
 
 // Depth returns the best levels of the book after the update u, at most limit
-// for each side.
+// for each side. A new symbol has no book until its first one arrives.
 func (s *State) Depth(sym *Symbol, limit int) (u int64, bids, asks []Level, err error) {
 	err = s.read(sym, func(sy *symbol) error {
+		if !sy.hasBook {
+			return ErrNotReady
+		}
 		u = sy.book.u
 		bids = slices.Clone(sy.book.bids[:min(limit, len(sy.book.bids))])
 		asks = slices.Clone(sy.book.asks[:min(limit, len(sy.book.asks))])
@@ -663,6 +666,9 @@ func (s *State) Depth(sym *Symbol, limit int) (u int64, bids, asks []Level, err 
 // BBO returns the best bid and ask after the update u.
 func (s *State) BBO(sym *Symbol) (u int64, best BBO, err error) {
 	err = s.read(sym, func(sy *symbol) error {
+		if !sy.hasBook {
+			return ErrNotReady
+		}
 		u, best = sy.book.u, sy.book.best()
 		return nil
 	})

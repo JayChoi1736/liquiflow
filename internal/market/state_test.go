@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -489,6 +490,47 @@ func TestRemovedSymbol(t *testing.T) {
 		t.Fatalf("depth of a removed symbol: %v", err)
 	}
 	depth(t, s, find(t, s, "BTCUSDT"))
+}
+
+// A symbol whose description has changed is another one. Until its book arrives,
+// there is no answer, because an empty book would deny what clients have seen.
+func TestSymbolWithoutABook(t *testing.T) {
+	r, e := newRecorder(t), newEngine(1, idBase)
+	r.connect(e, all)
+	r.run(e, 200)
+	l := newTap()
+	s := kafkaState(l)
+	for _, ev := range r.events {
+		s.Apply(ev)
+	}
+	old := find(t, s, "BTCUSDT")
+	before, _ := depth(t, s, old)
+	n := len(r.events)
+	r.connect(e, all)
+	for _, ev := range r.events[n:] {
+		if ev.Type == feed.TypeHello {
+			ev.Raw = []byte(strings.ReplaceAll(string(ev.Raw), `"min_qty":10`, `"min_qty":20`))
+		}
+		s.Apply(ev)
+		sym := find(t, s, "BTCUSDT")
+		if sym == old || sym.MinQty != 20 {
+			t.Fatalf("symbol %+v after the new hello", *sym)
+		}
+		u, _, _, err := s.Depth(sym, 5)
+		_, _, bboErr := s.BBO(sym)
+		if ev.Type == feed.TypeBook && ev.Sym == sym.Feed {
+			if err != nil || bboErr != nil || u < before {
+				t.Fatalf("with the book: %d after %d, %v, %v", u, before, err, bboErr)
+			}
+			break
+		}
+		if !errors.Is(err, ErrNotReady) || !errors.Is(bboErr, ErrNotReady) {
+			t.Fatalf("before the book, Depth answers %d, %v and BBO %v", u, err, bboErr)
+		}
+	}
+	if _, _, _, err := s.Depth(old, 5); !errors.Is(err, ErrUnknownSymbol) {
+		t.Fatalf("depth of the old symbol: %v", err)
+	}
 }
 
 // Data that nobody renews gets too old. A state that waits for a book gets
