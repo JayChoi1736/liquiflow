@@ -234,8 +234,9 @@ func BenchmarkIdleConnection(b *testing.B) {
 }
 
 // BenchmarkDeliver sends messages of 170 bytes to 50 connections on the
-// loopback interface with the default limits. Each round publishes a batch,
-// which every connection sends in one write at the end of its flush interval.
+// loopback interface with the default limits, but without pings, because the
+// clients do not answer them. Each round publishes a batch soon after a write,
+// so every connection sends it in one write at the end of its flush interval.
 //
 // The result is the CPU time of the server's side in the fastest round. The
 // time on the clock would be the flush interval. One processor is enough for
@@ -247,36 +248,87 @@ func BenchmarkDeliver(b *testing.B) {
 	for _, batch := range []int{1, 3, 11} {
 		b.Run("batch="+strconv.Itoa(batch), func(b *testing.B) {
 			o := DefaultOptions()
+			o.PingInterval = 0
 			r := New(o)
 			s := r.Stream("s", Ordered)
 			server := serveFD(b, conns, []*Stream{s})
 			payload := make([]byte, 170)
-			buf := make([]byte, batch*len(NewFrame(false, payload).data))
+			buf := make([]byte, (1+batch)*len(NewFrame(false, payload).data))
+			sent := int64(conns) // the replies to the subscriptions
+			allSent := func() bool { return r.sentMessages.Load() == sent }
+			publish := func(messages int) {
+				for range messages {
+					s.Publish(func(Variant) *Frame { return NewFrame(false, payload) })
+				}
+				sent += int64(conns * messages)
+			}
+			waitFor(b, "replies", allSent)
+
+			// round returns false if a connection did not wait for its flush
+			// interval. Such a write needs no timer and costs less.
+			round := func() (used int64, waited bool) {
+				// One message lines up the connections.
+				_, last := r.nextWrites()
+				time.Sleep(last - now())
+				publish(1)
+				waitFor(b, "the first write", allSent)
+
+				first, last := r.nextWrites()
+				before := sent
+				start := cpuTime(b)
+				publish(batch)
+				time.Sleep((first - now()) / 2) // the writers set their timers
+				used = cpuTime(b) - start
+				waited = now() < first
+
+				// Keep the processor until all timers are due. It would go to sleep
+				// between two of them, for which a busy gateway has no time.
+				time.Sleep(first - now() - 5*time.Millisecond) // it can return some milliseconds late
+				for now() < last {
+				}
+				start = cpuTime(b)
+				// Checked after the clock has started, so that no write goes uncounted.
+				waited = waited && r.sentMessages.Load() == before
+				waitFor(b, "the second write", allSent)
+				used += cpuTime(b) - start
+				for _, peer := range server.peers {
+					peer.readInto(b, buf)
+				}
+				return used, waited
+			}
 			fastest := int64(math.MaxInt64)
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
 			for b.Loop() {
-				want := r.sentMessages.Load() + int64(conns*batch)
-				start := cpuTime(b)
-				for range batch {
-					s.Publish(func(Variant) *Frame { return NewFrame(false, payload) })
-				}
-				time.Sleep(o.FlushInterval + time.Millisecond)
-				used := cpuTime(b) - start
-				if r.sentMessages.Load() == want { // otherwise a write was late, and the round is not complete
-					fastest = min(fastest, used)
-				}
-				for _, peer := range server.peers {
-					peer.readInto(b, buf)
-				}
+				waitFor(b, "a round in which every connection waits", func() bool {
+					used, waited := round()
+					if waited {
+						fastest = min(fastest, used)
+					}
+					return waited
+				})
 			}
 			runtime.ReadMemStats(&after)
-			delivered := float64(b.N) * conns * float64(batch)
-			b.ReportMetric(float64(after.Mallocs-before.Mallocs)/delivered, "allocs/delivery")
+			b.ReportMetric(float64(after.Mallocs-before.Mallocs)/float64(sent-conns), "allocs/delivery")
 			b.ReportMetric(float64(fastest)/conns, "cpu-ns/write")
 			b.ReportMetric(float64(fastest)/float64(conns*batch), "cpu-ns/delivery")
 		})
 	}
+}
+
+// nextWrites returns when the flush interval ends for the first and for the
+// last connection.
+func (r *Registry) nextWrites() (first, last time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	first = math.MaxInt64
+	for c := range r.conns {
+		c.mu.Lock()
+		next := c.writeStart + r.opts.FlushInterval
+		c.mu.Unlock()
+		first, last = min(first, next), max(last, next)
+	}
+	return first, last
 }
 
 // cpuTime returns the CPU time of this process in nanoseconds.

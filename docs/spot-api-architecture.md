@@ -617,7 +617,7 @@ The mode of each stream follows from its content. A message that contains the co
 
 **Why.**
 
-- *Batching.* A complete write of one 170-byte frame took 4.9 µs and a write of eleven took 6.6 µs. The number of writes decides the cost, not the number of messages. At the reference load, 20 ms cuts 110.6 messages per second to 42.8 writes and adds 7.6 ms on average.
+- *Batching.* A complete write of one 170-byte frame took 6.2 µs and a write of eleven took 8.7 µs. The number of writes decides the cost, not the number of messages. At the reference load, 20 ms cuts 110.6 messages per second to 42.8 writes and adds 7.6 ms on average.
 - *One walk.* Queueing one shared frame for 10,000 in-memory receivers took 0.54 ms on one goroutine. Subscribing to the same stream waits about that long, plus the time to encode.
 - *Encoding inside `Publish`.* The registry calls the encoder under the stream lock. A client that subscribes with a new variant therefore cannot fall between the check "does anybody want this variant" and the delivery.
 - *A slow client stays cheap.* Payload bytes are shared. A full queue holds 1,024 entries of 16 bytes. The entries alone would not limit the bytes, because one slow client can hold old frames that everybody else has sent. The age limit does: no frame is held longer than 5 seconds, which is about 5 MB for all streams together ([section 8](#memory)).
@@ -626,7 +626,7 @@ The mode of each stream follows from its content. A message that contains the co
 
 **Rejected.**
 
-- *One system call per message.* It needs 2.3 times the CPU ([section 8](#8-capacity-model)).
+- *One system call per message.* It needs about twice the CPU ([section 8](#8-capacity-model)).
 - *One global 20 ms tick for all connections.* All 10,000 writes would start together, and a message in a quiet market would wait for no reason.
 - *`coder/websocket` for the new endpoints.* It writes a header and flushes for each message and accepts no prepared frame.
 - *`gorilla/websocket` with `PreparedMessage`.* It shares the frame but still makes one write per message.
@@ -813,7 +813,7 @@ A client that does not read may see a broken connection instead of the code. It 
 
 ## 8. Capacity model
 
-**Decision.** One gateway for 10,000 clients is sized at 8 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. The calculation gives 3.72 GiB with every memory budget full, and 142 ms from an event to the socket of a healthy connection. The targets are 4 GiB and a p99 of 250 ms. The host must also allow this much TCP memory ([Memory](#memory)). A core means one core of the measured machine.
+**Decision.** One gateway for 10,000 clients is sized at 12 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. The calculation gives 3.72 GiB with every memory budget full, and 136 ms from an event to the socket of a healthy connection. The targets are 4 GiB and a p99 of 250 ms. The host must also allow this much TCP memory ([Memory](#memory)). A core means one core of the measured machine.
 
 **What the result is.** It is an estimate with conditions, not a measurement and not a bound for every client. Nobody has run 10,000 clients.
 
@@ -850,14 +850,14 @@ go test ./internal/fanout -run '^$' -bench Deliver -benchtime 100x -count 12
 go test ./internal/fanout -run '^$' -bench Idle -benchtime 2x -count 5
 ```
 
-They ran twice in one process on an Apple M1 Max with Go 1.26.0, while other work kept the machine at a load average between 28 and 113. The times are the fastest of all 24 runs, and the memory values are the higher of two medians. For t_write, each run reports the fastest of its 100 rounds.
+They ran twice, each time in one process, on an Apple M1 Max with Go 1.26.0, while other work kept the machine at a load average between 28 and 113. The times are the fastest of all 24 runs, and the memory values are the higher of two medians. For t_write, each run reports the fastest of its 100 rounds. Only rounds in which every connection waited for its flush interval count, because a write without this wait costs less.
 
-The times depend on the other work on the machine. The median run gave 7.62 µs for t_write and 110 ns for t_push, and the slowest run gave 11.3 µs for t_write. The safety factor below allows 16.4 µs. If you apply the same factor to the medians, the delay is 179 ms and the CPU use is 9.8 cores. The delay target then still holds, but 8 cores are not enough. A message needs 5 memory allocations for each variant, for all receivers together.
+The times depend on the other work on the machine. The median run gave 9.34 µs for t_write and 110 ns for t_push, and the slowest run gave 11.0 µs for t_write. The safety factor below allows 22.7 µs. If you apply the same factor to the medians, the delay is 158 ms and the CPU use is 12.0 cores. The delay target then still holds, but the 12 cores have no reserve. A message needs 5 memory allocations for each variant, for all receivers together.
 
 | Symbol | Meaning | Value |
 |---|---|---|
 | t_push | queue one shared frame for one of 10,000 receivers | 54 ns |
-| t_write | CPU time of one complete write of 3 frames of 170 bytes on loopback: queue the frames, wake the writer, wait for the flush interval, `writev` | 5.48 µs |
+| t_write | CPU time of one complete write of 3 frames of 170 bytes on loopback: queue the frames, wake the writer, wait for the flush interval, `writev` | 7.58 µs |
 | h | heap of an idle connection after a write of 64 frames, with 3 streams and with 1,024 streams | 6,719 and 51,055 bytes |
 | s | stack of an idle connection (2 goroutines) | 7,356 bytes |
 
@@ -889,19 +889,19 @@ Each connection has at most one entry in the run queue. A message waits until it
 | Part | Calculation | Result |
 |---|---|---|
 | Apply, encode and walk the lists (A) | budget | 5 ms |
-| Wait for the flush interval or the round | max(20, 3 × 9.68) | 29.0 ms |
-| Two rounds | 2 × 3 × 9.68 | 58.1 ms |
+| Wait for the flush interval or the round | max(20, 3 × 8.97) | 26.9 ms |
+| Two rounds | 2 × 3 × 8.97 | 53.8 ms |
 | Timers, scheduler and collector pauses (R) | budget | 50 ms |
-| **Fan-out delay of a healthy connection** | | **142 ms**, target 250 ms |
+| **Fan-out delay of a healthy connection** | | **136 ms**, target 250 ms |
 
-One round takes T = 0.54 ms + 10,000 × 5.48 µs / 6 = 9.68 ms. The 108 ms that are left can absorb a larger R, or unit costs of 6.7 times the measured values instead of 3.
+One round takes T = 0.54 ms + 10,000 × 7.58 µs / 9 = 8.97 ms. The 114 ms that are left can absorb a larger R, or unit costs of 7.2 times the measured values instead of 3.
 
 #### Connections that are not healthy
 
 A write waits only when the socket's send buffer is full. The buffer holds between 1.3 seconds (busiest second, combined payload, 1,300 bytes of kernel overhead per write) and 6.9 seconds (average, raw payload, no overhead) of the reference streams. This range is an estimate. A connection is therefore healthy as long as the client has acknowledged everything that was sent more than about 1.3 seconds ago. A client that reads more slowly than the streams run is not healthy, even if it acknowledges all the time.
 
 - A write that waits 500 ms is possible on a connection that is not healthy, and the gateway does not close it yet. Its messages reach the socket up to 5 seconds late, and the client later still. After 5 seconds the age limit of [section 3](#3-fan-out) closes the connection.
-- The value of 142 ms is therefore no p99 over all deliveries. The p99 over all deliveries stays within 250 ms only while fewer than 1% of them go to connections that are not healthy. For the reference load this means fewer than 100 of the 10,000 clients.
+- The value of 136 ms is therefore no p99 over all deliveries. The p99 over all deliveries stays within 250 ms only while fewer than 1% of them go to connections that are not healthy. For the reference load this means fewer than 100 of the 10,000 clients.
 - `/metrics` counts the connections whose current write waits and shows the delay as a histogram, so that an operator can check this condition.
 
 ### Memory
@@ -941,26 +941,28 @@ The replay of the recorded messages gave W = 42.8. The formula gives 42.0.
 | Messages | 10,000 × 110.6 | 1.11 million per second |
 | Bandwidth, raw | 10,000 × (18,630 + 325 + 2,825) | 218 MB/s, 1.74 Gbit/s |
 | Bandwidth, combined | 10,000 × (22,870 + 442 + 2,825) | 261 MB/s, 2.09 Gbit/s |
-| CPU | 3 × 10,000 × 42.8 × 5.48 µs | 7.0 of 8 cores |
-| CPU, busiest second (W ≤ 50) | 3 × 10,000 × 50 × 5.48 µs | 8.2, more than the 8 cores |
-| CPU while the collector marks | 7.0 + 2 | 9.0, more than the 8 cores |
+| CPU | 3 × 10,000 × 42.8 × 7.58 µs | 9.7 of 12 cores |
+| CPU, busiest second (W ≤ 50) | 3 × 10,000 × 50 × 7.58 µs | 11.4 of 12 cores |
+| CPU while the collector marks | 9.7 + 3 | 12.7, more than the 12 cores |
 
-While the collector marks, and in the busiest second, the cores are saturated. A round then takes 29.0 ms, which is longer than the flush interval, and each write carries more frames. The delay above already assumes this. The CPU numbers leave out the feed, encoding, statistics, readers and pings, which do not grow with the number of messages times the number of clients.
+While the collector marks, the cores are saturated. A round then takes 26.9 ms, which is longer than the flush interval, and each write carries more frames. The delay above already assumes this. The CPU numbers leave out the feed, encoding, statistics, readers and pings, which do not grow with the number of messages times the number of clients.
 
 The choice of the flush interval follows from the same numbers.
 
 | Flush interval | Writes per client and second | Average added delay | Cores with S = 3 |
 |---|---|---|---|
-| none, one write per message (4.92 µs for a single frame) | 110.6 | 0 ms | 16.3 |
-| 0 ms, only what is ready together | 67.6 | 0 ms | 11.1 |
-| 10 ms | 58.4 | 2.3 ms | 9.6 |
-| **20 ms** | **42.8** | **7.6 ms** | **7.0** |
-| 50 ms | 19.9 | 23.6 ms | 3.3 |
+| none, one write per message (6.16 µs for a single frame) | 110.6 | 0 ms | 20.4 |
+| 0 ms, only what is ready together | 67.6 | 0 ms | 15.4 |
+| 10 ms | 58.4 | 2.3 ms | 13.3 |
+| **20 ms** | **42.8** | **7.6 ms** | **9.7** |
+| 50 ms | 19.9 | 23.6 ms | 4.5 |
+
+The first two rows are a little too high, because these writes would not need a timer.
 
 ### Sensitivity
 
 - *Event rate.* W cannot pass 1/f = 50, so five times the events cost about one sixth more writes. Bandwidth grows in proportion, to 7.8 Gbit/s raw and 9.6 Gbit/s combined. The network is the first limit.
-- *Unit costs.* With 3.4 times the measured values the 8 cores are full and D is 154 ms. D reaches 250 ms at 6.7 times. Each write then carries more frames. Connections are not lost.
+- *Unit costs.* With 3.7 times the measured values the 12 cores are full and D is 154 ms. D reaches 250 ms at 7.2 times. Each write then carries more frames. Connections are not lost.
 - *Several hot symbols.* Clients that split over symbols cause shorter rounds. Clients that subscribe to three symbols triple p.
 
 ### Not measured yet
@@ -980,7 +982,7 @@ The choice of the flush interval follows from the same numbers.
 
 `cmd/lfcapacity` will replace those assumptions that a single process can measure with values from the finished code.
 
-**Rejected.** A load test was ruled out for now, because this machine cannot carry it. A flush interval of 50 ms halves the CPU again but adds 16 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system. A shorter age limit, such as 250 ms, would bound the delay of every delivered message, but it would disconnect clients on a mobile network for each short pause.
+**Rejected.** A load test was ruled out for now, because this machine cannot carry it. With 8 cores the delay would be 174 ms, but the average load would already need 9.7 cores. A flush interval of 50 ms halves the CPU again but adds 16 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system. A shorter age limit, such as 250 ms, would bound the delay of every delivered message, but it would disconnect clients on a mobile network for each short pause.
 
 ## Packages
 
@@ -1210,7 +1212,7 @@ func (r *Registry) CloseAll(code ws.StatusCode, reason string)
 func (r *Registry) StopAccepting()
 
 // Drain sends each connection its own form of serverShutdown and closes them
-// evenly over the window.
+// evenly over the window. Without a notice it only closes them.
 func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration)
 
 func (r *Registry) Metrics() []metrics.Metric
