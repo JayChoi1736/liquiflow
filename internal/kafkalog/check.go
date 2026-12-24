@@ -44,6 +44,7 @@ type Check struct {
 	flush   string // last reading of flush.messages, "" if it is 1
 	flushAt time.Time
 	first   *identity
+	latest  identity
 	broken  error // the first ErrPlace
 }
 
@@ -60,14 +61,11 @@ func (c *Check) Use(cl kmsg.Requestor) {
 	c.kafka, c.flushAt = cl, time.Time{}
 }
 
-// Place returns where the log was in the first complete answer.
+// Place returns where the log was in the latest complete answer.
 func (c *Check) Place() feed.Place {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.first == nil {
-		return feed.Place{}
-	}
-	return c.first.place
+	return c.latest.place
 }
 
 // Bounds returns the log start offset, the end (the offset after the last
@@ -98,7 +96,7 @@ func (c *Check) Bounds(ctx context.Context) (start, end int64, epoch int32, err 
 		}
 		c.flushAt = time.Now()
 	}
-	if c.first == nil {
+	if c.latest = id; c.first == nil {
 		c.first = &id
 	}
 	if problem == "" && id != *c.first {

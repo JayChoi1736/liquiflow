@@ -286,14 +286,14 @@ func (b *Bridge) logSource() string {
 }
 
 // withoutSource returns a checkpoint that ends the source of the log. Only
-// the marks stay, so it needs no complete state.
+// the marks and the place stay, so it needs no complete state.
 func (b *Bridge) withoutSource() kafkalog.Checkpoint {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	cp := b.checkpointLocked()
 	marks := b.state.Marks()
 	marks.Raise(b.unsure)
-	return kafkalog.Checkpoint{Epoch: cp.Epoch, Offset: cp.Offset, Seq: cp.Seq, Events: []json.RawMessage{}, Marks: marks}
+	return kafkalog.Checkpoint{Epoch: cp.Epoch, Offset: cp.Offset, Seq: cp.Seq, Events: []json.RawMessage{}, Marks: marks, Place: cp.Place}
 }
 
 // recorded reports whether an accepted hello was acknowledged since resume.

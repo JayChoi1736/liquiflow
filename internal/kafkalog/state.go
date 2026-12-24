@@ -26,9 +26,11 @@ type Checkpoint struct {
 
 	Marks
 	// Source names the ID file whose IDs the log has recorded without a loss,
-	// "" for none. Place is where the log was then.
-	Source string     `json:"source,omitempty"`
-	Place  feed.Place `json:"place,omitzero"`
+	// "" for none.
+	Source string `json:"source,omitempty"`
+	// Place is the log that Offset belongs to, with or without a source. It is
+	// zero only in the checkpoints of older bridges.
+	Place feed.Place `json:"place,omitzero"`
 	// Units has every symbol that the source has ever had.
 	Units map[string]Units `json:"units,omitempty"`
 	// LastTrade is the newest recorded trade per symbol whose action has
@@ -156,7 +158,7 @@ func (s *State) Offset() int64 { return s.offset }
 // Epoch returns the newest epoch in the log, "" if none.
 func (s *State) Epoch() string { return s.newestEpoch }
 
-// Source returns the source of the log, "" for none, and its place.
+// Source returns the source of the log, "" for none, and the place of the log.
 func (s *State) Source() (string, feed.Place) { return s.source, s.place }
 
 // Marks returns the highest values in the log.
@@ -224,9 +226,9 @@ func (s *State) Skip(offset int64) {
 func (s *State) Miss() { s.wait() }
 
 // LoseSource forgets everything that only counts together with the source.
-// The marks stay.
+// The marks and the place stay.
 func (s *State) LoseSource() {
-	s.setSource("", feed.Place{})
+	s.setSource("")
 	s.wait()
 }
 
@@ -236,13 +238,13 @@ func (s *State) wait() {
 	s.books = map[string]*symbolState{}
 }
 
-func (s *State) setSource(source string, place feed.Place) {
+func (s *State) setSource(source string) {
 	if source != s.source {
 		s.units = map[string]Units{}
 		s.lastTrade = map[string]TradeID{}
 		s.open = nil
 	}
-	s.source, s.place = source, place
+	s.source = source
 }
 
 // endActions ends the open action of sym, or of every symbol if sym is "".
@@ -310,11 +312,12 @@ func (s *State) applyHello(ev feed.Event) {
 	}
 	s.endActions("")
 	// Only a source that nobody has used can begin in a log that has none.
-	source, place := ev.LogSource, ev.LogPlace
+	source := ev.LogSource
 	if source != s.source && (s.source != "" || !h.Unused) {
-		source, place = "", feed.Place{}
+		source = ""
 	}
-	s.setSource(source, place)
+	s.setSource(source)
+	s.place = ev.LogPlace
 	s.marks.Raise(MarksOf(ev))
 	if h.Run == "" {
 		return

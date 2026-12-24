@@ -123,10 +123,10 @@ func (s *Source) start(ctx context.Context) (position, error) {
 	}
 }
 
-// tryRestore restores the latest checkpoint if it has a hello, the log
-// still holds the event after it, and it covers every offset below lostAt
-// (where sync was lost). ok is false if there is no such checkpoint; pos is
-// then where a source without state begins.
+// tryRestore restores the latest checkpoint if it has a hello, does not name
+// another topic, the log still holds the event after it, and it covers every
+// offset below lostAt (where sync was lost). ok is false if there is no such
+// checkpoint; pos is then where a source without state begins.
 func (s *Source) tryRestore(ctx context.Context, lostAt int64) (pos position, ok bool, err error) {
 	// The checkpoint first: what it covers is then below the end.
 	cp, found, err := LatestCheckpoint(ctx, s.Opts, s.CheckpointTopic, s.Topic)
@@ -138,7 +138,15 @@ func (s *Source) tryRestore(ctx context.Context, lostAt int64) (pos position, ok
 		return position{}, false, err
 	}
 	next := cp.Offset + 1
-	if !found || next < start || next > end || next < lostAt {
+	usable := found && next >= start && next <= end && next >= lostAt
+	if usable && cp.Place.Topic != (feed.TopicID{}) { // an older bridge names none
+		present, err := topicID(ctx, s.Opts, s.Topic)
+		if err != nil {
+			return position{}, false, err
+		}
+		usable = cp.Place.Topic == present
+	}
+	if !usable {
 		return position{from: start, lostAt: start}, false, nil
 	}
 	events, err := cp.Parse()

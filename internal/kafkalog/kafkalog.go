@@ -24,6 +24,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/JayChoi1736/liquiflow/internal/feed"
 )
 
 // Default topic names.
@@ -97,6 +99,24 @@ func LatestCheckpoint(ctx context.Context, opts []kgo.Opt, topic, events string)
 			return cp, ok, nil
 		}
 	}
+}
+
+// topicID returns the ID that Kafka shows for topic, zero if it does not exist.
+func topicID(ctx context.Context, opts []kgo.Opt, topic string) (feed.TopicID, error) {
+	cl, err := kgo.NewClient(opts...)
+	if err != nil {
+		return feed.TopicID{}, err
+	}
+	defer cl.Close()
+	topics, err := kadm.NewClient(cl).ListTopics(ctx, topic)
+	if err != nil {
+		return feed.TopicID{}, err
+	}
+	t := topics[topic]
+	if errors.Is(t.Err, kerr.UnknownTopicOrPartition) {
+		return feed.TopicID{}, nil
+	}
+	return feed.TopicID(t.ID), t.Err
 }
 
 // bounds returns the log start offset and high watermark of the partition.

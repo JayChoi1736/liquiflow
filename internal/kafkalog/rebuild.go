@@ -11,11 +11,13 @@ import (
 )
 
 // Rebuild returns the state after the last record of the log, from the latest
-// checkpoint and the records after it. If the log has a source, lost says why
-// these records do not prove that nothing of the source is missing; it is ""
-// if they do. stale says that the latest checkpoint is not from this log, so it
-// must be replaced before new records reach its offset. acked is the offset
-// after the last record that Kafka has ever acknowledged to this program.
+// checkpoint and the records after it. If that checkpoint does not name this
+// topic, or its offset does not fit, stale is set: only its marks count, the
+// state comes from every record that Kafka still has, and the checkpoint must be
+// replaced before new records reach its offset. If the log has a source, lost
+// says why these records do not prove that nothing of the source is missing; it
+// is "" if they do. acked is the offset after the last record that Kafka has
+// ever acknowledged to this program.
 func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *State, lost string, stale bool, err error) {
 	// The checkpoint first: what it covers is then below the end.
 	cp, found, err := LatestCheckpoint(ctx, opts, c.CheckpointTopic, c.Topic)
@@ -32,38 +34,47 @@ func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *Sta
 		lost = fmt.Sprintf("the log ends at %d, but Kafka has acknowledged records up to %d", end, acked)
 	}
 
+	place := c.Place()
 	s = NewState()
 	from := start
 	switch {
 	case !found && start == 0:
 	case !found:
 		lost = fmt.Sprintf("there is no checkpoint and the log begins at %d", start)
-	case cp.Offset < end && start <= cp.Offset+1:
+	// An offset means nothing in another topic, also if it has a record there.
+	case cp.Place.Topic == place.Topic && cp.Offset < end && start <= cp.Offset+1:
 		if s, err = RestoreState(cp); err != nil {
 			return nil, "", false, fmt.Errorf("checkpoint at offset %d: %w", cp.Offset, err)
 		}
 		from = cp.Offset + 1
 	default:
 		stale = true
-		lost = fmt.Sprintf("the checkpoint is at %d, but the log has the offsets %d to %d", cp.Offset, start, end-1)
-		s.marks, s.newestEpoch = cp.Marks, cp.Epoch
+		lost = fmt.Sprintf("the checkpoint is at %d of topic %s, but the log has the offsets %d to %d of topic %s",
+			cp.Offset, cp.Place.Topic, start, end-1, place.Topic)
 	}
 	unread, err := readTo(ctx, opts, c.Topic, from, end, s, !found)
 	if err != nil {
 		return nil, "", false, err
 	}
+	if stale {
+		s.Raise(cp.Marks)
+		s.newestEpoch = max(s.newestEpoch, cp.Epoch)
+	}
 	if lost == "" {
 		lost = unread
 	}
-	source, place := s.Source()
-	if lost == "" && place != c.Place() {
-		lost = fmt.Sprintf("the log was recorded at %+v and is now at %+v", place, c.Place())
+	source, recorded := s.Source()
+	if lost == "" && recorded != place {
+		lost = fmt.Sprintf("the log was recorded at %+v and is now at %+v", recorded, place)
 	}
 	// Without a source there is nothing to lose. A checkpoint without one has
-	// ended the source of the records around it.
-	if source == "" && cp.Source == "" && (found || !s.sourced) {
+	// ended the source of the records around it. After it has turned out to be
+	// from another log, a hello that names another place has no source either.
+	none := source == "" || stale && recorded != place
+	if none && cp.Source == "" && (found || !s.sourced) {
 		lost = ""
 	}
+	s.place = place
 	return s, lost, stale, nil
 }
 
