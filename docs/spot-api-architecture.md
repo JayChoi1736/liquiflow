@@ -1328,7 +1328,7 @@ These conventions apply to all work items.
 - SBE uses the exponent -8 for prices and quantities, so its mantissas are the JSON digits without the point.
 - `E` of trade and depth events is the engine's `ts` of the newest event included. Depth batches end at the same record on every gateway, so `U`, `u` and `E` are equal everywhere. Partial depth streams use the same windows. `E` of timed streams is the feed time of the values, so all event times on a connection come from one clock.
 - `T` of a trade is its `ts`. `T` of an aggregate trade is the `ts` of its first trade. A time range selects aggregates by this `T` and never cuts one. The buyer is the maker when `aggressor` is `sell`.
-- Kline and ticker streams send at the same record on every gateway (gateway rule 11). Gateways that have the same history therefore send the same messages. Only the first arrays of a gateway that has just started can differ, because it does not know yet what has changed.
+- Kline and ticker streams send at the same record on every gateway (gateway rule 11). Gateways that have the same history therefore send the same messages, also when one of them has just started. Only the first arrays after a restore can differ. The gateway has sent none during the restore, so they list every change since it began to serve.
 
 ## Work items
 
@@ -1454,7 +1454,7 @@ The replies to control messages have the documented form. Binance shows the `id`
 | `B` of a kline | `"0"`, because the field has no meaning |
 | A ticker without trades in its window | All prices and quantities are 0, and `F` and `L` are -1 |
 | `@avgPrice` while the price stays the same | One message per second |
-| "Changed" in `!miniTicker@arr` and `!ticker_*@arr` | A field other than `E`, `O` and `C` differs from the array that had the symbol last. A trade that leaves the window is a change too. If no symbol has changed, there is no message. |
+| "Changed" in `!miniTicker@arr` and `!ticker_*@arr` | A trade has entered or left the window of the symbol since the last second in which the gateway knew the window, or else since the gateway began to serve. If no symbol has changed, there is no message. The first `!miniTicker@arr` after a restore can lack a symbol whose only change is a trade that left the 24 hours more than a minute before the restore ended. |
 | `Origin` header | Ignored. The data is public, and there are no cookies. |
 
 ### SBE streams

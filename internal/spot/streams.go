@@ -69,6 +69,7 @@ type Streams struct {
 	// Only for the feed goroutine.
 	symbols map[*market.Symbol]*symbolStreams
 	buf     []byte // reused for each payload
+	serving bool   // since the last restart, State has answered in a call of OnTime
 }
 
 // symbolStreams has the streams of one symbol and its open depth batches.
@@ -251,7 +252,10 @@ func (s *Streams) OnRemoved(sym *market.Symbol) {
 }
 
 // OnRestart implements market.Listener.
-func (s *Streams) OnRestart() { s.Registry.CloseAll(statusRestart, restartReason) }
+func (s *Streams) OnRestart() {
+	s.serving = false
+	s.Registry.CloseAll(statusRestart, restartReason)
+}
 
 // target is a stream that a client has asked for.
 type target struct {

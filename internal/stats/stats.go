@@ -110,6 +110,7 @@ func (s *Stats) OnUpdate(u *market.Update) {
 func (s *Stats) OnTime(sym *market.Symbol, ts int64) {
 	sy := s.symbol(sym)
 	sy.mu.Lock()
+	s.follow(sym, sy) // first, because it can forget the time
 	sy.time = max(sy.time, ts)
 	sy.mu.Unlock()
 	if s.next != nil {
@@ -245,6 +246,37 @@ func (s *Stats) view(sym *market.Symbol, f func(sy *symbol, source string) error
 
 // Time returns the feed time of the symbol, with which every window ends.
 func (v *View) Time() int64 { return v.sy.time }
+
+// Moment is a feed time of a symbol and its newest trade at that time.
+type Moment struct{ time, last int64 }
+
+// Now returns the moment of the last OnTime or trade of sym, also while View
+// fails.
+func (s *Stats) Now(sym *market.Symbol) Moment {
+	sy := s.symbol(sym)
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	return Moment{sy.time, sy.last.ID}
+}
+
+// Now returns the moment of the view.
+func (v *View) Now() Moment { return Moment{v.sy.time, v.sy.last.ID} }
+
+// DayChanged reports whether a trade has entered or left the window of Day
+// since m. It needs a view for which Day succeeds.
+func (v *View) DayChanged(m Moment) bool { return v.changed(m, &v.sy.seconds, day) }
+
+// WindowChanged is DayChanged for the window of Window.
+func (v *View) WindowChanged(size time.Duration, m Moment) bool {
+	return v.changed(m, &v.sy.minutes, int64(size))
+}
+
+// changed looks for the trades that have left the window in the bars of ser. If
+// the memory begins after the window of m did, it does not know the first ones.
+func (v *View) changed(m Moment, ser *series, size int64) bool {
+	bars := ser.from(floor(m.time-size, ser.step))
+	return v.sy.last.ID != m.last || len(bars) > 0 && bars[0].T < floor(v.sy.time-size, ser.step)
+}
 
 // Restored reports whether the restore of older trades has ended. A value that
 // fails with market.ErrTrades after that needs trades that will never arrive.

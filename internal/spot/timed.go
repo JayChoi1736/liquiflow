@@ -57,9 +57,9 @@ type timedStreams struct {
 	mini, day, avg *stream
 	rolling        []*stream // in the order of rollingWindows
 
-	time  int64       // feed time of the last call of OnTime
-	due   bool        // the tickers of this second have not been sent
-	shown []stats.Bar // for each of arrayNames, the numbers that it has shown last
+	time int64          // feed time of the last call of OnTime
+	due  bool           // the tickers of this second have not been sent
+	seen []stats.Moment // for each of arrayNames, up to when it has listed the changes
 }
 
 type klineStream struct {
@@ -70,7 +70,7 @@ type klineStream struct {
 }
 
 func newTimedStreams(open func(kind string) *stream) timedStreams {
-	t := timedStreams{mini: open("miniTicker"), day: open("ticker"), avg: open("avgPrice"), shown: make([]stats.Bar, len(arrayNames))}
+	t := timedStreams{mini: open("miniTicker"), day: open("ticker"), avg: open("avgPrice"), seen: make([]stats.Moment, len(arrayNames))}
 	for _, w := range rollingWindows {
 		t.rolling = append(t.rolling, open("ticker_"+w.name))
 	}
@@ -87,6 +87,13 @@ func newTimedStreams(open func(kind string) *stream) timedStreams {
 // all symbols, because one array has them all.
 func (s *Streams) OnTime(sym *market.Symbol, ts int64) {
 	y := s.of(sym)
+	if s.serving = s.serving || s.State.Err() == nil; !s.serving {
+		// Nobody has a stream, so what has happened until now is no change.
+		now := s.Stats.Now(sym)
+		for i := range y.seen {
+			y.seen[i] = now
+		}
+	}
 	s.sendKlines(y, ts)
 	y.time, y.due = ts, true
 	symbols := s.State.Symbols()
@@ -157,7 +164,8 @@ func (s *Streams) sendKline(y *symbolStreams, k *klineStream, v *stats.View) {
 }
 
 // sendTickers sends the tickers and the average prices. An array has only the
-// symbols whose numbers differ from those that it has shown last.
+// symbols for which a trade has entered or left the window since the last
+// second in which it was known, or else since the gateway began to serve.
 func (s *Streams) sendTickers(symbols []*market.Symbol) {
 	changed := make([][]payload, len(arrayNames))
 	for _, sym := range symbols {
@@ -165,25 +173,22 @@ func (s *Streams) sendTickers(symbols []*market.Symbol) {
 		// As in sendKlines, an error means that there is nothing to send yet.
 		_ = s.Stats.View(sym, func(v *stats.View) {
 			now := v.Time()
-			send := func(st *stream, array int, numbers stats.Bar, encode payload) {
+			send := func(st *stream, array int, differs bool, encode payload) {
 				s.publish(st, encode)
-				if y.shown[array] != numbers {
-					y.shown[array] = numbers
+				if differs {
 					changed[array] = append(changed[array], encode)
 				}
+				y.seen[array] = v.Now()
 			}
 			if t, err := v.Day(); err == nil {
-				numbers := stats.Bar{Open: t.Open, High: t.High, Low: t.Low, Close: t.Close, Volume: t.Volume, Quote: t.Quote}
-				send(y.mini, 0, numbers, func(dst []byte, unit time.Duration) []byte { return y.appendMiniTicker(dst, now, &t, unit) })
+				send(y.mini, 0, v.DayChanged(y.seen[0]), func(dst []byte, unit time.Duration) []byte { return y.appendMiniTicker(dst, now, &t, unit) })
 				if _, best, err := s.State.BBO(sym); err == nil {
 					s.publish(y.day, func(dst []byte, unit time.Duration) []byte { return y.appendTicker(dst, now, &t, &best, unit) })
 				}
 			}
 			for i, w := range rollingWindows {
 				if t, err := v.Window(w.size); err == nil {
-					numbers := t.Bar
-					numbers.T = 0
-					send(y.rolling[i], 1+i, numbers, func(dst []byte, unit time.Duration) []byte { return y.appendRollingTicker(dst, now, w.name, &t, unit) })
+					send(y.rolling[i], 1+i, v.WindowChanged(w.size, y.seen[1+i]), func(dst []byte, unit time.Duration) []byte { return y.appendRollingTicker(dst, now, w.name, &t, unit) })
 				}
 			}
 			if a, err := v.AvgPrice(sym); err == nil {
