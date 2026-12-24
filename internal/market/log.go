@@ -27,7 +27,8 @@ const (
 	// which can have those of several days before Kafka compacts it.
 	checkpointTimeout = 2 * time.Minute
 	// maxHeld is how many records wait in memory for the check of a new
-	// connection. A gateway that is further behind starts again.
+	// connection. A gateway that is further behind starts again, from a
+	// checkpoint that is not further from the end.
 	maxHeld = 100_000
 )
 
@@ -38,7 +39,7 @@ var (
 	errLost       = errors.New("Kafka has lost records that this gateway has read")
 	errConnection = errors.New("connection to Kafka lost")
 	errBehind     = errors.New("this gateway has missed records")
-	errCheckpoint = errors.New("the latest checkpoint does not fit the log")
+	errCheckpoint = errors.New("no checkpoint fits the log")
 )
 
 // Log reads the event log for a State and proves that the State has read it to
@@ -54,9 +55,10 @@ type Log struct {
 	opts  []kgo.Opt
 	check kafkalog.Check
 
-	// Tests change the answers and wait longer.
+	// Tests change the answers, wait longer and hold fewer records.
 	ask      func(kmsg.Requestor) kmsg.Requestor
 	patience time.Duration // of a request
+	maxHeld  int64
 
 	mu       sync.Mutex
 	requests []chan error // wait for a question that has not been sent yet
@@ -88,7 +90,7 @@ func NewLog(s *State, opts []kgo.Opt, topic, checkpoints string) *Log {
 	l := &Log{
 		state: s, opts: opts, check: kafkalog.Check{Topic: topic, CheckpointTopic: checkpoints},
 		ask: func(k kmsg.Requestor) kmsg.Requestor { return k }, patience: time.Second,
-		wake: make(chan struct{}, 1),
+		maxHeld: maxHeld, wake: make(chan struct{}, 1),
 	}
 	s.log = l
 	s.prove(errNotProven, time.Time{})
@@ -354,7 +356,7 @@ func (l *Log) begin(ctx context.Context) (from int64, err error) {
 		return 0, err
 	case end < max(l.next, l.end):
 		return 0, fmt.Errorf("%w: the log ends at %d, but has ended at %d", errLost, end, max(l.next, l.end))
-	case start > l.next || end-l.next > maxHeld:
+	case start > l.next || end-l.next > l.maxHeld:
 		l.passed = false
 		l.state.reset()
 		return 0, fmt.Errorf("%w: it is at %d, the log has %d to %d", errBehind, l.next, start, end)
@@ -385,20 +387,26 @@ func (l *Log) beginAnew(ctx context.Context) (from int64, err error) {
 	}
 	place := l.check.Place()
 	l.state.setPlace(place)
-	if !found {
-		l.next = start
-		return start, nil
+	next := start
+	if found {
+		// Without a source nothing is promised, but an offset means nothing in
+		// another topic. The bridge replaces a checkpoint that does not fit.
+		usable := cp.Place == place || l.state.cfg.Source == SourceAny && cp.Place.Topic == place.Topic
+		if !usable || cp.Offset >= end || cp.Offset+1 < start {
+			return 0, fmt.Errorf("%w: the latest is at %d of %+v, the log has %d to %d of %+v", errCheckpoint, cp.Offset, cp.Place, start, end, place)
+		}
+		next = cp.Offset + 1
 	}
-	// Without a source nothing is promised, but an offset means nothing in
-	// another topic. The bridge replaces a checkpoint that does not fit.
-	usable := cp.Place == place || l.state.cfg.Source == SourceAny && cp.Place.Topic == place.Topic
-	if !usable || cp.Offset >= end || cp.Offset+1 < start {
-		return 0, fmt.Errorf("%w: it is at %d of %+v, the log has %d to %d of %+v", errCheckpoint, cp.Offset, cp.Place, start, end, place)
+	if end-next > l.maxHeld {
+		return 0, fmt.Errorf("%w: more than %d records follow from offset %d", errCheckpoint, l.maxHeld, next)
+	}
+	l.next = next
+	if !found {
+		return start, nil
 	}
 	if err := l.state.Restore(cp); err != nil {
 		return 0, fmt.Errorf("checkpoint at offset %d: %w", cp.Offset, err)
 	}
-	l.next = cp.Offset + 1
 	return max(start, cp.Offset), nil
 }
 
@@ -443,9 +451,9 @@ func (s *session) take(r *kgo.Record) error {
 			return fmt.Errorf("%w: another record is at offset %d now", errLost, r.Offset)
 		}
 		s.last = r
-	case s.open || !s.passed: // before the first check, nobody sees the state
+	case s.open:
 		s.apply(r)
-	case len(s.held) == maxHeld:
+	case int64(len(s.held)) == s.maxHeld:
 		s.passed = false
 		return fmt.Errorf("%w: too many wait for the check", errBehind)
 	default:

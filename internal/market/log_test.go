@@ -31,6 +31,7 @@ type rig struct {
 	opts    []kgo.Opt
 	writer  *kgo.Client
 	written int // events of the recorder
+	maxHeld int // of new gateways, 0 for the normal limit
 
 	mu     sync.Mutex
 	change func(kmsg.Request, kmsg.Response) error
@@ -179,6 +180,14 @@ func (r *rig) checkpoint(offset int) {
 	}
 }
 
+// deleteBefore deletes the records before offset, as Kafka does with old ones.
+func (r *rig) deleteBefore(offset int) {
+	r.t.Helper()
+	if err := r.cluster.DeleteRecords(kafkalog.DefaultTopic, kafkalog.Partition, int64(offset)); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 // restartKafka raises the leader epoch as a new process of the broker does,
 // and cuts all connections.
 func (r *rig) restartKafka() {
@@ -204,6 +213,9 @@ func (r *rig) gateway(maxAge time.Duration) *reader {
 	g.log = NewLog(g.State, r.opts, kafkalog.DefaultTopic, kafkalog.DefaultCheckpointTopic)
 	g.log.ask = func(k kmsg.Requestor) kmsg.Requestor { return asker{k, r} }
 	g.log.patience = 15 * time.Second // the machine may be busy
+	if r.maxHeld > 0 {
+		g.log.maxHeld = int64(r.maxHeld)
+	}
 	g.start()
 	return g
 }
@@ -267,6 +279,28 @@ func (g *reader) isCurrent() {
 		if newest := trades[len(trades)-1].ID; err != nil || !ok || last.ID != newest {
 			t.Fatalf("last trade of %s is %d, %v, %v; want %d", sym.Name, last.ID, ok, err, newest)
 		}
+	}
+}
+
+// heardOnce checks that the listener has got, after its first calls, each call
+// for the records behind the checkpoint at offset once and in order. -1 stands
+// for the whole log.
+func (g *reader) heardOnce(first, offset int) {
+	g.r.t.Helper()
+	want := newTap()
+	s := NewState(want, g.cfg)
+	s.setPlace(g.r.place)
+	if offset >= 0 {
+		if err := s.Restore(g.r.at(offset)); err != nil {
+			g.r.t.Fatal(err)
+		}
+	}
+	for _, ev := range g.r.events[offset+1:] {
+		s.Apply(ev)
+	}
+	g.stop()
+	if got := g.tap.calls[0][first:]; !slices.Equal(got, want.calls[0]) {
+		g.r.t.Fatalf("the listener has heard %d calls, want these %d:\n%s", len(got), len(want.calls[0]), strings.Join(want.calls[0], "\n"))
 	}
 }
 
@@ -555,37 +589,112 @@ func TestConnectionIsLost(t *testing.T) {
 	checkOrder(t, g.tap, 1)
 }
 
-// A connection is lost before the first check has passed. The gateway reads the
-// log again from its beginning and accepts the older hellos in it again.
+// Nobody hears of a record before the check has passed, wherever a gateway
+// begins to read. Here the newest record is older than the last restart of
+// Kafka until another one arrives. What a gateway has read over a connection
+// that ends before that does not count.
+func TestStartWaitsForTheCheck(t *testing.T) {
+	for _, name := range []string{"whole log", "checkpoint", "again from a checkpoint"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newRig(t)
+			var g *reader
+			offset, restored := -1, int64(0)
+			if name != "whole log" {
+				if name != "checkpoint" {
+					g = r.gateway(0)
+					g.serves()
+					g.stop()
+					r.more(20)
+				}
+				offset = len(r.events) - 1
+				restored = r.at(offset).Marks.MaxID
+				r.checkpoint(offset)
+			}
+			for range 3 { // each hello of the run has a higher last_id
+				r.connect(r.engine, all)
+				r.more(20)
+			}
+			r.restartKafka()
+			first, closed := 0, 0
+			if g == nil {
+				g = r.gateway(0)
+			} else {
+				first, _ = g.heard()
+				closed = 1
+				r.deleteBefore(offset + 1)
+				g.start()
+			}
+			for range 3 {
+				g.refuses(errOldRecord)
+				if calls, _ := g.heard(); calls != first || g.maxID() > restored {
+					t.Fatalf("%d calls for records that are not proven, highest ID %d after %d", calls-first, g.maxID(), restored)
+				}
+				r.conns.cut()
+				time.Sleep(20 * time.Millisecond)
+			}
+			r.more(110) // a second has to begin after the start
+			g.serves()
+			g.isCurrent()
+			g.closed(closed)
+			g.heardOnce(first, offset)
+		})
+	}
+}
+
+// polled counts the records of the log that clients have read.
+type polled struct{ atomic.Int64 }
+
+func (p *polled) OnFetchRecordUnbuffered(r *kgo.Record, polled bool) {
+	if polled && r.Topic == kafkalog.DefaultTopic {
+		p.Add(1)
+	}
+}
+
+// A connection is lost when the gateway has read the whole log and waits for
+// the first answer. It reads the log again.
 func TestStartIsInterrupted(t *testing.T) {
 	t.Parallel()
 	r := newRig(t)
-	for range 3 { // each hello of the run has a higher last_id
-		r.connect(r.engine, all)
-		r.more(20)
-	}
-	applied := make(chan struct{})
+	var read polled
+	r.opts = append(r.opts, kgo.WithHooks(&read))
 	var ends atomic.Int32
 	r.answer(func(req kmsg.Request, _ kmsg.Response) error {
 		if req, ok := req.(*kmsg.ListOffsetsRequest); ok && req.Topics[0].Partitions[0].Timestamp == -1 && ends.Add(1) == 2 {
-			select {
-			case <-applied:
-			case <-time.After(10 * time.Second):
+			for deadline := time.Now().Add(10 * time.Second); read.Load() < int64(len(r.events)) && time.Now().Before(deadline); {
+				time.Sleep(5 * time.Millisecond)
 			}
+			time.Sleep(20 * time.Millisecond) // the gateway takes what the client has read
 			r.conns.cut()
 		}
 		return nil
 	})
 	g := r.gateway(0)
-	g.wait("the last hello is applied", func() bool {
-		g.feed.Lock()
-		defer g.feed.Unlock()
-		return g.epoch == r.events[len(r.events)-1].Epoch
-	})
-	close(applied)
 	g.serves()
 	g.isCurrent()
 	g.closed(0)
+	g.heardOnce(0, -1)
+	if n := int(read.Load()); n < 2*len(r.events) {
+		t.Fatalf("the gateway has read %d records, want %d twice", n, len(r.events))
+	}
+}
+
+// More records than may wait for the check follow the latest checkpoint, or
+// there is none. The gateway waits for the next one.
+func TestCheckpointIsFarBack(t *testing.T) {
+	t.Parallel()
+	r := newRig(t)
+	r.maxHeld = len(r.events) - 20
+	r.gateway(0).refuses(errCheckpoint)
+	r.checkpoint(5)
+	g := r.gateway(0)
+	g.refuses(errCheckpoint)
+	offset := len(r.events) - 1
+	r.checkpoint(offset)
+	r.more(110)
+	g.serves()
+	g.isCurrent()
+	g.heardOnce(0, offset)
 }
 
 // Kafka has deleted records that a gateway needs. It starts again from a
@@ -600,12 +709,7 @@ func TestGatewayIsBehind(t *testing.T) {
 	old := len(r.events) - 1
 	r.checkpoint(old)
 	r.more(50)
-	deleteBefore := func(offset int) {
-		if err := r.cluster.DeleteRecords(kafkalog.DefaultTopic, kafkalog.Partition, int64(offset)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	deleteBefore(old + 2) // the record after the checkpoint is gone
+	r.deleteBefore(old + 2) // the record after the checkpoint is gone
 	g.start()
 	g.refuses(errCheckpoint)
 	g.closed(1)
@@ -613,7 +717,7 @@ func TestGatewayIsBehind(t *testing.T) {
 	r.more(110)
 	g.serves()
 	g.isCurrent()
-	deleteBefore(len(r.events)) // everything that it has read: this is no loss
+	r.deleteBefore(len(r.events)) // everything that it has read: this is no loss
 	r.conns.cut()
 	r.more(1)
 	g.isCurrent()
