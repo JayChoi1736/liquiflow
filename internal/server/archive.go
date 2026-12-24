@@ -176,6 +176,9 @@ func (s *Server) metrics() []metrics.Metric {
 			ms = append(ms, metrics.Metric{Name: "liquiflow_kafka_consumer_lag_records", Type: "gauge", Help: "Event log records not yet read by this gateway: partition high watermark minus the next offset to read, as of the latest fetch.", Value: lag})
 		}
 	}
+	if s.Fanout != nil {
+		ms = append(ms, s.Fanout.Metrics()...)
+	}
 	return ms
 }
 

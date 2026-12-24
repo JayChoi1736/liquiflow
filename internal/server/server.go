@@ -20,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/metrics"
@@ -50,6 +51,9 @@ type Server struct {
 	// KafkaLag reports the event log consumer lag in records (ok false
 	// while unknown); nil when the gateway does not read from Kafka.
 	KafkaLag func() (records int64, ok bool)
+	// Fanout holds the WebSocket connections of the spot API, which has no
+	// endpoints yet. /metrics shows its counters unless it is nil.
+	Fanout *fanout.Registry
 
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
