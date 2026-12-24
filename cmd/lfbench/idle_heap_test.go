@@ -263,9 +263,10 @@ func TestIdleHeapMeasurement(t *testing.T) {
 	if off < float64(queueBytes) {
 		t.Errorf("uncompressed connection costs %.0f B, less than its %d B queue", off, queueBytes)
 	}
-	// A fixed limit cannot hold for every Go version. 95% leaves room for the
-	// noise of the two measurements, and is above 1 MiB with Go 1.26.
-	if want := 0.95 * compressor; on-off < want {
-		t.Errorf("compression adds %.0f B per connection, want at least %.0f B, 95%% of a compressor", on-off, want)
+	// The 1 MiB floor holds for every Go version, so Go 1.27 fails here: its
+	// compressor is smaller. `make test` runs the version in go.mod. The 95%
+	// leaves room for the noise of the two measurements.
+	if want := max(1<<20, 0.95*compressor); on-off < want {
+		t.Errorf("compression adds %.0f B per connection with %s, want at least %.0f B, the larger of 1 MiB and 95%% of a compressor", on-off, runtime.Version(), want)
 	}
 }
