@@ -642,32 +642,32 @@ The mode of each stream follows from its content. A message that contains the co
 
 **Decision.** Each gateway computes derived data in memory from the same events. ClickHouse stores history and restores a gateway. Kafka restores only the book and the IDs.
 
-**Why.** Three symbols cost each gateway about 30 MB and little CPU, all gateways get the same values from the same log, and no further service can fail.
+**Why.** Three symbols cost each gateway about 45 MB and little CPU, all gateways get the same values from the same log, and no further service can fail.
 
 | Data | Live source | After a gateway restart |
 |---|---|---|
 | Full book, best bid and ask | `book` + `level` | Kafka checkpoint, then the log |
 | Recent trades and aggregate trades, last 10,000 per symbol | `trade` | ClickHouse `md.trades` |
-| 1-second bars, last 24 hours | trades | `md.trades` |
-| 1-minute bars, last 8 days | 1-second bars | `md.klines_1m` |
-| Current bar of each kline interval, for UTC and UTC+8 | trades | both tables |
+| 1-second bars, last 24 hours and 1 minute | trades | `md.trades` |
+| 1-minute bars, last 32 days | trades | `md.klines_1m`, and `md.trades` for the minutes that it lacks |
+| Current bar of each kline interval, in every time zone | 1-second bars for `1s`, 1-minute bars for the others | follows from the bars |
 | 24-hour ticker, 5-minute average price | 1-second bars | follows from the bars |
 | Rolling windows (1 minute to 7 days), trading day | 1-minute bars | follows from the bars |
 | Klines, trades and aggregate trades that are older than the memory | ClickHouse query | no state |
 | Klines in other time zones | 1-minute bars, and ClickHouse for the part before them | no state |
 
 - For the streams, the gateway recomputes each window from its bars once per second. For a request, it recomputes the window when it answers. A stored value could be one second old, and its `lastId` could be lower than a trade that the client has seen. A day has 1,440 minute bars per symbol, so no incremental window structure is needed. The 24-hour ticker uses second bars only for the incomplete minute at each end.
-- The 24-hour ticker moves in steps of 1 second. Its `openTime` is the start of a second.
-- One bar needs about 100 bytes. Three symbols need about 30 MB.
+- The 24-hour ticker moves in steps of 1 second. Its `openTime` is the start of a second, so the window is up to 999 ms longer than 24 hours. A rolling window begins at a minute, as documented. The trading day ends with the last millisecond of the day.
+- One bar needs 112 bytes, and only bars with trades are kept. One day and one minute of seconds and 32 days of minutes are at most 132,540 bars per symbol, so three symbols need up to 45 MB, and up to 56 MB while Go enlarges the lists. 32 days are enough for the longest month, so every current bar is the sum of bars that are in memory.
 - An aggregate trade is complete when the `level` event of its action arrives. It needs no timer.
 - `internal/market` holds one mutex per symbol. A REST request copies its levels under that mutex and encodes them after it.
 - A trade whose ID is not higher than the last one is ignored. This removes duplicates in memory. ClickHouse removes them with `FINAL`.
 
-**ClickHouse.** `md.trades` gets the columns `tid`, `aid`, `prev` and `source` and a `minmax` index on `tid`. A new table, `md.klines_1m`, holds one bar per source, symbol and minute, with the first and last `tid` and the `prev` of the first trade. Every query of the new endpoints asks for one source.
+**ClickHouse.** `md.trades` gets the columns `tid`, `aid`, `prev` and `source` and a `minmax` index on `tid` and on `aid`. A new table, `md.klines_1m`, holds one bar per source, symbol and minute, with the first and last `tid` and the `prev` of the first trade. Every query of the new endpoints asks for one source.
 
-- A refreshable materialized view with `REFRESH EVERY 1 HOUR APPEND` fills it from the rows of `md.trades FINAL` with `tid` > 0. The table is a `ReplacingMergeTree`, so a bar that is written again replaces the old one. Queries read it with `FINAL`, because each run writes some bars again.
+- A refreshable materialized view, `md.klines_1m_mv`, with `REFRESH EVERY 1 HOUR APPEND` fills it from the rows of `md.trades FINAL` with `tid` > 0. The table is a `ReplacingMergeTree`, so a bar that is written again replaces the old one. Queries read it with `FINAL`, because each run writes some bars again.
 - Each run covers the time from 10 minutes before the newest bar to the newest trade. It writes a bar only if the minute is proven complete: each of its trades names the trade that is stored before it (or 0, if there is none) and is named by the trade that is stored after it. The newest minute has no next trade, so it is left out.
-- A query first reads the bars that exist from this table and then every other minute from `md.trades`.
+- A query first reads the bars that exist from this table and then every other minute from `md.trades`. `internal/stats` goes back from the new end: from each trade to the one that it names, over a stored bar if one ends there, and else over the trades before it, at most one hour at a time while they are many.
 
 **Links between trades.** ClickHouse reads the log on its own and can miss a part of it, for example when it stands still for longer than Kafka keeps records. Each trade in the log therefore has a header `prev`. It holds the `tid` of the trade of the same symbol that the bridge handed to Kafka before it. On the first trade after a rebuild of its state ([section 2](#rules-for-the-bridge)), this is the newest recorded trade, or 0 if the source has none. If Kafka stores a later trade although the write of this one failed, the link stays broken, and requests over it get 503.
 
@@ -682,13 +682,13 @@ Two trials ran on ClickHouse 25.8.33. In the first, 92,160 of 1,152,000 trades w
 
 A third trial read `source` and `prev` from the record headers of Kafka 4.1.0. ClickHouse stopped, Kafka deleted 1,001 records that it had not read, and it went on. The comparison found the broken link in both ranges that were tried over the gap and none in the minutes after it. The query of the view wrote no bar for the two minutes that lack trades. A new volume that began behind the gap showed a first trade that names a missing one. When the old volume read another log with another source, the trades of the two stayed apart. A topic that was deleted and created again had another ID, and ClickHouse went on with the new one. The comparison of 1,440,000 bars, the minutes of 1,000 days, took 0.05 seconds.
 
-An existing volume needs a migration, because the schema file runs only on an empty one. The migration adds the columns with `ALTER TABLE md.trades` and then changes the view with `ALTER TABLE md.trades_mv MODIFY QUERY`. The view stays attached, so no trade is lost. The migration must run before the engine is upgraded. In the trial, a trade that arrived between the two statements was stored with `tid` 0. Trades recorded before the upgrade have `tid` 0 as well. Their records have no headers, so the view must store an empty source and `prev` 0 for them. A plain conversion of the missing header would fail and stop the consumer. The new API leaves them out, and `/v1` still returns them.
+An existing volume needs a migration, because the schema file runs only on an empty one. It is `deploy/clickhouse/upgrade-trade-ids.sql`, followed by the schema file, and may run twice. It adds the columns with `ALTER TABLE md.trades` and then changes the view with `ALTER TABLE md.trades_mv MODIFY QUERY`. The view stays attached, so no trade is lost. A batch that ClickHouse is reading at that moment keeps the old query until it ends, up to 8 seconds later, and stores its trades with `tid` 0. The migration therefore detaches `md.events_queue` and attaches it again as its last step, which ends that batch. The migration must run before the engine is upgraded. In the trial, a trade that arrived between the two statements was stored with `tid` 0. Trades recorded before the upgrade have `tid` 0 as well. Their records have no headers, so the view must store an empty source and `prev` 0 for them. A plain conversion of the missing header would fail and stop the consumer. The new API leaves them out, and `/v1` still returns them.
 
 **Restore without a gap or a duplicate.** The checkpoint has a field `last_trade` per symbol with the `tid` and `aid` of the newest recorded trade whose action has ended (gateway rule 8). Unlike `tid` in `book`, it is always a recorded trade, also right after an engine restart. It is the L of gateway rule 10. The bridge clears it when the log takes or loses its source. A checkpoint without `last_trade` for a symbol therefore says that the symbol has no recorded trade of this source. Under the [conditions](#conditions), the log keeps its source only while the bridge knows every record since the source began, so this is proven. The restore of the symbol is complete at once, and an empty list is then the right answer.
 
 1. The gateway restores the checkpoint and reads the log. Book streams start at the first new 1-second window. It keeps every trade that it applies itself. Their IDs are higher than L.
 2. It polls ClickHouse until L has arrived there. ClickHouse reads the same log, a few seconds later. If ClickHouse has the first own trade and not L, or if the first own trade names another trade than L, there is a gap at L that will not close by itself. The gateway then ends the restore with its own trades alone.
-3. Bars before the minute of L come from `md.klines_1m`, or from `md.trades` if the table does not have them. They must form a chain that ends at L. If the chain breaks, the gateway takes only the minutes that begin after the break.
+3. Bars before the minute of L come from `md.klines_1m`, or from `md.trades` if the table does not have them. Bars of seconds come from `md.trades`. They must form a chain that ends at L. If the chain breaks, the gateway takes only the minutes that begin after the break.
 4. The minute of L comes from rows with 0 < `tid` ≤ L, followed by the gateway's own trades. If the chain breaks inside this minute, the bar is not used.
 5. The recent trades come from the newest rows of the chain that ends at L, followed by the gateway's own trades. The query also reads the next older row, because the memory must know the newest trade that it does not hold and may begin only with a whole aggregate. If that row is missing, the first aggregate of the chain is not used. If own trades have already left the full memory, the gateway needs no older rows.
 6. After every loss that only this gateway had (gateway rule 4 in section 2), it drops its trades and bars and repeats these steps.
@@ -700,7 +700,7 @@ Without a checkpoint, the gateway starts at the first `hello` in the log, or wai
 | Situation | Depth, best bid and ask, live events | `trades`, `historicalTrades`, `aggTrades`, `ticker/price` | Klines, other tickers, average price |
 |---|---|---|---|
 | The gateway [refuses at once](#rules-for-a-gateway), because the end of the log is not proven, or the log has no or another source | 503, streams closed with 1012 | 503 | 503 |
-| Restore is running | live | 503, unless the gateway's own trades cover the whole request | 503. Streams accept the subscription and send nothing yet. After the restore, a kline stream first sends the closing message of each bar that ended during the restore. |
+| Restore is running | live | 503, unless the gateway's own trades cover the whole request | 503, except klines that begin after the minute of the first own trade, and older ones as soon as ClickHouse has the whole chain. Streams accept the subscription and send nothing yet. After the restore, a kline stream first sends the closing message of each bar that ended during the restore. |
 | ClickHouse fails or falls behind after the restore, or has not read a part of the log | live | Memory answers what it covers. A request for older trades gets 503, unless a chain covers it. | Memory answers what it covers. Older ranges get 503 without a chain. A bar or window that begins before the end of a gap gets 503 as well, and streams send nothing for it. |
 | No ClickHouse, or no Kafka | live | Own trades if they cover the request, otherwise 503. Without Kafka, 503 for every time range ([section 2](#without-kafka)). | Values that count from L on. 503 before the first trade, and for a range that ends before it. Streams send nothing before the first trade. The user guide says so. |
 
@@ -727,7 +727,7 @@ A 24-hour volume that is too low looks correct, so an error is better.
 - *A migration that drops and creates `md.trades_mv`.* Two other views read `md.events_queue` and keep consuming, so the trades in between would be lost.
 - *An incremental view for bars.* Kafka delivers at least once, and such a view counts a duplicate twice. The present schema avoids it for the same reason.
 - *Bars from raw trades at query time only.* 1,000 daily bars would read about 5.5 billion trades per symbol.
-- *Klines and tickers in the Kafka checkpoint.* Each record, written every 10 seconds, would grow by the bars of 8 days.
+- *Klines and tickers in the Kafka checkpoint.* Each record, written every 10 seconds, would grow by the bars of 32 days.
 
 ## 5. Listeners
 

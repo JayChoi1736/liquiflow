@@ -26,6 +26,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/metrics"
 	"github.com/JayChoi1736/liquiflow/internal/spot"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 //go:embed web
@@ -59,6 +60,9 @@ type Server struct {
 	// Market is the state behind the spot API; nil when the gateway was
 	// started without -source. /readyz shows whether it may be served.
 	Market *market.State
+	// Stats restores the trades and bars from before the start. /readyz waits
+	// for it for a minute. nil leaves that out.
+	Stats *stats.Stats
 	// Spot answers the paths of the spot API under spot.Prefix; nil turns
 	// them off.
 	Spot http.Handler
@@ -190,6 +194,9 @@ func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 	err := errors.New("the gateway was started without -source")
 	if s.Market != nil {
 		err = s.Market.Err()
+	}
+	if err == nil && s.Stats != nil {
+		err = s.Stats.Err()
 	}
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": err.Error()})

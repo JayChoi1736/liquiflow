@@ -34,6 +34,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/server"
 	"github.com/JayChoi1736/liquiflow/internal/spot"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 func main() {
@@ -51,7 +52,7 @@ func main() {
 		journalMB     = flag.Int("journal-mb", hub.DefaultJournalBytes>>20, "maximum retained raw event MiB for replay")
 		origins       = flag.String("ws-origins", "", "comma-separated extra WebSocket origin patterns (\"*\" for any)")
 		logLevel      = flag.String("log-level", "info", "debug, info, warn or error")
-		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles, /v1/trades and /v1/stats, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
+		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles, /v1/trades and /v1/stats, and with -kafka for the older trades of the spot API, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 		source        = flag.String("source", "", "serve the spot API for this source only: the one that liquiflow-engine --id-file-create has printed, or \"any\" for local trials (empty turns the spot API off)")
 		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")
@@ -107,13 +108,15 @@ func main() {
 	limits := fanout.DefaultOptions()
 	limits.TrustedProxies = trusted
 	srv := &server.Server{Hub: h, Fanout: fanout.New(limits)}
+	var past stats.History
 	if *clickhouse != "" {
-		srv.History = &history.ClickHouse{
+		ch := &history.ClickHouse{
 			URL:      strings.TrimRight(*clickhouse, "/"),
 			User:     *chUser,
 			Password: os.Getenv("LIQUIFLOW_CLICKHOUSE_PASSWORD"),
 			Client:   &http.Client{Timeout: 10 * time.Second},
 		}
+		srv.History, past = ch, history.Spot{ClickHouse: ch}
 	}
 	if *origins != "" {
 		srv.OriginPatterns = strings.Split(*origins, ",")
@@ -135,10 +138,11 @@ func main() {
 	// has proven it.
 	publish, disconnected := h.Publish, h.Reset
 	if *source != "" {
-		state := market.NewState(nil, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge})
-		srv.Market = state
+		values, state := stats.New(nil, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
+		srv.Market, srv.Stats = state, values
 		srv.Spot = spot.New(state, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted})
 		go state.Watch(ctx)
+		go values.Run(ctx)
 		if src != nil {
 			events := market.NewLog(state, kafkaOpts, *kafkaTopic, *kafkaCPTopic)
 			go func() {
