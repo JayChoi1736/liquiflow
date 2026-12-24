@@ -183,7 +183,10 @@ func (c *ClickHouse) query(ctx context.Context, sql string, params map[string]st
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		if e, ok := errors.AsType[*url.Error](err); ok {
+			err = e.Err // without the URL, which has the whole query
+		}
+		return fmt.Errorf("clickhouse: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

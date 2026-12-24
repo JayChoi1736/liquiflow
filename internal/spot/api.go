@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/JayChoi1736/liquiflow/internal/budget"
@@ -39,6 +40,7 @@ type API struct {
 	stats   *stats.Stats
 	opts    Options
 	weights weights
+	warned  atomic.Int64 // the minute of the last warning about ClickHouse
 }
 
 // New returns the API for the state m and the values s that follow it.
@@ -76,7 +78,9 @@ func (a *API) plan(m method, values map[string]string) (int, answer, error) {
 		// The client only gets a 503. Trades that are missing without a
 		// further reason are normal on a gateway without ClickHouse.
 		if errors.Is(err, market.ErrTrades) && err != market.ErrTrades && !errors.Is(err, context.Canceled) {
-			slog.Warn("ClickHouse did not supply older trades", "err", err)
+			if minute := time.Now().Unix() / 60; a.warned.Swap(minute) != minute {
+				slog.Warn("ClickHouse did not supply older trades for the spot API", "err", err)
+			}
 		}
 		return result, err
 	}, nil
