@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/JayChoi1736/liquiflow/internal/fanout"
+	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
@@ -515,6 +516,186 @@ func TestStreamsDuringRestore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// histories has the older trades of each symbol.
+type histories map[string]*lateHistory
+
+func (h histories) Trades(ctx context.Context, q stats.TradeQuery) ([]market.Trade, error) {
+	return h[q.Sym].Trades(ctx, q)
+}
+
+func (h histories) Runs(ctx context.Context, q stats.RunQuery) ([]stats.Run, error) {
+	return h[q.Sym].Runs(ctx, q)
+}
+
+func (h histories) up(up bool) {
+	for _, sym := range h {
+		sym.up.Store(up)
+	}
+}
+
+type tradeAt struct {
+	sym string
+	at  time.Duration
+}
+
+// twoGateways returns a gateway that has read a log with these trades, and one
+// that starts from its checkpoint and can get the trades from h.
+func twoGateways(t *testing.T, older []tradeAt) (first, second *gateway, h histories) {
+	t.Helper()
+	first, second, h = newGateway(t, true, nil), newGateway(t, true, nil), histories{"BTC-USD": {}, "ETH-USD": {}}
+	first.streams.MaxMessages, second.streams.MaxMessages = 0, 0
+	first.log = kafkalog.NewState()
+	first.begin(-25*time.Hour-time.Millisecond, instruments+`,"source":"log","unused":true`, btcBook, ethBook)
+	first.event(-25*time.Hour, "heartbeat", "")
+	first.record(h, older...)
+	second.streams.Stats, second.streams.State = stats.New(second.streams, market.Config{Source: market.SourceAny, Kafka: true}, h)
+	second.follow(first)
+	go second.streams.Stats.Run(t.Context())
+	return first, second, h
+}
+
+// record applies trades that h has later.
+func (g *gateway) record(h histories, trades ...tradeAt) {
+	g.Helper()
+	for _, tr := range trades {
+		prev := g.prev[tr.sym]
+		g.trade(tr.at, tr.sym, 6500000, 10, "buy")
+		id := g.prev[tr.sym]
+		h[tr.sym].trades = append(h[tr.sym].trades, market.Trade{ID: id, AggID: id - 100, Px: 6500000, Qty: 10, Prev: prev, Time: second + int64(tr.at)})
+	}
+}
+
+// follow starts g from the checkpoint of what first has read.
+func (g *gateway) follow(first *gateway) {
+	g.Helper()
+	if err := g.streams.State.Restore(first.log.Checkpoint()); err != nil {
+		g.Fatal(err)
+	}
+	g.seq, g.prev, g.ids = first.seq, maps.Clone(first.prev), maps.Clone(first.ids)
+}
+
+// restored waits until the gateway knows the statistics of every symbol.
+func (g *gateway) restored() {
+	g.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		missing := false
+		for _, sym := range g.streams.State.Symbols() {
+			err := g.streams.Stats.View(sym, func(v *stats.View) {
+				_, err := v.Day()
+				missing = missing || err != nil
+			})
+			missing = missing || err != nil
+		}
+		if !missing {
+			return
+		}
+		if time.Now().After(deadline) {
+			g.Fatal("the restore does not end")
+		}
+	}
+}
+
+// arrays returns the stream and the symbol of each item that the client has
+// got from the streams of all symbols.
+func (c *client) arrays() (got []string) {
+	c.Helper()
+	for _, m := range c.drain() {
+		var items []struct {
+			Symbol string `json:"s"`
+		}
+		if err := json.Unmarshal(m.Data, &items); err != nil || len(items) == 0 {
+			c.Fatalf("%s: %s, %v", m.Stream, m.Data, err)
+		}
+		for _, item := range items {
+			got = append(got, strings.TrimSuffix(m.Stream[1:], "@arr")+" "+item.Symbol)
+		}
+	}
+	return got
+}
+
+var btcArrays = []string{"miniTicker BTCUSDT", "ticker_1h BTCUSDT", "ticker_4h BTCUSDT", "ticker_1d BTCUSDT"}
+
+// A gateway that has just started from a checkpoint lists the same symbols as
+// one that has been running, from the first second on.
+func TestArraysAfterStart(t *testing.T) {
+	const btc, eth = "BTC-USD", "ETH-USD"
+	recent := []tradeAt{{btc, -10 * time.Second}, {eth, -5 * time.Second}}
+	for _, tt := range []struct {
+		name         string
+		start        time.Duration
+		older, newer []tradeAt
+		want         []string
+	}{
+		{"nothing changes", 0, recent, nil, nil},
+		{"one symbol trades", 0, recent, []tradeAt{{btc, 500 * time.Millisecond}}, btcArrays},
+		{"a trade leaves 24 hours", 0, append([]tradeAt{{eth, 500*time.Millisecond - 24*time.Hour}}, recent...), nil, []string{"miniTicker ETHUSDT"}},
+		// From 01:00:59 to 01:01:00, the window moves on from 00:00 to 00:01.
+		{"a trade leaves 1 hour", 48 * time.Second, append([]tradeAt{{eth, 19*time.Second - time.Hour}}, recent...), nil, []string{"ticker_1h ETHUSDT"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			first, second, h := twoGateways(t, tt.older)
+			h.up(true)
+			both := []*gateway{first, second}
+			var clients []*client
+			for _, g := range both {
+				g.event(tt.start-500*time.Millisecond, "heartbeat", "")
+				g.event(tt.start, "heartbeat", "")
+				g.restored()
+				clients = append(clients, g.dial("/stream?streams="+strings.Join(arrayNames, "/")))
+			}
+			for i, g := range both {
+				for _, tr := range tt.newer {
+					g.trade(tt.start+tr.at, tr.sym, 6500000, 10, "buy")
+				}
+				g.event(tt.start+time.Second, "heartbeat", "")
+				if got := clients[i].arrays(); !slices.Equal(got, tt.want) {
+					t.Errorf("gateway %d: got %q, want %q", i, got, tt.want)
+				}
+				g.event(tt.start+2*time.Second, "heartbeat", "")
+				if got := clients[i].arrays(); len(got) != 0 {
+					t.Errorf("gateway %d: got %q one second later", i, got)
+				}
+			}
+		})
+	}
+}
+
+// What changes while a gateway gets the older trades is in the first arrays
+// after that. What has changed while it did not serve is not.
+func TestArraysAfterSilence(t *testing.T) {
+	const btc, eth = "BTC-USD", "ETH-USD"
+	first, g, h := twoGateways(t, []tradeAt{{btc, -10 * time.Second}, {eth, -5 * time.Second}})
+	step := func(c *client, at time.Duration, want ...string) {
+		t.Helper()
+		g.event(at, "heartbeat", "")
+		if got := c.arrays(); !slices.Equal(got, want) {
+			t.Fatalf("after %s: got %q, want %q", at, got, want)
+		}
+	}
+	g.event(-500*time.Millisecond, "heartbeat", "")
+	g.event(0, "heartbeat", "")
+	c := g.dial("/stream?streams=" + strings.Join(arrayNames, "/"))
+	g.trade(500*time.Millisecond, btc, 6500000, 10, "buy")
+	step(c, time.Second)
+	step(c, 2*time.Second)
+	h.up(true)
+	g.restored()
+	step(c, 3*time.Second, btcArrays...)
+	step(c, 4*time.Second)
+
+	// g loses the log for a moment and misses a trade.
+	first.record(h, tradeAt{btc, 500 * time.Millisecond}, tradeAt{eth, 5 * time.Second})
+	g.follow(first)
+	c.wantClose(1012)
+	g.event(5500*time.Millisecond, "heartbeat", "")
+	g.event(6*time.Second, "heartbeat", "")
+	g.restored()
+	c = g.dial("/stream?streams=" + strings.Join(arrayNames, "/"))
+	step(c, 7*time.Second)
+	g.trade(7500*time.Millisecond, btc, 6500000, 10, "buy")
+	step(c, 8*time.Second, btcArrays...)
 }
 
 // Every ticker and the average price have the values that REST answers with at

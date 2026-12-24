@@ -14,6 +14,7 @@ import (
 
 	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
+	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
@@ -34,6 +35,7 @@ type gateway struct {
 	epoch   string
 	ids     map[string]int   // trades that trade has made
 	prev    map[string]int64 // the newest trade of each symbol
+	log     *kafkalog.State  // if set, it records the events for other gateways
 	opening sync.WaitGroup   // requests that the handler has not finished
 }
 
@@ -71,6 +73,10 @@ func (g *gateway) line(line string) {
 	ev.Epoch = g.epoch
 	if ev.Type == feed.TypeTrade {
 		ev.Prev, g.prev[ev.Sym] = g.prev[ev.Sym], ev.TradeID
+	}
+	if g.log != nil {
+		ev.LogSource = "log"
+		g.log.Apply(ev, g.log.Offset()+1)
 	}
 	g.streams.State.Apply(ev)
 }
