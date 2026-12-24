@@ -439,6 +439,15 @@ func TestStateChecksHello(t *testing.T) {
 	if err := kafkalog.NewState().Check(feed.Hello{}); err != nil {
 		t.Errorf("no run and an empty log: %v", err)
 	}
+	// The beginning of the log is deleted, so it does not say whose IDs it has.
+	unknown := kafkalog.NewState()
+	unknown.Raise(kafkalog.Marks{MaxID: marks.MaxID})
+	if err := unknown.Check(same); err != nil {
+		t.Errorf("the run of the log is unknown and last_id is not lower: %v", err)
+	}
+	if err := unknown.Check(with(same, func(h *feed.Hello) { h.LastID-- })); err == nil {
+		t.Error("the run of the log is unknown and last_id is lower, but the engine was accepted")
+	}
 	s.LoseSource()
 	if err := s.Check(with(other, func(h *feed.Hello) { h.Instruments[0].PxDec++ })); err != nil {
 		t.Errorf("other decimals without a source: %v", err)
@@ -489,5 +498,52 @@ func TestRecordHeaders(t *testing.T) {
 		if _, err := kafkalog.ParseRecord(r); err == nil {
 			t.Errorf("header %s=%s was accepted", key, value)
 		}
+	}
+}
+
+// A checkpoint without events is where a source without any state begins: the
+// events before it cannot help, because the bridge was disconnected there.
+func TestSourceStartsAtACheckpointWithoutEvents(t *testing.T) {
+	opts, prod := rawLog(t,
+		`{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`,
+		`{"epoch":"e1","seq":2,"type":"trade","sym":"A"}`,
+		`{"epoch":"e1","seq":2,"type":"disconnect","snapshot":true}`,
+	)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cp, _ := json.Marshal(kafkalog.Checkpoint{Epoch: "e1", Offset: 2, Seq: 2, Events: []json.RawMessage{}})
+	if err := prod.ProduceSync(ctx, &kgo.Record{Topic: kafkalog.DefaultCheckpointTopic,
+		Key: kafkalog.Key(kafkalog.DefaultTopic), Value: cp}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	r, stop := runSource(t, opts)
+	defer stop()
+	time.Sleep(100 * time.Millisecond)
+	if events, restores, _ := r.snapshot(); len(events) != 0 || restores != 0 {
+		t.Fatalf("emitted %v and restored %d times before a hello", events, restores)
+	}
+	produce(t, prod, `{"epoch":"e2","seq":1,"type":"hello","symbols":["A"]}`, `{"epoch":"e2","seq":2,"type":"trade","sym":"A"}`)
+	eventually(t, "the new epoch", func() bool { e, _, _ := r.snapshot(); return len(e) >= 2 })
+	if events, _, _ := r.snapshot(); fmt.Sprint(events) != "[hello/1 trade/2]" {
+		t.Fatalf("emitted %v", events)
+	}
+}
+
+// Records of an older epoch behind a hello were written late by an earlier
+// bridge. They are no gap, and a late marker or hello does not count either.
+func TestSourceIgnoresRecordsOfAnOlderEpoch(t *testing.T) {
+	opts, _ := rawLog(t,
+		`{"epoch":"e2","seq":1,"type":"hello","symbols":["A"]}`,
+		`{"epoch":"e1","seq":9,"type":"trade","sym":"A"}`,
+		`{"epoch":"e2","seq":2,"type":"trade","sym":"A"}`,
+		`{"epoch":"e1","seq":9,"type":"disconnect","snapshot":true}`,
+		`{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`,
+		`{"epoch":"e2","seq":3,"type":"trade","sym":"A"}`,
+	)
+	r, stop := runSource(t, opts)
+	defer stop()
+	eventually(t, "trade/3", func() bool { e, _, _ := r.snapshot(); return len(e) >= 3 })
+	if events, _, disconnects := r.snapshot(); fmt.Sprint(events) != "[hello/1 trade/2 trade/3]" || disconnects != 0 {
+		t.Fatalf("emitted %v with %d disconnects", events, disconnects)
 	}
 }

@@ -21,8 +21,10 @@ RUN cmake -S engine -B engine/build -DCMAKE_BUILD_TYPE=Release \
  && cmake --build engine/build -j --target liquiflow-engine
 
 FROM debian:${DEBIAN}-slim AS engine
+# /var/lib/liquiflow is for the ID file (--id-file). Mount a named volume there:
+# the engine refuses the file system of the container itself.
 RUN useradd --system --uid 10001 --no-create-home liquiflow \
- && mkdir -p /run/liquiflow && chown liquiflow /run/liquiflow
+ && mkdir -p /run/liquiflow /var/lib/liquiflow && chown liquiflow /run/liquiflow /var/lib/liquiflow
 COPY --from=engine-build /src/engine/build/liquiflow-engine /usr/local/bin/
 # liquiflow's MIT license, and Liquibook's notice, which its license requires
 # with binary redistributions.

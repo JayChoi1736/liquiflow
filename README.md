@@ -43,7 +43,7 @@ With Docker (no local toolchain needed; the submodule must be checked out):
 docker compose up --build   # viewer at http://localhost:8080
 ```
 
-This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles`, `/v1/trades` and `/v1/stats`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
+This starts the engine, `lfbridge`, Kafka, ClickHouse and a gateway. A one-shot service, `engine-setup`, first creates the engine's [ID file](#ids-that-survive-a-restart) if there is none. `lfbridge` copies every engine event into the Kafka event log (topic `md.events`); the gateway reads that log (`-kafka`) for live streams and replay, and ClickHouse loads trades, BBO and depth from it for `/v1/candles`, `/v1/trades` and `/v1/stats`. `docker compose --profile multi-gateway up` adds a second gateway on port 8081 (`HTTP_PORT_B`) to try resuming a cursor on another gateway. The engine publishes on a Unix socket in a volume shared only with the bridge, so it needs no TCP port or token. Only the gateway and ClickHouse's HTTP port are published, on `127.0.0.1`. Set `HTTP_PORT`, `CLICKHOUSE_HTTP_PORT`, `ENGINE_RATE` or `CLICKHOUSE_PASSWORD` to override the defaults (8080, 8123, 500 actions/s, `liquiflow-dev`). `docker build --target engine`, `--target gateway` or `--target bridge` builds a single image; the gateway image also contains `lfbench`.
 
 Other setups:
 
@@ -85,12 +85,30 @@ Connections stay open through a rotation. To also cut off sessions that used a l
 NDJSON, one event per line. Prices are integer ticks. The demo viewer displays them assuming 1 tick = 0.01 (`px:14999` → `149.99`); this is a display convention, not an exchange tick size.
 
 ```jsonc
-{"seq":1,"ts":…,"type":"hello","symbols":["BTC-USD",…]}
+{"seq":1,"ts":…,"type":"hello","symbols":["BTC-USD",…],"run":"189b79804f74a646","id_base":1798111656182479,"last_id":1798111656182479,"instruments":[…]}
 {"seq":…,"type":"order","sym":"ETH-USD","event":"accept|cancel|reject|…","oid":38,"side":"sell","px":350009,"qty":190}
-{"seq":…,"type":"trade","sym":"SOL-USD","px":14999,"qty":100,"aggressor":"sell","taker":71,"maker":41}
+{"seq":…,"type":"trade","sym":"SOL-USD","px":14999,"qty":100,"aggressor":"sell","taker":71,"maker":41,"tid":1798111656182483,"aid":1798111656182481}
 {"seq":…,"type":"bbo","sym":"ETH-USD","bid":{"px":349960,"qty":1300,"n":10},"ask":{"px":349963,"qty":700,"n":7}}
 {"seq":…,"type":"depth","sym":"SOL-USD","bids":[[15008,150,3],…],"asks":[…]}   // [px, qty, orders], top 10
+{"seq":…,"type":"level","sym":"SOL-USD","u":1798111656182522,"bids":[[14991,0],[14987,40]],"asks":[]}   // [px, new total qty], any depth
+{"seq":…,"type":"heartbeat"}
 ```
+
+| Event | When | Fields |
+|---|---|---|
+| `hello` | First event of every connection | `run`: random ID of the engine process. `id_base`: every `u`, `tid` and `aid` of this process is higher. `last_id`: the highest one used so far. `source`: from the ID file, absent without one. `unused`: `true` if no consumer has received an ID of this source yet. `instruments`: see below. |
+| `order` | Each order event | `event`, `oid`, `side`, `px`, `qty` |
+| `trade` | Each trade | `tid` rises by one per trade of the symbol. `aid` rises by one when the order action, the taker order or the price differs from the symbol's previous trade. |
+| `bbo`, `depth` | The best price, or one of the 10 best levels, changed | Quantity and number of orders per level |
+| `level` | Last event of each order action that changed a price level | Every aggregated level that the action changed, at any depth, with its new total quantity. A quantity of 0 removes the level. `u` rises by one per `level` event of the symbol. |
+| `book` | Only in the snapshot that the engine sends to a new consumer, after `depth` and `bbo` | All levels of the symbol as `[px, qty]`, best first, with the `u`, `tid` and `aid` that they include. It reuses the current `seq`. |
+| `heartbeat` | The engine has published nothing for 100 ms | None |
+
+`instruments` describes each symbol: `sym`, `base`, `quote`, the decimals of prices (`px_dec`) and quantities (`qty_dec`), and the smallest value and step of both (`min_px`, `px_step`, `min_qty`, `qty_step`, all as integers). With `px_dec` 2 and `qty_dec` 5, the trade price `6500000` is 65000.00 and the quantity `30` is 0.00030.
+
+To keep a full book, start with `book` and apply each `level` whose `u` is one higher than the book's. Any other `u` means that you have missed a change. A `hello` without `"snapshot":true` starts every book empty at `id_base`.
+
+Gateways do not forward `book` to `/v1` clients. A client without a `types` filter also receives `level` and `heartbeat`, because they take a `seq` and would otherwise look like loss.
 
 **Snapshot, then increments.** When you subscribe you first get `hello`, then the gateway's cached latest `depth` and `bbo` for each matching symbol, then live events. When you receive `hello`, reset your state; `seq` may restart after an engine restart.
 
@@ -101,7 +119,22 @@ NDJSON, one event per line. Prices are integer ticks. The demo viewer displays t
 
 [`examples/filtered-consumer`](examples/filtered-consumer/main.go) is a small SSE client that follows these rules: `go run ./examples/filtered-consumer 'http://localhost:8080/v1/stream?symbols=BTC-USD&types=trade,bbo'`.
 
-Subscription `symbols` must match names announced by the engine's current `hello` (check `/v1/symbols`); `--symbols` can change this list. `types` accepts comma-separated `hello`, `order`, `trade`, `bbo`, and `depth`. `hello` is always delivered regardless of the type filter. An omitted or empty filter means all symbols/types. Unknown symbols or types, empty list items and repeated parameters get a JSON HTTP 400 before SSE starts or the WebSocket upgrades. While the engine is not connected (before its first `hello`, or after a disconnect) symbols cannot be checked, so the subscription is accepted and waits for the engine.
+Subscription `symbols` must match names announced by the engine's current `hello` (check `/v1/symbols`); `--symbols` can change this list. `types` accepts comma-separated `hello`, `order`, `trade`, `bbo`, `depth`, `level`, and `heartbeat`. `hello` is always delivered regardless of the type filter. An omitted or empty filter means all symbols/types. Unknown symbols or types, empty list items and repeated parameters get a JSON HTTP 400 before SSE starts or the WebSocket upgrades. While the engine is not connected (before its first `hello`, or after a disconnect) symbols cannot be checked, so the subscription is accepted and waits for the engine.
+
+### IDs that survive a restart
+
+`u`, `tid` and `aid` start at the clock in microseconds. With `--id-file` the engine also keeps the highest ID that it may use in a file, so the IDs never go back, even if the clock does.
+
+```sh
+engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --id-file-create kafka   # once; use "connect" for a gateway without Kafka
+engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/run/liquiflow.sock
+```
+
+- The first command creates the file, prints its random `source` and exits. The engine does not start if the file is missing or damaged, because nothing else proves which IDs clients have seen.
+- The directory must be on ext4, XFS or APFS. In a container, mount a named volume. Leave it out of backups and snapshots, because an old copy looks valid.
+- An engine whose source was made with `connect` serves one consumer at a time.
+
+`lfbridge` checks every engine against the log before it records anything. It refuses an engine whose IDs or time would go back, or whose decimals differ, and logs `engine refused` with the reason. It writes the source into the log only while Kafka has exactly one broker with one replica and `flush.messages` is 1. Without a source `/v1` works as before. The planned spot market data API needs the source. [`docs/spot-api-architecture.md`](docs/spot-api-architecture.md#2-ids) has the rules, and says what to do after a loss.
 
 ## Gateway API
 
@@ -161,7 +194,7 @@ A 64-bit float represents every integer only up to 2^53 (`9007199254740992`). If
 
 **Bounded replay contract.** Plain snapshot subscriptions remain unchanged. A replay client stores the `epoch` from the *same gateway* `/v1/cursor` and passes its last fully processed `seq` as `after`. For initial state, fetch `/v1/cursor`, subscribe to a snapshot via `/v1/stream` or `/v1/ws`, then recheck that epoch and retry from a snapshot if it changed. Replay sends missed events without a snapshot; registration and journal copying are atomic and preserve original JSON/order. `symbols`/`types` filters apply to both replay and live delivery, but changing filters cannot restore events omitted by the prior filter. SSE numeric `id` remains the sequence; `Last-Event-ID` takes precedence over the initial `after` query on automatic EventSource reconnection.
 
-The journal is per-gateway **volatile memory**, bounded by `-journal-events` (4096 default) and `-journal-mb` (16 MiB default); zero disables retention. Replay also fails if its queued events exceed `-queue`. Expired/future cursors, different epochs after engine/feed/gateway restart, feed sequence gaps and queue overflow yield JSON **409** with snapshot-recovery guidance; malformed input yields **400**. Without `-kafka`, reconnect to the same gateway.
+The journal is per-gateway **volatile memory**, bounded by `-journal-events` (8192 default) and `-journal-mb` (16 MiB default); zero disables retention. Replay also fails if its queued events exceed `-queue`. Expired/future cursors, different epochs after engine/feed/gateway restart, feed sequence gaps and queue overflow yield JSON **409** with snapshot-recovery guidance; malformed input yields **400**. Without `-kafka`, reconnect to the same gateway.
 
 **Resume from the Kafka event log (`-kafka`).** A gateway started with `-kafka` reads the log `lfbridge` writes instead of an engine, and takes the epoch from the log, so every such gateway agrees on cursors: a client can resume on another gateway, or on the same one after it restarts, for as long as Kafka retains the events (7 days in compose). A cursor older than the in-memory journal is located in the log (binary search over `(epoch, seq)`), streamed from there, then handed over to live delivery without a gap or duplicate; at most 32 such replays run per gateway at once (**503** beyond that, or while Kafka is unreachable). A cursor up to 2 s ahead of this gateway (including one from an epoch it has not read yet) waits for it to catch up, then gets **503** if it still has not. Nothing is ever skipped silently: if retention removes events a replay still needs, or the log skips a seq, the stream ends; a gateway that finds a gap in the log (or whose checkpoint no longer continues it) drops its state and stays unready until the next `hello` or a newer checkpoint. In this mode, streams opened while the gateway is unready wait for its state before receiving the snapshot. Events from the log carry an extra `"epoch"` field. The epoch changes whenever the bridge reconnects to the engine (engine or bridge restart); events while the bridge was down are lost and old-epoch cursors get **409**, as before. While the bridge is disconnected, gateways report the engine as unavailable. On start, a gateway restores the latest checkpoint the bridge writes every 10 s (`md.checkpoints`, compacted) and reads the log from there. The epoch format changed to sortable timestamps in this release: run `docker compose down -v` once to drop an older log. A fresh snapshot after 409 restores current book state, **not** missed trades/orders. A `hello` on a replay connection means the epoch is gone: close the connection yourself (an `EventSource` would otherwise reconnect with the old epoch, get 409 and stop), reset state, and start over from `/v1/cursor` and a snapshot. Slow consumers remain subject to queue/write disconnection.
 
@@ -175,6 +208,10 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `--symbols LIST` | 3 demo symbols | `SYMBOL:START_TICKS,…` |
 | `--rate N` | 200 | order actions/s; `0` = unthrottled |
 | `--max-backlog-mb N` | 64 | per-consumer backlog limit before disconnect |
+| `--id-file PATH` | — | keep the highest usable ID in this file ([IDs](#ids-that-survive-a-restart)) |
+| `--id-file-create kafka\|connect` | — | create the ID file for this use, print its source and exit; a valid file is not changed |
+| `--id-base N` | — | start the IDs above N if the clock and the ID file are lower |
+| `--time-base NS` | — | start event time at this Unix time in nanoseconds if the clock is behind it |
 
 | Gateway (`liquiflow`) | Default | |
 |---|---|---|
@@ -210,6 +247,7 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (40
 | `liquiflow_archive_replay_slot_rejections_total` | gateway | counter | requests | Replays answered **503** because all 32 slots were in use. |
 | `liquiflow_kafka_consumer_lag_records` | gateway, `-kafka` only | gauge | records | Events-partition high watermark minus the next offset the gateway will read, both from the latest fetch; never negative. Absent until the first fetch reports a watermark. It counts records whether or not the gateway is synced; while the log is idle it keeps the last value (0 once caught up). |
 | `lfbridge_kafka_produce_pending_records` | `lfbridge` | gauge | records | Engine events handed to the Kafka producer that Kafka has neither acknowledged nor failed (checkpoint records excluded). It rises while Kafka is slow or unreachable; the producer buffer limit caps it, after which the engine connection backs up. |
+| `lfbridge_checkpoints_too_large_total` | `lfbridge` | counter | checkpoints | Checkpoints that Kafka did not store because they exceed `max.message.bytes` of the checkpoint topic. Raise that setting before Kafka deletes the events after the last stored checkpoint. |
 
 Lag is counted in records, not seconds: record timestamps are producer time, so an idle market would look like growing lag.
 

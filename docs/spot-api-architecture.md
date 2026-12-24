@@ -94,7 +94,7 @@ The step is 10 units because the simulator only submits multiples of 10. The rep
 - `trade` and `hello` carry additional fields. The bridge puts the source of the log into Kafka record headers, which `/v1` does not show. The headers of a trade also name the trade before it, and those of a `hello` name the cluster, the broker and the topic.
 - Unfiltered traffic grows from about 1,357 to 1,857 events per second at 500 actions per second. The default of `-journal-events` rises from 4,096 to 8,192 so that the replay journal does not cover less time than today.
 
-**Effect on the checkpoint.** `kafkalog.State` applies `level` events to a full book per symbol. A checkpoint then holds `hello`, `depth`, `bbo` and `book` per symbol, and last the `trade` events since the most recent `level` event of each symbol, each with its `prev` ([section 4](#4-derived-data)). The `tid` and `aid` in its `book` are those at that `level` event, so the trades that follow are not taken for duplicates. A checkpoint can fall in the middle of an action, and without those trades a restored gateway would send a wrong aggregate trade. One checkpoint record must stay below Kafka's default limit of 1,000,012 bytes, which is about 50,000 levels. If it would be larger, the bridge does not write it, logs an error and shows this in a metric. A gateway then reads more of the log at its start. The operator must raise `max.message.bytes` of the topic before Kafka deletes the records after the last checkpoint, because the next start of the bridge would then end the source. A checkpoint without events (the bridge is disconnected) becomes a valid start for a gateway that has no state yet: it reads on from the checkpoint's offset and waits for a `hello`. Today it reads the log from the beginning. The BTC-USD books of the runs in this document ended with 17 to 30 levels.
+**Effect on the checkpoint.** `kafkalog.State` applies `level` events to a full book per symbol. A checkpoint then holds `hello`, `depth`, `bbo` and `book` per symbol, and last the `trade` events since the most recent `level` event of each symbol, each with its `prev` ([section 4](#4-derived-data)). The `tid` and `aid` in its `book` are those at that `level` event, so the trades that follow are not taken for duplicates. A checkpoint can fall in the middle of an action, and without those trades a restored gateway would send a wrong aggregate trade. One checkpoint record must stay below Kafka's default limit of 1,000,012 bytes, which is about 50,000 levels before compression. Kafka refuses a larger one. The bridge then logs an error and counts it in the metric `lfbridge_checkpoints_too_large_total`. It tries again with each later checkpoint, so a higher limit takes effect without a restart. A gateway then reads more of the log at its start. The operator must raise `max.message.bytes` of the topic before Kafka deletes the records after the last checkpoint, because the next start of the bridge would then end the source. A checkpoint without events (the bridge is disconnected) becomes a valid start for a gateway that has no state yet: it reads on from the checkpoint's offset and waits for a `hello`. Today it reads the log from the beginning. The BTC-USD books of the runs in this document ended with 17 to 30 levels.
 
 **Upgrade order.** Kafka settings, ClickHouse migration ([section 4](#4-derived-data)), bridge, engine, gateways. The settings are `KAFKA_LOG_FLUSH_INTERVAL_MESSAGES` = 1 and `KAFKA_LOG_DIRS` = `/var/lib/kafka/data`. They come first, because the log takes its source only from the first `hello`, and only if the check of the broker passes. The new directory is empty, so the log starts again. The older history of `/v1` stays in ClickHouse. The bridge comes before the engine, because an old bridge would record trades with IDs and write checkpoints without `last_trade`. A new gateway would then not look for these trades. An old gateway ignores the new checkpoint entries. A new gateway serves `/v1` from an old log and answers the new endpoints with 503 until the log contains a `book`. Before the first start of the new engine, the operator runs the setup command and gives the gateways the source ([section 2](#new-deployment)). A log from before the upgrade has no `max_id` and no source, so the bridge accepts the new engine and the log takes its source. A log on a cluster with several brokers or replicas gets no source. `/v1` works there as before, and the new endpoints need a deployment with one broker. After a rollback to an old bridge, the newest records of the log have no source. The next upgrade is then a new deployment.
 
@@ -246,6 +246,7 @@ On each connection the bridge checks the `hello` against this table before it wr
 | Any `run`, `ts` lower than `max_ts` | Refused. The clock was set back. |
 | The log has a source, and `base`, `quote`, `px_dec` or `qty_dec` of a symbol differs from an earlier `hello` of this source | Refused. IDs that clients have seen would stand for other prices, and an open book would be wrong without a sign. |
 | No `run` (an engine from before the upgrade) | Accepted only while the log has no `max_id` |
+| The log has a `max_id`, but its beginning with the `run` was deleted, and there is no checkpoint | Accepted if `id_base` is higher than `max_id`, or if `last_id` is not lower. The second case can be the process that has written the log. Such a log has no source. |
 
 A log without `max_id` has nothing to compare with, and the bridge accepts the run. This proves nothing, so the source decides what clients get to see.
 
@@ -977,7 +978,7 @@ The choice of the flush interval follows from the same numbers.
 
 ```text
 engine/src/          level, book and heartbeat events, tid, aid, instruments, run, ID file, setup command, one consumer with -connect, time
-internal/feed/       new event types
+internal/feed/       new event types, full book of a symbol, place of the log; feedtest has an engine for tests
 internal/bridge/     check of each hello against run, max_id and max_ts; source of the log; prev of each trade
 internal/kafkalog/   check of the only broker with the end of the log; full book, run, max_id, max_ts, source, place, decimals and last_trade in the checkpoint; shared or local loss
 internal/hub/        /v1 only; drops book events
@@ -1001,15 +1002,42 @@ examples/            local order book client, SBE decoder client
 Names may change in the implementation. The behavior in the comments may not, unless the change also corrects this document.
 
 ```go
-package kafkalog
+package feed
+
+// An Event from the Kafka log also has the content of its record headers.
+type Event struct {
+	// ...
+	LogSource string // source of the log, "" for none
+	LogPlace  Place  // of a hello
+	Prev      int64  // of a trade: the trade before it in the log, 0 for none
+}
 
 // Place says which log a program reads. The bridge writes it into each hello and
 // each checkpoint.
 type Place struct {
 	Cluster string
 	Broker  int32
-	Topic   [16]byte // ID of the events topic
+	Topic   TopicID // of the events topic, 16 bytes
 }
+
+// Hello has the fields of a hello event that only some consumers need.
+func ParseHello(raw []byte) (Hello, error)
+
+// Book is the full book of a symbol. ParseBook makes one from a book event, and
+// NewBook an empty one after a hello without "snapshot". Apply returns
+// ErrUpdateGap and changes nothing if the u of a level event is not U + 1.
+func ParseBook(ev Event) (*Book, error)
+func NewBook(idBase int64) *Book
+func (b *Book) Apply(ev Event) error
+```
+
+```go
+package kafkalog
+
+// Check has the names of both topics. Use gives it a new connection to Kafka and
+// lets it read flush.messages again. Place is that of the first complete answer.
+func (c *Check) Use(conn kmsg.Requestor)
+func (c *Check) Place() feed.Place
 
 // Bounds asks the broker for the ends of the log and then for the metadata, never
 // from a cache, and applies points 1 to 4 of the check of section 2, "One Kafka
