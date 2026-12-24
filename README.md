@@ -257,7 +257,7 @@ The [design](docs/spot-api-architecture.md#rest) lists what is planned and how l
 
 ### WebSocket API
 
-`/ws-api/v3` answers the same requests over a WebSocket connection, as the documentation of the [WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md) describes. Each method has the parameters, the weight and the result of its REST path.
+`/ws-api/v3` answers the same requests over a WebSocket connection, as the documentation of the [WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md) describes. Each method has the parameters, the weight and the result of its REST path. `ticker.tradingDay`, and `ticker` with `symbolStatus`, also answer without `symbol` and `symbols`. The request is then about all symbols and costs 4 for each.
 
 ```sh
 echo '{"id":1,"method":"ticker.price","params":{"symbol":"BTCUSDT"}}' | websocat -n1 ws://localhost:8080/ws-api/v3
@@ -285,7 +285,7 @@ curl -H 'Accept: application/sbe' -H 'X-MBX-SBE: 3:5' 'localhost:8080/api/v3/dep
 The address for the WebSocket API is `ws://localhost:8080/ws-api/v3?responseFormat=sbe&sbeSchemaId=3&sbeSchemaVersion=5`. Requests stay JSON in text frames, and all replies are binary frames.
 
 - **Values** are those of the JSON answers. Prices and quantities have the exponent -8, and times are always in microseconds.
-- **Errors.** With a wrong `X-MBX-SBE` header, a client gets the answer in JSON if its `Accept` header also has `application/json`, else HTTP 400 in SBE. A wrong parameter in the WebSocket address gets HTTP 400 in JSON.
+- **Errors.** With a wrong `X-MBX-SBE` header, a client gets the answer in JSON if its `Accept` header also has `application/json`, else HTTP 400 in SBE. A type with `q=0` counts as missing. A wrong parameter in the WebSocket address gets HTTP 400 in JSON.
 
 ### WebSocket streams
 

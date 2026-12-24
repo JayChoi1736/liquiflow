@@ -3,7 +3,9 @@ package spot
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/sbe"
@@ -66,24 +68,36 @@ func (a *API) ticker24h(p *params) (int, answer) {
 	})
 }
 
-func (a *API) tickerTradingDay(p *params) (int, answer) {
-	zone := p.timeZone()
-	return a.tickerOf(p, func(v *stats.View) (stats.Ticker, error) { return v.TradingDay(zone) })
-}
-
-func (a *API) tickerWindow(p *params) (int, answer) {
-	size := p.windowSize()
-	return a.tickerOf(p, func(v *stats.View) (stats.Ticker, error) { return v.Window(size) })
-}
-
-// tickerOf answers with the window that get reads. The request must name its
-// symbols.
-func (a *API) tickerOf(p *params, get func(*stats.View) (stats.Ticker, error)) (int, answer) {
-	sel, mini := p.tickers()
-	if sel.names == nil {
-		p.fail(badRequest(codeMandatoryParam, "This path needs the parameter symbol or symbols."))
+// tickerTradingDay returns the plan for the statistics of a day. needs is that
+// of tickerOf.
+func tickerTradingDay(needs ...string) func(*API, *params) (int, answer) {
+	return func(a *API, p *params) (int, answer) {
+		zone := p.timeZone()
+		return a.tickerOf(p, needs, func(v *stats.View) (stats.Ticker, error) { return v.TradingDay(zone) })
 	}
-	return 4 * min(max(len(sel.names), 1), 50), each(a, sel, tickersOf(false, mini), func(_ context.Context, sym *market.Symbol) (ticker, error) {
+}
+
+// tickerWindow is like tickerTradingDay for a window that ends now.
+func tickerWindow(needs ...string) func(*API, *params) (int, answer) {
+	return func(a *API, p *params) (int, answer) {
+		size := p.windowSize()
+		return a.tickerOf(p, needs, func(v *stats.View) (stats.Ticker, error) { return v.Window(size) })
+	}
+}
+
+// tickerOf answers with the window that get reads. The request must have one of
+// the parameters in needs, if there are any. Without symbol and symbols, it is
+// about all symbols.
+func (a *API) tickerOf(p *params, needs []string, get func(*stats.View) (stats.Ticker, error)) (int, answer) {
+	sel, mini := p.tickers()
+	requested := len(sel.names)
+	switch {
+	case needs != nil && !slices.ContainsFunc(needs, p.has):
+		p.fail(badRequest(codeMandatoryParam, "This path needs the parameter %s.", strings.Join(needs, " or ")))
+	case sel.names == nil:
+		requested = len(a.market.Symbols())
+	}
+	return 4 * min(max(requested, 1), 50), each(a, sel, tickersOf(false, mini), func(_ context.Context, sym *market.Symbol) (ticker, error) {
 		t, err := view(a.stats, sym, get)
 		return ticker{sym: sym, Ticker: t, mini: mini}, err
 	})

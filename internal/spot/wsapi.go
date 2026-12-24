@@ -25,8 +25,9 @@ const (
 	maxSBEID      = 254 // bytes of a request ID that fit into sbe.WebSocketResponse
 )
 
-// apiMethods has the requests of the WebSocket API. Only their names differ
-// from the paths of the REST API.
+// apiMethods has the requests of the WebSocket API. Their names differ from the
+// paths of the REST API, and ticker.tradingDay and ticker have another rule for
+// a request that names no symbol.
 var apiMethods = map[string]method{
 	"ping":              paths["ping"],
 	"time":              paths["time"],
@@ -39,8 +40,8 @@ var apiMethods = map[string]method{
 	"uiKlines":          paths["uiKlines"],
 	"avgPrice":          paths["avgPrice"],
 	"ticker.24hr":       paths["ticker/24hr"],
-	"ticker.tradingDay": paths["ticker/tradingDay"],
-	"ticker":            paths["ticker"],
+	"ticker.tradingDay": {paths["ticker/tradingDay"].params, tickerTradingDay()},
+	"ticker":            {paths["ticker"].params, tickerWindow("symbol", "symbols", "symbolStatus")},
 	"ticker.price":      paths["ticker/price"],
 	"ticker.book":       paths["ticker/bookTicker"],
 }

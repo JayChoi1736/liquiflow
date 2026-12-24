@@ -59,12 +59,15 @@ var schemaText = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
 // acceptsSBE applies the rules of
 // https://github.com/binance/binance-spot-api-docs/blob/master/faqs/sbe_faq.md.
 // A client that accepts JSON as well gets JSON if the header X-MBX-SBE is
-// wrong. Another one gets the error in SBE.
+// wrong. Another one gets the error in SBE. A form with the weight q=0 is not
+// accepted (RFC 9110, section 12.4.2). Other weights have no effect.
 func acceptsSBE(h http.Header) (bool, error) {
 	var accepted []string
 	for item := range strings.SplitSeq(strings.Join(h.Values("Accept"), ","), ",") {
-		mediaType, _, _ := mime.ParseMediaType(item)
-		accepted = append(accepted, mediaType)
+		mediaType, params, _ := mime.ParseMediaType(item)
+		if q, err := strconv.ParseFloat(params["q"], 64); err != nil || q != 0 {
+			accepted = append(accepted, mediaType)
+		}
 	}
 	if !slices.Contains(accepted, typeSBE) {
 		return false, nil

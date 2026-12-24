@@ -1518,6 +1518,9 @@ A connection handles one request at a time, on its reader goroutine, so the repl
 | Message that is no JSON object, `method` that is no string, `params` that is no object | Status 400 with -1135 |
 | `id` that is missing, a fraction, or an integer of more than 64 bits | Status 400 with -1135, and the `id` of the reply is `null` |
 | Names in `params` | Those of the REST path, also in the errors. `apiKey` is ignored, as the header `X-MBX-APIKEY` is. |
+| `ticker.tradingDay` without `symbol` and `symbols` | All symbols. Only the REST documentation says that one of the two must be sent. |
+| `ticker` without `symbol` and `symbols` | With `symbolStatus`, all symbols that have this status, else -1102. The documentation wants one of the two parameters, but also says that `symbolStatus` filters all symbols. |
+| Weight of these two methods for all symbols | 4 for each symbol of the gateway, at most 200, also for symbols that `symbolStatus` excludes |
 | Type of a value in `params` | A number or boolean may also be sent as a string. `null` counts as an empty parameter. |
 | Weight of a wrong request | That of the method. 1 if the method is unknown or the message cannot be read |
 | Status 429 | `error.data` has `serverTime` and `retryAfter`, the start of the next minute. In REST, the header `Retry-After` says the same. |
@@ -1546,6 +1549,7 @@ Both forms of an answer come from the same integers. `TestSameValues` in `intern
 | Only `application/sbe` in `Accept`, and another schema than 3:5 | HTTP 400 with -1153 in SBE |
 | `application/json` in `Accept` as well, and `X-MBX-SBE` has one of these errors | The answer in JSON |
 | `*/*` in `Accept` | It names neither form, so it has no effect. |
+| A type with `q=0` in `Accept` | It counts as missing, because `q=0` means [not acceptable](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2). Other weights have no effect. A client that refuses both forms gets JSON. |
 | `sbeSchemaId` or `sbeSchemaVersion` missing or no number, or another schema | HTTP 400 with -1152 or -1153, in JSON |
 | `responseFormat=sbe` and `responseFormat=json` | HTTP 400 with -1101, because no parameter may be sent twice |
 | HTTP 406, -1155, `X-MBX-SBE-DEPRECATED`, `sbeSchemaIdVersionDeprecated` | Never sent, except for the last one, which is always false. SBE is always on, and 3:5 is the newest schema of the gateway. |

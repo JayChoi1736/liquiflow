@@ -27,8 +27,8 @@ var paths = map[string]method{
 	"uiKlines":          {[]string{"symbol", "interval", "startTime", "endTime", "timeZone", "limit"}, (*API).klines},
 	"avgPrice":          {[]string{"symbol"}, (*API).avgPrice},
 	"ticker/24hr":       {[]string{"symbol", "symbols", "type", "symbolStatus"}, (*API).ticker24h},
-	"ticker/tradingDay": {[]string{"symbol", "symbols", "timeZone", "type", "symbolStatus"}, (*API).tickerTradingDay},
-	"ticker":            {[]string{"symbol", "symbols", "windowSize", "type", "symbolStatus"}, (*API).tickerWindow},
+	"ticker/tradingDay": {[]string{"symbol", "symbols", "timeZone", "type", "symbolStatus"}, tickerTradingDay("symbol", "symbols")},
+	"ticker":            {[]string{"symbol", "symbols", "windowSize", "type", "symbolStatus"}, tickerWindow("symbol", "symbols")},
 	"ticker/price":      {[]string{"symbol", "symbols", "symbolStatus"}, (*API).tickerPrice},
 	"ticker/bookTicker": {[]string{"symbol", "symbols", "symbolStatus"}, (*API).tickerBook},
 }
