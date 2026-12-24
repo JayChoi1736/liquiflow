@@ -829,7 +829,7 @@ A client that does not read may see a broken connection instead of the code. It 
 |---|---|---|
 | Delay | from the moment the gateway has read the event, or the event that ends a depth batch, until the kernel has accepted the frame for the client's socket | engine, bridge and Kafka before that; the network and the client after that |
 | Connections | healthy ones, whose socket accepts each write at once | connections with a full send buffer, see [below](#connections-that-are-not-healthy) |
-| Memory | the Go process and the kernel's socket memory, with every budget below full at the same time | Kafka, ClickHouse, TLS in the gateway, REST connections, clients of `/v1` (each costs a queue of 8,192 slots) |
+| Memory | the Go process and the kernel's socket memory, with every budget below full at the same time | Kafka, ClickHouse, TLS in the gateway, REST connections, clients of `/ws-api/v3` and of `/v1` (each `/v1` client costs a queue of 8,192 slots) |
 
 **Reference load.** C = 10,000 clients on one gateway. Each subscribes to `btcusdt@aggTrade`, `btcusdt@bookTicker` and `btcusdt@depth@100ms`. The engine runs at 500 actions per second over three symbols.
 

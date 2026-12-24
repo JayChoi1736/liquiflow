@@ -127,8 +127,8 @@ func (in *Inputs) cpu(h Host, l Load, messages, writes float64) CPU {
 //
 // n messages need at least the time Ready[n-1] to become ready. When the last of
 // them arrives, the feed still has the work of all of them, less the time that
-// has passed. It has never less time than that, because the events between two
-// batches of the log arrive together.
+// has passed since the first one. The log can shorten this time by logBatch,
+// because it delivers the events of a batch together.
 func (in *Inputs) feed(h Host, l Load) (delay float64, messages int) {
 	for i, ready := range l.Ready {
 		passed := max(0, ready-logBatch)

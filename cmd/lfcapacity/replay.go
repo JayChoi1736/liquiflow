@@ -172,8 +172,8 @@ func (g *gateway) apply(line []byte, at int64) error {
 	return nil
 }
 
-// fill gives the gateway a history of this length that ends at begin: one trade in each
-// second of the last day, and one in each minute before.
+// fill gives the gateway a history of this length that ends at begin: one trade
+// in each second of the last 25 hours, and one in each minute before.
 func (g *gateway) fill(run engineRun, history time.Duration) error {
 	h, err := feed.ParseHello(run.hello)
 	if err != nil {

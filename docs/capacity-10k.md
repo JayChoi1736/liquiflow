@@ -171,7 +171,7 @@ For a load that misses the delay, use more gateways. The first change to the cod
 - **Even use of the cores.** The formula for a round divides the work by the cores. Locks and cache misses between cores can make the queueing slower than on the test machine.
 - **Memory of the kernel.** The 4 KiB for each socket are assumed. A send buffer with many small segments can hold less payload than its size.
 - **Clients that are not healthy.** They wait up to 5 seconds until the age limit closes them. The share of such clients depends on their networks.
-- **TLS, clients of `/v1`, REST requests, and the engine, Kafka and ClickHouse.** None of them is in the numbers. An idle `/v1` connection costs about 215 KiB, and 1.4 MiB with compression ([measurement](idle-connection-heap.md)).
+- **TLS, clients of `/v1`, requests over REST and `/ws-api/v3`, and the engine, Kafka and ClickHouse.** None of them is in the numbers. An idle `/v1` connection costs about 215 KiB, and 1.4 MiB with compression ([measurement](idle-connection-heap.md)).
 
 After a restart, 10,000 clients need 5 seconds to connect again at the default `-ws-accept-rate` of 2,000 per second. The accepts take one core more during this time.
 

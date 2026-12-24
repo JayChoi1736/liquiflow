@@ -40,7 +40,9 @@ func spotGateway(t *testing.T) (streams *spot.Streams, json, sbe string) {
 	json, sbe = serve(mux), serve(streams.SBEHandler())
 
 	engine := feedtest.New(1, 1000, "BTC-USD", "ETH-USD")
-	engine.Now = time.Now().UnixNano()
+	// The gateway answers from the first full second after the snapshot.
+	second := time.Now().Truncate(time.Second).UnixNano()
+	engine.Now = second - int64(time.Millisecond)
 	apply := func(lines []string) {
 		for _, line := range lines {
 			ev, err := feed.Parse([]byte(line))
@@ -53,8 +55,10 @@ func spotGateway(t *testing.T) (streams *spot.Streams, json, sbe string) {
 		}
 	}
 	apply(engine.Snapshot())
-	for streams.State.Err() != nil { // until the first live events
-		apply(engine.Step())
+	engine.Now = second
+	apply(engine.Step())
+	if err := streams.State.Err(); err != nil {
+		t.Fatal(err)
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})
