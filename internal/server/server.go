@@ -25,6 +25,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/metrics"
+	"github.com/JayChoi1736/liquiflow/internal/spot"
 	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
@@ -54,7 +55,7 @@ type Server struct {
 	// while unknown); nil when the gateway does not read from Kafka.
 	KafkaLag func() (records int64, ok bool)
 	// Fanout holds the WebSocket connections of the spot API, which has no
-	// endpoints yet. /metrics shows its counters unless it is nil.
+	// streams yet. /metrics shows its counters unless it is nil.
 	Fanout *fanout.Registry
 	// Market is the state behind the spot API; nil when the gateway was
 	// started without -source. /readyz shows whether it may be served.
@@ -62,6 +63,9 @@ type Server struct {
 	// Stats restores the trades and bars from before the start. /readyz waits
 	// for it for a minute. nil leaves that out.
 	Stats *stats.Stats
+	// Spot answers the paths of the spot API under spot.Prefix; nil turns
+	// them off.
+	Spot http.Handler
 
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
@@ -86,7 +90,15 @@ func (s *Server) Handler() http.Handler {
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(static))
-	return mux
+	if s.Spot == nil {
+		return mux
+	}
+	// The spot API answers every method itself. In the same mux its pattern
+	// would conflict with "GET /".
+	all := http.NewServeMux()
+	all.Handle("/", mux)
+	all.Handle(spot.Prefix, s.Spot)
+	return all
 }
 
 func (s *Server) heartbeat() time.Duration {

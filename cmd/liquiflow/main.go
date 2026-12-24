@@ -33,6 +33,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/server"
+	"github.com/JayChoi1736/liquiflow/internal/spot"
 	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
@@ -55,6 +56,8 @@ func main() {
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 		source        = flag.String("source", "", "serve the spot API for this source only: the one that liquiflow-engine --id-file-create has printed, or \"any\" for local trials (empty turns the spot API off)")
 		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")
+		restWeight    = flag.Int("rest-weight-limit", spot.DefaultWeightLimit, "request weight that a client IP may use per minute in the spot API; 0 for no limit")
+		proxies       = flag.String("trusted-proxies", "", "comma-separated networks of the load balancers whose X-Forwarded-For header is believed, e.g. 10.0.0.0/8")
 	)
 	flag.Parse()
 
@@ -83,6 +86,15 @@ func main() {
 		slog.Error("-max-data-age must not be negative")
 		os.Exit(2)
 	}
+	if *restWeight < 0 {
+		slog.Error("-rest-weight-limit must not be negative")
+		os.Exit(2)
+	}
+	trusted, err := parseNetworks(*proxies)
+	if err != nil {
+		slog.Error("bad -trusted-proxies", "err", err)
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -93,7 +105,9 @@ func main() {
 	}
 	h := hub.NewWithJournal(*queue, *journalEvents, *journalMB<<20)
 
-	srv := &server.Server{Hub: h, Fanout: fanout.New(fanout.DefaultOptions())}
+	limits := fanout.DefaultOptions()
+	limits.TrustedProxies = trusted
+	srv := &server.Server{Hub: h, Fanout: fanout.New(limits)}
 	var past stats.History
 	if *clickhouse != "" {
 		ch := &history.ClickHouse{
@@ -126,6 +140,7 @@ func main() {
 	if *source != "" {
 		values, state := stats.New(nil, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
 		srv.Market, srv.Stats = state, values
+		srv.Spot = spot.New(state, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted})
 		go state.Watch(ctx)
 		go values.Run(ctx)
 		if src != nil {
