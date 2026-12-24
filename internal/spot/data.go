@@ -20,7 +20,7 @@ func (a *API) depth(p *params) (int, answer) {
 	case limit <= 5000:
 		weight = 250
 	}
-	return weight, a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return weight, a.one(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
 		u, bids, asks, err := a.market.Depth(sym, limit)
 		return depth{sym, u, bids, asks}, err
 	})
@@ -60,7 +60,7 @@ func appendLevels(dst []byte, sym *market.Symbol, levels []market.Level) []byte 
 
 func (a *API) trades(p *params) (int, answer) {
 	sel, limit := p.symbol(), p.limit(500, 1000)
-	return 25, a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return 25, a.one(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
 		page, err := a.market.Trades(sym, market.Range{Limit: limit, FromID: -1, Start: -1, End: -1})
 		if err == nil && page.Older != 0 {
 			err = market.ErrTrades // a shorter list would deny trades that exist
@@ -107,7 +107,7 @@ func tickerWeight(sel selection) int {
 
 func (a *API) tickerPrice(p *params) (int, answer) {
 	sel := p.symbols()
-	return tickerWeight(sel), a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return tickerWeight(sel), each(a, sel, priceTickers, func(_ context.Context, sym *market.Symbol) (priceTicker, error) {
 		last, _, err := a.market.LastTrade(sym) // a price of 0 says that there was no trade
 		return priceTicker{sym, last.Px}, err
 	})
@@ -128,7 +128,7 @@ func (r priceTicker) AppendJSON(dst []byte, _ bool) []byte {
 
 func (a *API) tickerBook(p *params) (int, answer) {
 	sel := p.symbols()
-	return tickerWeight(sel), a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return tickerWeight(sel), each(a, sel, bookTickers, func(_ context.Context, sym *market.Symbol) (bookTicker, error) {
 		_, best, err := a.market.BBO(sym)
 		return bookTicker{sym, best}, err
 	})

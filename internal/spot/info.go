@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/sbe"
 )
 
 type pong struct{}
 
 func (pong) AppendJSON(dst []byte, _ bool) []byte { return append(dst, "{}"...) }
+func (pong) AppendSBE(dst []byte) ([]byte, error) { return sbe.PingResponse{}.AppendSBE(dst) }
 
 func (a *API) ping(*params) (int, answer) {
 	return 1, func(context.Context) (Result, error) { return pong{}, a.market.Err() }
@@ -24,6 +26,10 @@ func (r serverTime) AppendJSON(dst []byte, microseconds bool) []byte {
 	dst = append(dst, `{"serverTime":`...)
 	dst = appendTime(dst, int64(r), microseconds)
 	return append(dst, '}')
+}
+
+func (r serverTime) AppendSBE(dst []byte) ([]byte, error) {
+	return sbe.ServerTimeResponse{ServerTime: sbeTime(int64(r))}.AppendSBE(dst)
 }
 
 func (a *API) time(*params) (int, answer) {

@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/JayChoi1736/liquiflow/internal/budget"
+	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/sbe"
 	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
@@ -31,9 +33,10 @@ const answerTimeout = 10 * time.Second
 
 // Options are the limits of the API.
 type Options struct {
-	WeightLimit    int            // per client IP and minute, 0 for none
-	TrustedProxies []netip.Prefix // whose X-Forwarded-For header is believed
-	Memory         *budget.Bytes  // replies that clients have not read yet
+	WeightLimit    int              // per client IP and minute, 0 for none
+	TrustedProxies []netip.Prefix   // whose X-Forwarded-For header is believed
+	Memory         *budget.Bytes    // replies that clients have not read yet
+	Registry       *fanout.Registry // the connections of the WebSocket API
 }
 
 // API answers requests from the state of one gateway.
@@ -50,11 +53,12 @@ func New(m *market.State, s *stats.Stats, o Options) *API {
 	return &API{market: m, stats: s, opts: o, weights: weights{limit: o.WeightLimit}}
 }
 
-// Result is a successful answer.
+// Result is an answer in both of its forms, which have the same values.
 type Result interface {
 	// AppendJSON appends the answer. Its times are in milliseconds or in
 	// microseconds.
 	AppendJSON(dst []byte, microseconds bool) []byte
+	sbe.Message
 }
 
 // method is one kind of request. plan checks the parameters and returns what
@@ -112,32 +116,56 @@ func (a *API) find(ctx context.Context, sel selection) ([]*market.Symbol, error)
 	return found, nil
 }
 
-// each answers with one object for each symbol. They are in an array unless the
-// request has named its symbol with the parameter symbol.
-func (a *API) each(sel selection, get func(context.Context, *market.Symbol) (Result, error)) answer {
+// one answers about the symbol that the request has named with the parameter
+// symbol.
+func (a *API) one(sel selection, get func(context.Context, *market.Symbol) (Result, error)) answer {
 	return func(ctx context.Context) (Result, error) {
 		symbols, err := a.find(ctx, sel)
 		if err != nil {
 			return nil, err
 		}
-		results := make(array, len(symbols))
-		for i, sym := range symbols {
-			if results[i], err = get(ctx, sym); err != nil {
-				return nil, err
-			}
-		}
-		if sel.single {
-			return results[0], nil
-		}
-		return results, nil
+		return get(ctx, symbols[0])
 	}
 }
 
-type array []Result
+// each answers like one, or about several symbols if the request has not used
+// the parameter symbol. group is the SBE message for that.
+func each[T Result](a *API, sel selection, group group[T], get func(context.Context, *market.Symbol) (T, error)) answer {
+	if sel.single {
+		return a.one(sel, func(ctx context.Context, sym *market.Symbol) (Result, error) { return get(ctx, sym) })
+	}
+	return func(ctx context.Context) (Result, error) {
+		symbols, err := a.find(ctx, sel)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]T, len(symbols))
+		for i, sym := range symbols {
+			if items[i], err = get(ctx, sym); err != nil {
+				return nil, err
+			}
+		}
+		return several[T]{items, group}, nil
+	}
+}
 
-func (r array) AppendJSON(dst []byte, microseconds bool) []byte {
+// group returns the message that has all items in one group.
+type group[T any] func(f *fixed, items []T) sbe.Message
+
+// several is an array in JSON.
+type several[T Result] struct {
+	items []T
+	group group[T]
+}
+
+func (r several[T]) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	return f.encode(dst, r.group(&f, r.items))
+}
+
+func (r several[T]) AppendJSON(dst []byte, microseconds bool) []byte {
 	dst = append(dst, '[')
-	for i, item := range r {
+	for i, item := range r.items {
 		if i > 0 {
 			dst = append(dst, ',')
 		}

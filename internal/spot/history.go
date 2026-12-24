@@ -11,7 +11,7 @@ import (
 func (a *API) historicalTrades(p *params) (int, answer) {
 	sel := p.symbol()
 	r := market.Range{Limit: p.limit(500, 1000), FromID: p.number("fromId", 64, -1), Start: -1, End: -1}
-	return 25, a.each(sel, func(ctx context.Context, sym *market.Symbol) (Result, error) {
+	return 25, a.one(sel, func(ctx context.Context, sym *market.Symbol) (Result, error) {
 		items, err := a.stats.Trades(ctx, sym, r)
 		return trades{sym, items}, err
 	})
@@ -24,7 +24,7 @@ func (a *API) aggTrades(p *params) (int, answer) {
 	if p.has("fromId") && (p.has("startTime") || p.has("endTime")) {
 		p.fail(badRequest(codeBadCombination, "Use either fromId or a time range, not both."))
 	}
-	return 4, a.each(sel, func(ctx context.Context, sym *market.Symbol) (Result, error) {
+	return 4, a.one(sel, func(ctx context.Context, sym *market.Symbol) (Result, error) {
 		items, err := a.stats.AggTrades(ctx, sym, r)
 		return aggTrades{sym, items}, err
 	})
@@ -66,7 +66,7 @@ func (a *API) klines(p *params) (int, answer) {
 	sel := p.symbol()
 	r := stats.KlineRange{Interval: p.interval(), Offset: p.timeZone(), Limit: p.limit(500, 1000)}
 	r.Start, r.End = p.period()
-	return 2, a.each(sel, func(ctx context.Context, sym *market.Symbol) (Result, error) {
+	return 2, a.one(sel, func(ctx context.Context, sym *market.Symbol) (Result, error) {
 		items, err := a.stats.Klines(ctx, sym, r)
 		return klines{sym, items}, err
 	})

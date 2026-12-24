@@ -18,7 +18,7 @@ func view[T any](s *stats.Stats, sym *market.Symbol, f func(*stats.View) (T, err
 }
 
 func (a *API) avgPrice(p *params) (int, answer) {
-	return 2, a.each(p.symbol(), func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return 2, a.one(p.symbol(), func(_ context.Context, sym *market.Symbol) (Result, error) {
 		avg, err := view(a.stats, sym, func(v *stats.View) (stats.Average, error) { return v.AvgPrice(sym) })
 		return avgPrice(avg), err
 	})
@@ -45,7 +45,7 @@ func (a *API) ticker24h(p *params) (int, answer) {
 	case n > 20:
 		weight = 40
 	}
-	return weight, a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return weight, each(a, sel, tickersOf(true, mini), func(_ context.Context, sym *market.Symbol) (ticker, error) {
 		t, err := view(a.stats, sym, (*stats.View).Day)
 		r := ticker{sym: sym, Ticker: t, mini: mini}
 		if err == nil && !mini {
@@ -73,7 +73,7 @@ func (a *API) tickerOf(p *params, get func(*stats.View) (stats.Ticker, error)) (
 	if sel.names == nil {
 		p.fail(badRequest(codeMandatoryParam, "This path needs the parameter symbol or symbols."))
 	}
-	return 4 * min(max(len(sel.names), 1), 50), a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return 4 * min(max(len(sel.names), 1), 50), each(a, sel, tickersOf(false, mini), func(_ context.Context, sym *market.Symbol) (ticker, error) {
 		t, err := view(a.stats, sym, get)
 		return ticker{sym: sym, Ticker: t, mini: mini}, err
 	})
