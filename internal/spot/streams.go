@@ -137,6 +137,24 @@ func (s *Streams) stream(sym *market.Symbol, kind string) *fanout.Stream {
 
 func (s *Streams) array(name string) *fanout.Stream { return s.Registry.Stream(name, fanout.Ordered) }
 
+// Names returns the names of all JSON streams and of all SBE streams, in
+// alphabetical order.
+func (s *Streams) Names() (json, sbe []string) {
+	json = slices.Clone(arrayNames)
+	for _, sym := range s.State.Symbols() {
+		prefix := strings.ToLower(sym.Name) + "@"
+		for kind := range kinds {
+			json = append(json, prefix+kind)
+		}
+		for kind := range sbeKinds {
+			sbe = append(sbe, prefix+kind)
+		}
+	}
+	slices.Sort(json)
+	slices.Sort(sbe)
+	return json, sbe
+}
+
 // publish sends one payload. encode appends it with the times in this unit.
 func (s *Streams) publish(st *stream, encode payload) {
 	st.Publish(func(v fanout.Variant) *fanout.Frame { return s.frame(st, v, encode) })

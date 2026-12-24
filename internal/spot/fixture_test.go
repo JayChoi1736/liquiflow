@@ -28,7 +28,7 @@ const instruments = `[{"sym":"BTC-USD","base":"BTC","quote":"USDT","px_dec":2,"q
 // gateway is a server with the streams and the state behind them. The test
 // applies the events of the engine.
 type gateway struct {
-	*testing.T
+	testing.TB
 	streams *Streams
 	url     string // of the JSON streams
 	sbeURL  string // of the SBE streams
@@ -40,7 +40,7 @@ type gateway struct {
 	opening sync.WaitGroup   // requests that the handler has not finished
 }
 
-func newGateway(t *testing.T, kafka bool, limits func(*fanout.Options)) *gateway {
+func newGateway(t testing.TB, kafka bool, limits func(*fanout.Options)) *gateway {
 	t.Helper()
 	o := fanout.DefaultOptions()
 	if limits != nil {
@@ -50,7 +50,7 @@ func newGateway(t *testing.T, kafka bool, limits func(*fanout.Options)) *gateway
 	s.Stats, s.State = stats.New(s, market.Config{Source: market.SourceAny, Kafka: kafka}, nil)
 	mux := http.NewServeMux()
 	s.Handle(mux)
-	g := &gateway{T: t, streams: s, epoch: "1", prev: map[string]int64{}, ids: map[string]int{}}
+	g := &gateway{TB: t, streams: s, epoch: "1", prev: map[string]int64{}, ids: map[string]int{}}
 	serve := func(h http.Handler) string {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			g.opening.Add(1)
@@ -119,7 +119,7 @@ func serving(t *testing.T, limits func(*fanout.Options)) *gateway {
 
 // servingWithoutTimer returns a gateway whose windows end only with events, so
 // that a test decides what is in each batch.
-func servingWithoutTimer(t *testing.T, limits func(*fanout.Options)) *gateway {
+func servingWithoutTimer(t testing.TB, limits func(*fanout.Options)) *gateway {
 	t.Helper()
 	g := newGateway(t, false, limits)
 	g.begin(-time.Millisecond, instruments, btcBook, ethBook)
@@ -131,7 +131,7 @@ func servingWithoutTimer(t *testing.T, limits func(*fanout.Options)) *gateway {
 }
 
 type client struct {
-	*testing.T
+	testing.TB
 	conn *websocket.Conn
 }
 
@@ -150,7 +150,7 @@ func (g *gateway) open(url string) *client {
 	g.opening.Wait()
 	conn.SetReadLimit(1 << 20)
 	g.Cleanup(func() { _ = conn.CloseNow() })
-	return &client{g.T, conn}
+	return &client{g.TB, conn}
 }
 
 // next reads a message. A test that waits for nothing must not hang.

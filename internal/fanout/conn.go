@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/gobwas/ws"
 )
@@ -14,9 +15,15 @@ import (
 const (
 	maxQueue   = 1024                // frames that a connection holds, with those in the current write
 	closeGrace = time.Second         // from the start of the end until the socket is closed
-	sendBuffer = 64 << 10            // SO_SNDBUF
-	recvBuffer = 8 << 10             // SO_RCVBUF
 	statusSlow = ws.StatusCode(1013) // "try again later"
+)
+
+// What one connection can hold at most, in bytes. cmd/lfcapacity calculates
+// with these sizes.
+const (
+	QueueBytes    = maxQueue * int(unsafe.Sizeof(entry{}))
+	SendBuffer    = 64 << 10 // SO_SNDBUF
+	ReceiveBuffer = 8 << 10  // SO_RCVBUF
 )
 
 var (
