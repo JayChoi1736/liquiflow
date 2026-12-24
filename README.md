@@ -224,7 +224,7 @@ curl -g 'localhost:8080/api/v3/ticker/price?symbols=["BTCUSDT","ETHUSDT"]'
 - **Times** are in milliseconds, or in microseconds with the header `X-MBX-TIME-UNIT: MICROSECOND`.
 - **Errors** have the body `{"code":…,"msg":"…"}`. Look at `code`, because the text can change.
 - **Limits.** A client IP may use a weight of 6,000 per minute (`-rest-weight-limit`). Each reply shows the used weight in `X-MBX-USED-WEIGHT-1M`. Above the limit, requests get 429 until the seconds in `Retry-After` have passed. Behind a load balancer, set `-trusted-proxies`. Otherwise all clients count as one.
-- **503 with code -1001** means that the gateway cannot prove that its data is complete and current. Repeat the request. `trades` also gets it while the gateway has received fewer trades since its start than `limit` asks for.
+- **503 with code -1001** means that the gateway cannot prove that its data is complete and current. Repeat the request. `trades` also gets it while the gateway has received fewer trades since its start than `limit` asks for, and `ticker/price` until each requested symbol has traded.
 
 The [design](docs/spot-api-architecture.md#rest) lists what is planned and how liquiflow decides the points that the documentation leaves open.
 

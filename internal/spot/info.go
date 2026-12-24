@@ -33,7 +33,7 @@ func (a *API) time(*params) (int, answer) {
 func (a *API) exchangeInfo(p *params) (int, answer) {
 	sel := p.symbols()
 	if sel.names != nil && (sel.status != "" || p.has("permissions")) {
-		p.fail(badRequest(codeBadCombination, "Parameters 'permissions' and 'symbolStatus' cannot be used together with 'symbol' or 'symbols'."))
+		p.fail(badRequest(codeBadCombination, "Use permissions and symbolStatus only without symbol and symbols."))
 	}
 	spot := p.permissions()
 	sets := p.enum("showPermissionSets", codeBadParam, "true", "false") != "false"
@@ -65,7 +65,7 @@ func (p *params) permissions() (spot bool) {
 	}
 	for _, permission := range list {
 		if !knownPermissions[permission] {
-			p.fail(badRequest(codeBadParam, "Data sent for parameter 'permissions' is not valid."))
+			p.fail(badRequest(codeBadParam, "The parameter permissions has an unknown value."))
 		}
 		spot = spot || permission == spotPermission
 	}

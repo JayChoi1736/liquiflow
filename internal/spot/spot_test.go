@@ -1,10 +1,13 @@
 package spot
 
 import (
+	"bufio"
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -433,5 +436,71 @@ func TestReplyMemory(t *testing.T) {
 	checkError(t, "a reply above the limit", get(a, Prefix+"exchangeInfo"), http.StatusServiceUnavailable, -1001)
 	if used := memory.Used(); used != 0 {
 		t.Fatalf("%d bytes are still taken", used)
+	}
+}
+
+// pipes is a listener for net.Pipe, whose deadlines follow the clock of a
+// synctest bubble. A write waits until the other side reads.
+type pipes chan net.Conn
+
+func (p pipes) Accept() (net.Conn, error) {
+	if c, ok := <-p; ok {
+		return c, nil
+	}
+	return nil, net.ErrClosed
+}
+func (p pipes) Close() error   { return nil }
+func (p pipes) Addr() net.Addr { return &net.TCPAddr{} }
+
+// A client can take the memory of a reply for a limited time only, and the
+// limit is not left on a connection that goes on.
+func TestClientsThatStopHalfway(t *testing.T) {
+	const request = "GET /api/v3/ticker/price?symbol=BTCUSDT HTTP/1.1\r\nHost: x\r\n"
+	for _, tt := range []struct{ what, request string }{
+		{"reads nothing", request + "\r\n"},
+		{"announces a body and does not send it", request + "Content-Length: 1\r\n\r\n"},
+		{"never ends its chunked body", request + "Transfer-Encoding: chunked\r\n\r\n"},
+	} {
+		t.Run(tt.what, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				memory := budget.New(1000)
+				listener := make(pipes)
+				server := &http.Server{Handler: newAPI(t, Options{Memory: memory}, twoSymbols...)}
+				go func() { _ = server.Serve(listener) }()
+				defer func() { close(listener); server.Close() }()
+				client, conn := net.Pipe()
+				defer client.Close()
+				listener <- conn
+				if _, err := client.Write([]byte(tt.request)); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if memory.Used() != int64(len(btcPrice)) {
+					t.Fatalf("%d bytes are taken while the client waits, want %d", memory.Used(), len(btcPrice))
+				}
+				time.Sleep(replyTimeout + time.Second)
+				if memory.Used() != 0 {
+					t.Fatalf("%d bytes are still taken", memory.Used())
+				}
+
+				client, conn = net.Pipe()
+				defer client.Close()
+				listener <- conn
+				replies := bufio.NewReader(client)
+				for range 2 {
+					if _, err := client.Write([]byte(request + "\r\n")); err != nil {
+						t.Fatal(err)
+					}
+					res, err := http.ReadResponse(replies, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if body, err := io.ReadAll(res.Body); err != nil || string(body) != btcPrice {
+						t.Fatalf("%s, %v", body, err)
+					}
+					time.Sleep(3 * replyTimeout)
+				}
+			})
+		})
 	}
 }

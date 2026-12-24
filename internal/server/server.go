@@ -83,16 +83,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)
 	mux.HandleFunc("GET /v1/stats/{symbol}", s.handleStats)
-	if s.Spot != nil {
-		// One pattern for all methods would conflict with "GET /".
-		for _, m := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete} {
-			mux.Handle(m+" "+spot.Prefix, s.Spot)
-		}
-	}
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(static))
-	return mux
+	if s.Spot == nil {
+		return mux
+	}
+	// The spot API answers every method itself. In the same mux its pattern
+	// would conflict with "GET /".
+	all := http.NewServeMux()
+	all.Handle("/", mux)
+	all.Handle(spot.Prefix, s.Spot)
+	return all
 }
 
 func (s *Server) heartbeat() time.Duration {

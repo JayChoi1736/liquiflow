@@ -25,9 +25,9 @@ var paths = map[string]method{
 	"ticker/bookTicker": {[]string{"symbol", "symbols", "symbolStatus"}, (*API).tickerBook},
 }
 
-// writeTimeout is how long a client may take to read a reply. The reply counts
+// replyTimeout is how long a client may take to read a reply. The reply counts
 // against Options.Memory meanwhile.
-const writeTimeout = 10 * time.Second
+const replyTimeout = 10 * time.Second
 
 // ServeHTTP answers a request whose path begins with Prefix.
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,7 +45,13 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	c := http.NewResponseController(w)
-	_ = c.SetWriteDeadline(time.Now().Add(writeTimeout))
+	now := time.Now()
+	if r.ContentLength != 0 {
+		// net/http reads a body before it writes the reply, and the client may
+		// never send it. The server lifts this deadline before the next request.
+		_ = c.SetReadDeadline(now.Add(replyTimeout / 2))
+	}
+	_ = c.SetWriteDeadline(now.Add(replyTimeout))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 	_ = c.Flush()
@@ -63,7 +69,7 @@ func (a *API) respond(h http.Header, r *http.Request) (body []byte, release func
 		h.Set("Retry-After", strconv.Itoa(wait))
 		return nil, nil, &Error{
 			Status: http.StatusTooManyRequests, Code: codeTooManyRequests,
-			Msg: "Too much request weight used; the limit is " + strconv.Itoa(a.opts.WeightLimit) + " per minute.",
+			Msg: "This IP has used its weight of " + strconv.Itoa(a.opts.WeightLimit) + " for this minute. Retry-After says how long to wait.",
 		}
 	}
 	if err != nil {
@@ -110,5 +116,5 @@ func timeUnit(header string) (microseconds bool, err error) {
 	case "MICROSECOND", "microsecond":
 		return true, nil
 	}
-	return false, badRequest(codeBadTimeUnit, "The time unit must be MICROSECOND or MILLISECOND.")
+	return false, badRequest(codeBadTimeUnit, "X-MBX-TIME-UNIT must be MILLISECOND or MICROSECOND.")
 }

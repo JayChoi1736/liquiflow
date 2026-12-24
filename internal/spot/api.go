@@ -76,12 +76,12 @@ func (a *API) find(ctx context.Context, sel selection) ([]*market.Symbol, error)
 	if sel.names != nil {
 		found = slices.DeleteFunc(all, func(s *market.Symbol) bool { return !slices.Contains(sel.names, s.Name) })
 		if len(found) < len(sel.names) {
-			return nil, badRequest(codeBadSymbol, "Invalid symbol.")
+			return nil, badRequest(codeBadSymbol, "No symbol has this name.")
 		}
 	}
 	if sel.status != "" && sel.status != trading {
 		if sel.single {
-			return nil, badRequest(codeStatusMismatch, "The symbol does not have the status %s.", sel.status)
+			return nil, badRequest(codeStatusMismatch, "The status of the symbol is not %s.", sel.status)
 		}
 		return nil, nil
 	}

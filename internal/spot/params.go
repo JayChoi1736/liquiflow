@@ -21,7 +21,7 @@ type params struct {
 func parseQuery(raw string) (map[string]string, error) {
 	q, err := url.ParseQuery(raw)
 	if err != nil {
-		return nil, badRequest(codeIllegalChars, "The query string is malformed.")
+		return nil, badRequest(codeIllegalChars, "The query string is not well-formed.")
 	}
 	values := make(map[string]string, len(q))
 	for name, v := range q {
@@ -42,7 +42,7 @@ func (p *params) fail(err *Error) {
 // only refuses parameters that are not in known, and empty ones.
 func (p *params) only(known []string) {
 	if len(known) == 0 && len(p.values) > 0 {
-		p.fail(badRequest(codeTooManyParams, "Too many parameters; expected '0' and received '%d'.", len(p.values)))
+		p.fail(badRequest(codeTooManyParams, "This path takes no parameters, but the request has %d.", len(p.values)))
 		return
 	}
 	read := 0
@@ -52,11 +52,11 @@ func (p *params) only(known []string) {
 		}
 	}
 	if read < len(p.values) {
-		p.fail(badRequest(codeUnreadParams, "Not all sent parameters were read; read '%d' parameter(s) but was sent '%d'.", read, len(p.values)))
+		p.fail(badRequest(codeUnreadParams, "This path knows only %d of the %d parameters.", read, len(p.values)))
 	}
 	for _, name := range known {
 		if v, sent := p.values[name]; sent && v == "" {
-			p.fail(badRequest(codeEmptyParam, "Parameter '%s' was empty.", name))
+			p.fail(badRequest(codeEmptyParam, "The parameter %s has no value.", name))
 		}
 	}
 }
@@ -68,7 +68,7 @@ func (p *params) has(name string) bool { return p.values[name] != "" }
 func (p *params) enum(name string, code int, allowed ...string) string {
 	v := p.values[name]
 	if v != "" && !slices.Contains(allowed, v) {
-		p.fail(badRequest(code, "Data sent for parameter '%s' is not valid.", name))
+		p.fail(badRequest(code, "The parameter %s has an unknown value.", name))
 	}
 	return v
 }
@@ -82,16 +82,16 @@ func (p *params) limit(byDefault, highest int) int {
 	}
 	for _, c := range v {
 		if c < '0' || c > '9' {
-			p.fail(badRequest(codeIllegalChars, "Illegal characters found in parameter 'limit'; legal range is '^[0-9]+$'."))
+			p.fail(badRequest(codeIllegalChars, "The parameter limit must consist of digits."))
 			return byDefault
 		}
 	}
 	n, err := strconv.ParseInt(v, 10, 32)
 	switch {
 	case errors.Is(err, strconv.ErrRange):
-		p.fail(badRequest(codeOverflow, "Parameter 'limit' overflowed."))
+		p.fail(badRequest(codeOverflow, "The parameter limit does not fit into 32 bits."))
 	case n == 0:
-		p.fail(badRequest(codeBadParam, "Data sent for parameter 'limit' is not valid."))
+		p.fail(badRequest(codeBadParam, "The parameter limit must be at least 1."))
 	default:
 		return min(int(n), highest)
 	}
@@ -102,11 +102,11 @@ func (p *params) limit(byDefault, highest int) int {
 func (p *params) list(name string) []string {
 	var items []string
 	if err := json.Unmarshal([]byte(p.values[name]), &items); err != nil || items == nil {
-		p.fail(badRequest(codeIllegalChars, "Parameter '%s' is not a JSON array of strings.", name))
+		p.fail(badRequest(codeIllegalChars, "The parameter %s must be a JSON array of strings.", name))
 		return nil
 	}
 	if len(items) == 0 {
-		p.fail(badRequest(codeEmptyParam, "Parameter '%s' was empty.", name))
+		p.fail(badRequest(codeEmptyParam, "The parameter %s has no value.", name))
 	}
 	return items
 }
@@ -123,14 +123,14 @@ var symbolName = regexp.MustCompile(`^[\p{Lu}\p{Lt}\p{Lo}\p{M}\p{N}._-]{1,50}$`)
 
 func (p *params) name(param, symbol string) {
 	if !symbolName.MatchString(symbol) {
-		p.fail(badRequest(codeIllegalChars, "Illegal characters found in parameter '%s'; a symbol looks like BTCUSDT.", param))
+		p.fail(badRequest(codeIllegalChars, "The parameter %s has a character that no symbol has, or a name that is too long.", param))
 	}
 }
 
 // symbol reads the mandatory parameter symbol, and symbolStatus.
 func (p *params) symbol() selection {
 	if !p.has("symbol") {
-		p.fail(badRequest(codeMandatoryParam, "Mandatory parameter 'symbol' was not sent, was empty/null, or malformed."))
+		p.fail(badRequest(codeMandatoryParam, "This path needs the parameter symbol."))
 	}
 	return p.symbols()
 }
@@ -140,7 +140,7 @@ func (p *params) symbols() selection {
 	sel := selection{single: p.has("symbol"), status: p.status()}
 	switch {
 	case p.has("symbol") && p.has("symbols"):
-		p.fail(badRequest(codeBadCombination, "Parameters 'symbol' and 'symbols' cannot be used together."))
+		p.fail(badRequest(codeBadCombination, "Use either symbol or symbols, not both."))
 	case p.has("symbol"):
 		sel.names = []string{p.values["symbol"]}
 		p.name("symbol", sel.names[0])
@@ -150,7 +150,7 @@ func (p *params) symbols() selection {
 		for _, name := range sel.names {
 			p.name("symbols", name)
 			if seen[name] {
-				p.fail(badRequest(codeDuplicateSymbols, "A symbol is more than once in the list."))
+				p.fail(badRequest(codeDuplicateSymbols, "The list in symbols names a symbol twice."))
 			}
 			seen[name] = true
 		}

@@ -1385,7 +1385,7 @@ The documentation leaves some points open. liquiflow decides them as follows.
 | Unknown parameter | -1104, or -1101 on a path without parameters |
 | Parameter sent twice | -1101 |
 | Empty parameter | -1105. A mandatory one that is missing gets -1102. |
-| `symbols` that is no JSON array of strings, or a name with other characters than a symbol can have | -1100. A well-formed name that does not exist gets -1121. |
+| `symbols` that is no JSON array of strings, or a name with other characters than a symbol can have | -1100. A well-formed name that does not exist gets -1121. The documentation also has -1135 for bad JSON, but [a report about the live API](https://caso2.com/python-binance-jp-api/) shows -1100 for such a list. |
 | `limit` of 0, with other characters than digits, or above 2^31 - 1 | -1130, -1100, -1018 |
 | `limit` above the maximum | The maximum counts. The documentation says so for `depth`, and `trades` does the same. |
 | Order of several symbols | That of `exchangeInfo`, also if the request names them in another order |
