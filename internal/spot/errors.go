@@ -28,10 +28,12 @@ const (
 	codeMandatoryParam   = -1102
 	codeUnreadParams     = -1104
 	codeEmptyParam       = -1105
+	codeBadInterval      = -1120
 	codeBadSymbol        = -1121
 	codeBadSymbolStatus  = -1122
 	codeBadCombination   = -1128
 	codeBadParam         = -1130
+	codeBadTickerType    = -1139
 	codeDuplicateSymbols = -1151
 	codeBadTimeUnit      = -1194
 	codeStatusMismatch   = -1220

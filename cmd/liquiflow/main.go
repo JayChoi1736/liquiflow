@@ -140,7 +140,7 @@ func main() {
 	if *source != "" {
 		values, state := stats.New(nil, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
 		srv.Market, srv.Stats = state, values
-		srv.Spot = spot.New(state, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted})
+		srv.Spot = spot.New(state, values, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted})
 		go state.Watch(ctx)
 		go values.Run(ctx)
 		if src != nil {
