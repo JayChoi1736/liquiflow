@@ -15,7 +15,7 @@ services:
     build: &engine-build
       context: .
       target: engine
-    image: liquiflow-engine
+    image: liquiflow-engine:${LIQUIFLOW_TAG:-latest}
     command: ["--id-file", "/var/lib/liquiflow/ids", "--id-file-create", "kafka"]
     volumes: &engine-volumes
       - engine-socket:/run/liquiflow
@@ -24,7 +24,7 @@ services:
 
   engine:
     build: *engine-build
-    image: liquiflow-engine
+    image: liquiflow-engine:${LIQUIFLOW_TAG:-latest}
     command: ["--listen", "unix:/run/liquiflow/engine.sock", "--rate", "${ENGINE_RATE:-500}",
               "--id-file", "/var/lib/liquiflow/ids"]
     volumes: *engine-volumes
@@ -39,7 +39,7 @@ services:
     build:
       context: .
       target: gateway
-    image: liquiflow-gateway
+    image: liquiflow-gateway:${LIQUIFLOW_TAG:-latest}
     # LIQUIFLOW_SOURCE is the source that engine-setup prints. Without it the
     # gateway accepts every log, which is for local trials.
     command: &gateway-command ["-addr", ":8080", "-sbe-addr", ":8090", "-kafka", "kafka:9092", "-source", "${LIQUIFLOW_SOURCE:-any}",
@@ -49,6 +49,9 @@ services:
     ports:
       - "127.0.0.1:${HTTP_PORT:-8080}:8080"
       - "127.0.0.1:${SBE_PORT:-8090}:8090"   # SBE streams
+    networks: &gateway-networks
+      default:
+        aliases: [gateways]   # both gateways, for clients in this network
     depends_on: &gateway-deps
       kafka:
         condition: service_healthy
@@ -59,12 +62,13 @@ services:
   #   docker compose --profile multi-gateway up -d
   gateway-b:
     profiles: ["multi-gateway"]
-    image: liquiflow-gateway
+    image: liquiflow-gateway:${LIQUIFLOW_TAG:-latest}
     command: *gateway-command
     environment: *gateway-env
     ports:
       - "127.0.0.1:${HTTP_PORT_B:-8081}:8080"
       - "127.0.0.1:${SBE_PORT_B:-8091}:8090"
+    networks: *gateway-networks
     depends_on: *gateway-deps
     stop_grace_period: *gateway-stop
     restart: unless-stopped
@@ -76,7 +80,7 @@ services:
     build:
       context: .
       target: bridge
-    image: liquiflow-bridge
+    image: liquiflow-bridge:${LIQUIFLOW_TAG:-latest}
     command: ["-connect", "unix:/run/liquiflow/engine.sock", "-brokers", "kafka:9092", "-topic", "md.events"]
     volumes:
       - engine-socket:/run/liquiflow
