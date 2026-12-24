@@ -350,6 +350,7 @@ scripts/sbe_conformance.sh frames.jsonl
 | `-ws-max-queue-age` | `5s` | spot API: a connection that has not taken a message for this time is closed with code 1013 |
 | `-ws-flush-interval` | `20ms` | spot API: shortest time between two writes to one connection. Messages in between share a write |
 | `-request-memory MB` | 256 | MiB for long requests and for replies of all clients of the spot API together |
+| `GOMEMLIMIT` (environment variable) | `2304MiB` with `-source` | soft memory limit of the Go runtime. The default is that of the [calculation for 10,000 clients](docs/capacity-10k.md) |
 | `-drain D` | `30s` | after SIGTERM, wait 5 s, tell the clients of the spot API and close their WebSocket connections evenly over this time. `0` closes them at once |
 
 | Bridge (`lfbridge`) | Default | |
@@ -541,6 +542,7 @@ engine/            C++ engine: books, simulator, encoding, socket publisher
 cmd/liquiflow/     gateway
 cmd/lfbench/       throughput/latency probe for the event stream
 cmd/lfbridge/      engine events -> Kafka event log, checkpoints
+cmd/lfcapacity/    calculation for 10,000 clients on one gateway
 internal/          feed (ingest, reconnect), hub (/v1 fan-out), server (HTTP),
                    market (books and trades for the spot API), stats (its
                    klines, tickers and older trades), spot (its REST paths and
@@ -549,6 +551,7 @@ internal/          feed (ingest, reconnect), hub (/v1 fan-out), server (HTTP),
                    archive replay), history (ClickHouse queries)
 deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)
 scripts/history_test.sh  history tests with a real Kafka and ClickHouse (Docker)
+scripts/capacity_inputs.sh  measures the inputs of lfcapacity
 third_party/       liquibook (submodule)
 ```
 
@@ -560,7 +563,11 @@ make isolation-test # Unix-socket slow-consumer isolation (engine + lfbench)
 
 `make bench` runs the engine TCP/Unix and gateway WebSocket probes locally (`DURATION=10s make bench`). Each `lfbench` report starts with its run conditions: transport, the engine's configured `-rate` (a label you supply; `unknown` if omitted), connection count, duration and warmup. Latency is engine `ts` to client receipt, so compare it only on one host or with synchronized clocks.
 
-To measure the Go heap that an idle WebSocket connection costs and estimate a connection budget, see [docs/idle-connection-heap.md](docs/idle-connection-heap.md).
+`lfbench -ws` also takes the market streams of the spot API, in JSON (`ws://127.0.0.1:8080/ws/btcusdt@trade`, `/stream?streams=...`) and in SBE (the same paths on `-sbe-addr`). For these, latency is the event time of a message to client receipt, and the report counts missing updates of the depth streams.
+
+`go run ./cmd/lfcapacity` calculates whether one gateway can serve 10,000 clients of the spot API. It is a calculation from short measurements, and nobody has run this many clients. [docs/capacity-10k.md](docs/capacity-10k.md) has the inputs, the limits, the settings of the operating system and the commands for a test with real clients.
+
+To measure the Go heap that an idle `/v1/ws` connection costs and estimate a connection budget, see [docs/idle-connection-heap.md](docs/idle-connection-heap.md).
 
 The design of the spot market data API (REST, WebSocket and SBE) is in [docs/spot-api-architecture.md](docs/spot-api-architecture.md). Only the paths and streams in [Spot market data API](#spot-market-data-api) exist so far.
 
