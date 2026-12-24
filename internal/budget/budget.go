@@ -24,11 +24,15 @@ func (b *Bytes) Reserve(n int) (release func(), ok bool) {
 	if b == nil {
 		return func() {}, true
 	}
-	if b.used.Add(int64(n)) > b.limit {
-		b.used.Add(-int64(n))
-		return nil, false
+	for {
+		used := b.used.Load()
+		if int64(n) > b.limit-used {
+			return nil, false
+		}
+		if b.used.CompareAndSwap(used, used+int64(n)) {
+			return func() { b.used.Add(-int64(n)) }, true
+		}
 	}
-	return func() { b.used.Add(-int64(n)) }, true
 }
 
 // Used returns the bytes that are taken now.
