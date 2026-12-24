@@ -15,6 +15,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/spot"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 // trade gives the state an engine with one symbol and an event after its
@@ -81,8 +82,8 @@ func TestSpotPaths(t *testing.T) {
 // down, only /readyz changes for a load balancer.
 func TestSpotStreams(t *testing.T) {
 	streams := &spot.Streams{Registry: fanout.New(fanout.DefaultOptions())}
-	state := market.NewState(streams, market.Config{Source: market.SourceAny})
-	streams.State = state
+	values, state := stats.New(streams, market.Config{Source: market.SourceAny}, nil)
+	streams.State, streams.Stats = state, values
 	trade(t, state)
 	srv := httptest.NewServer((&Server{Hub: hub.New(16), Fanout: streams.Registry, Market: state, Streams: streams}).Handler())
 	defer srv.Close()

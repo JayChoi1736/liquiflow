@@ -15,6 +15,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 // second is a full second of engine time.
@@ -31,7 +32,9 @@ type gateway struct {
 	url     string
 	seq     int
 	epoch   string
-	opening sync.WaitGroup // requests that the handler has not finished
+	ids     map[string]int   // trades that trade has made
+	prev    map[string]int64 // the newest trade of each symbol
+	opening sync.WaitGroup   // requests that the handler has not finished
 }
 
 func newGateway(t *testing.T, kafka bool, limits func(*fanout.Options)) *gateway {
@@ -41,10 +44,10 @@ func newGateway(t *testing.T, kafka bool, limits func(*fanout.Options)) *gateway
 		limits(&o)
 	}
 	s := &Streams{Registry: fanout.New(o), MaxMessages: 5}
-	s.State = market.NewState(s, market.Config{Source: market.SourceAny, Kafka: kafka})
+	s.Stats, s.State = stats.New(s, market.Config{Source: market.SourceAny, Kafka: kafka}, nil)
 	mux := http.NewServeMux()
 	s.Handle(mux)
-	g := &gateway{T: t, streams: s, epoch: "1"}
+	g := &gateway{T: t, streams: s, epoch: "1", prev: map[string]int64{}, ids: map[string]int{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.opening.Add(1)
 		defer g.opening.Done()
@@ -66,6 +69,9 @@ func (g *gateway) line(line string) {
 		g.Fatal(err)
 	}
 	ev.Epoch = g.epoch
+	if ev.Type == feed.TypeTrade {
+		ev.Prev, g.prev[ev.Sym] = g.prev[ev.Sym], ev.TradeID
+	}
 	g.streams.State.Apply(ev)
 }
 

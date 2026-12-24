@@ -246,6 +246,10 @@ func (s *Stats) view(sym *market.Symbol, f func(sy *symbol, source string) error
 // Time returns the feed time of the symbol, with which every window ends.
 func (v *View) Time() int64 { return v.sy.time }
 
+// Restored reports whether the restore of older trades has ended. A value that
+// fails with market.ErrTrades after that needs trades that will never arrive.
+func (v *View) Restored() bool { return v.sy.restored }
+
 // Ticker is the statistics of a window. T is its start. Without trades, Count
 // and all prices are 0.
 type Ticker struct {

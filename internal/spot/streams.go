@@ -15,6 +15,7 @@ import (
 
 	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 // The variants of a JSON stream are the sums of these.
@@ -29,7 +30,8 @@ const (
 )
 
 // kinds are the streams of each symbol: what follows the @ in their names, and
-// what happens to them when a client is slow.
+// what happens to them when a client is slow. init adds those of timed.go that
+// have several windows.
 var kinds = map[string]fanout.Mode{
 	"trade":         fanout.Ordered,
 	"aggTrade":      fanout.Ordered,
@@ -42,17 +44,22 @@ var kinds = map[string]fanout.Mode{
 	"depth10@100ms": fanout.Latest,
 	"depth20":       fanout.Latest,
 	"depth20@100ms": fanout.Latest,
+	"miniTicker":    fanout.Latest,
+	"ticker":        fanout.Latest,
+	"avgPrice":      fanout.Latest,
 }
 
 // partialDepths are the numbers of levels of the partial depth streams.
 var partialDepths = []int{5, 10, 20}
 
 // Streams serves the JSON streams at /ws and /stream. It is the
-// market.Listener of State, which it publishes to Registry. Set the exported
-// fields before the first event and the first request.
+// market.Listener of Stats, and publishes what it learns from State and Stats to
+// Registry. Set the exported fields before the first event and the first
+// request.
 type Streams struct {
 	Registry *fanout.Registry
 	State    *market.State
+	Stats    *stats.Stats
 	// MaxMessages is the number of messages that a client may send per
 	// second, 0 for no limit.
 	MaxMessages int
@@ -72,12 +79,18 @@ type symbolStreams struct {
 	agg     *stream
 	ticker  *stream
 	batches []*depthBatch
+	timedStreams
 }
 
 // stream is a stream with the beginning of its combined payloads.
 type stream struct {
 	*fanout.Stream
 	head string
+}
+
+func newStream(st *fanout.Stream) *stream {
+	head := appendString([]byte(`{"stream":`), st.Name())
+	return &stream{st, string(head) + `,"data":`}
 }
 
 // depthBatch collects the changes of the book in one window. The changes stay
@@ -96,12 +109,8 @@ func (s *Streams) of(sym *market.Symbol) *symbolStreams {
 	if y := s.symbols[sym]; y != nil {
 		return y
 	}
-	open := func(kind string) *stream {
-		st := s.stream(sym, kind)
-		head := appendString([]byte(`{"stream":`), st.Name())
-		return &stream{st, string(head) + `,"data":`}
-	}
-	y := &symbolStreams{sym: sym, quoted: appendString(nil, sym.Name), trade: open("trade"), agg: open("aggTrade"), ticker: open("bookTicker")}
+	open := func(kind string) *stream { return newStream(s.stream(sym, kind)) }
+	y := &symbolStreams{sym: sym, quoted: appendString(nil, sym.Name), trade: open("trade"), agg: open("aggTrade"), ticker: open("bookTicker"), timedStreams: newTimedStreams(open)}
 	for _, window := range []time.Duration{time.Second, 100 * time.Millisecond} {
 		suffix := ""
 		if window == 100*time.Millisecond {
@@ -124,12 +133,14 @@ func (s *Streams) stream(sym *market.Symbol, kind string) *fanout.Stream {
 	return s.Registry.Stream(strings.ToLower(sym.Name)+"@"+kind, kinds[kind])
 }
 
+func (s *Streams) array(name string) *fanout.Stream { return s.Registry.Stream(name, fanout.Ordered) }
+
 // publish sends one payload. encode appends it with the times in this unit.
-func (s *Streams) publish(st *stream, encode func(dst []byte, unit time.Duration) []byte) {
+func (s *Streams) publish(st *stream, encode payload) {
 	st.Publish(func(v fanout.Variant) *fanout.Frame { return s.frame(st, v, encode) })
 }
 
-func (s *Streams) frame(st *stream, v fanout.Variant, encode func(dst []byte, unit time.Duration) []byte) *fanout.Frame {
+func (s *Streams) frame(st *stream, v fanout.Variant, encode payload) *fanout.Frame {
 	s.buf = appendVariant(s.buf[:0], v, st.head, encode)
 	return fanout.NewFrame(false, s.buf)
 }
@@ -231,9 +242,6 @@ func merge(side, changes []market.Level, order int) []market.Level {
 	return side
 }
 
-// OnTime implements market.Listener.
-func (s *Streams) OnTime(*market.Symbol, int64) {}
-
 // OnRemoved implements market.Listener.
 func (s *Streams) OnRemoved(sym *market.Symbol) {
 	for kind := range kinds {
@@ -247,7 +255,7 @@ func (s *Streams) OnRestart() { s.Registry.CloseAll(statusRestart, restartReason
 
 // target is a stream that a client has asked for.
 type target struct {
-	sym    *market.Symbol
+	sym    *market.Symbol // nil for a stream of all symbols
 	stream *fanout.Stream
 }
 
@@ -260,6 +268,10 @@ func (s *Streams) find(names []string) ([]target, error) {
 	}
 	out := make([]target, 0, len(names))
 	for _, name := range names {
+		if slices.Contains(arrayNames, name) {
+			out = append(out, target{nil, s.array(name)})
+			continue
+		}
 		symbol, kind, _ := strings.Cut(name, "@")
 		sym := symbols[symbol]
 		if _, known := kinds[kind]; !known || sym == nil {
@@ -284,7 +296,7 @@ func (s *Streams) subscribe(c *fanout.Conn, v fanout.Variant, targets []target) 
 	ended := s.State.Err() != nil
 	symbols := s.State.Symbols()
 	for _, t := range targets {
-		ended = ended || !slices.Contains(symbols, t.sym)
+		ended = ended || t.sym != nil && !slices.Contains(symbols, t.sym)
 	}
 	if ended {
 		c.Close(statusRestart, restartReason)
@@ -298,7 +310,11 @@ func (s *Streams) Handle(mux *http.ServeMux) {
 	raw := func(w http.ResponseWriter, r *http.Request) { s.open(w, r, 0, r.PathValue("stream")) }
 	mux.HandleFunc("GET /ws", raw)
 	mux.HandleFunc("GET /ws/{stream...}", raw)
-	wrapped := func(w http.ResponseWriter, r *http.Request) { s.open(w, r, combined, r.URL.Query().Get("streams")) }
+	wrapped := func(w http.ResponseWriter, r *http.Request) {
+		// A plus sign in a query is a space, but the names of streams have plus
+		// signs and no spaces.
+		s.open(w, r, combined, strings.ReplaceAll(r.URL.Query().Get("streams"), " ", "+"))
+	}
 	mux.HandleFunc("GET /stream", wrapped)
 	mux.HandleFunc("GET /stream/{$}", wrapped)
 }

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed/feedtest"
 )
 
@@ -57,7 +56,6 @@ func TestGatewaysSendTheSame(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	// Every message is written at once and read before the next step. No message
 	// of a latest-value stream is then replaced.
-	atOnce := func(o *fanout.Options) { o.FlushInterval = 0 }
 	first, second := newGateway(t, true, atOnce), newGateway(t, true, atOnce)
 	first.streams.MaxMessages, second.streams.MaxMessages = 0, 0
 	e := feedtest.New(1, 1_798_074_011_526_000, "BTC-USD", "ETH-USD")
