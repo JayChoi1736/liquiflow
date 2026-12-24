@@ -43,9 +43,10 @@ type Marks struct {
 	MaxTime int64  `json:"max_ts,omitempty"`
 }
 
-// Raise counts everything in o as well.
+// Raise counts everything in o as well. The IDs of a newer run are higher, so
+// they tell which run is the newest.
 func (m *Marks) Raise(o Marks) {
-	if o.Run != "" {
+	if o.Run != "" && (o.MaxID > m.MaxID || m.Run == "") {
 		m.Run = o.Run
 	}
 	m.MaxID = max(m.MaxID, o.MaxID)

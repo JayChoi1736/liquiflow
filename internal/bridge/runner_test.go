@@ -43,6 +43,9 @@ type rig struct {
 	bridge  *Bridge // of the present bridge process
 	stop    func()  // ends it
 
+	// For the next bridge process.
+	checkpointEvery, idle time.Duration
+
 	mu     sync.Mutex
 	engine *process // nil while there is none
 	change func(kmsg.Request, kmsg.Response) error
@@ -102,7 +105,7 @@ func (b *syncBuffer) String() string {
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
-	r := &rig{t: t, conns: &conns{}, log: &syncBuffer{}, flush: "1"}
+	r := &rig{t: t, conns: &conns{}, log: &syncBuffer{}, flush: "1", checkpointEvery: 20 * time.Millisecond}
 	var err error
 	r.cluster, err = kfake.NewCluster(kfake.NumBrokers(1), kfake.ListenFn(func(network, addr string) (net.Listener, error) {
 		l, err := net.Listen(network, addr)
@@ -258,8 +261,8 @@ func (r *rig) startBridge() {
 	run := &Runner{
 		Bridge: b, Kafka: r.kafka, Topic: kafkalog.DefaultTopic, CheckpointTopic: kafkalog.DefaultCheckpointTopic,
 		Engine:             feed.Remote{Addr: "unix:" + r.socket},
-		CheckpointInterval: 20 * time.Millisecond,
-		settle:             20 * time.Millisecond, askEvery: 20 * time.Millisecond, retryRefused: 20 * time.Millisecond,
+		CheckpointInterval: r.checkpointEvery, idle: r.idle,
+		settle: 20 * time.Millisecond, askEvery: 20 * time.Millisecond, retryRefused: 20 * time.Millisecond,
 		ask: func(k kmsg.Requestor) kmsg.Requestor { return asker{k, r} },
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -776,12 +779,12 @@ func TestRunnerReadsTheLogAgainAfterALostConnection(t *testing.T) {
 	r.startBridge()
 	for i := range 3 {
 		r.waitMore(300)
-		reads := strings.Count(r.log.String(), "event log read")
+		reads := r.reads()
 		if reads != i+1 {
 			t.Fatalf("the log was read %d times after %d lost connections", reads, i)
 		}
 		r.conns.cut()
-		r.wait("the log is read again", func() bool { return strings.Count(r.log.String(), "event log read") > reads })
+		r.wait("the log is read again", func() bool { return r.reads() > reads })
 	}
 	r.waitMore(300)
 	r.stop()
@@ -938,7 +941,7 @@ func TestRunnerReadsRecordsThatAppearLate(t *testing.T) {
 			// The first question after the bridge has read the log.
 			var once sync.Once
 			r.answer(func(kmsg.Request, kmsg.Response) error {
-				if strings.Count(r.log.String(), "event log read") == 2 {
+				if r.reads() == 2 {
 					once.Do(func() { r.produce(kafkalog.DefaultTopic, kafkalog.NewRecord("", late)) })
 				}
 				return nil
@@ -988,7 +991,7 @@ func TestRunnerNoticesAnotherWriter(t *testing.T) {
 	r.waitMore(300)
 	r.produce(kafkalog.DefaultTopic, &kgo.Record{Value: []byte(`{"epoch":"0000000000000001","seq":1,"type":"heartbeat"}`)})
 	r.waitLog("another process writes to the log")
-	r.wait("the log is read again", func() bool { return strings.Count(r.log.String(), "event log read") == 2 })
+	r.wait("the log is read again", func() bool { return r.reads() == 2 })
 	r.waitMore(300)
 	r.stop()
 	if cp, _ := r.checkpoint(); cp.Source != source || cp.Offset != r.end()-1 {
@@ -1009,7 +1012,7 @@ func TestRunnerWritesNoCheckpointBeforeAHello(t *testing.T) {
 	cp.Events = nil
 	r.store(cp)
 	r.startBridge()
-	r.wait("the log is read again", func() bool { return strings.Count(r.log.String(), "event log read") == 2 })
+	r.wait("the log is read again", func() bool { return r.reads() == 2 })
 	time.Sleep(100 * time.Millisecond)
 	r.stop()
 	if got, _ := r.checkpoint(); got.Offset != cp.Offset {
@@ -1080,9 +1083,9 @@ func TestRunnerForgetsAFailedHello(t *testing.T) {
 	second.Now = first.Now + 1e9
 	r.startEngine(second)
 	r.waitMore(100)
-	reads := strings.Count(r.log.String(), "event log read")
+	reads := r.reads()
 	r.conns.cut()
-	r.wait("the log is read again", func() bool { return strings.Count(r.log.String(), "event log read") > reads })
+	r.wait("the log is read again", func() bool { return r.reads() > reads })
 	r.waitMore(300)
 	r.stop()
 	if strings.Contains(r.log.String(), "engine refused") {
@@ -1166,7 +1169,7 @@ func TestRunnerStoresALossBeforeItEnds(t *testing.T) {
 	r.mu.Unlock()
 	r.waitLog("the log loses its source")
 	r.stop()
-	if n := strings.Count(r.log.String(), "event log read"); n != 1 {
+	if n := r.reads(); n != 1 {
 		t.Fatalf("the log was read %d times before the loss was stored", n)
 	}
 	if cp, _ := r.checkpoint(); cp.Source != "" || cp.MaxID == 0 || cp.Run == "" {
@@ -1199,7 +1202,7 @@ func TestRunnerPassesTheEpochOfALateHello(t *testing.T) {
 	late.LogSource, late.LogPlace = source, cp.Place
 	var once sync.Once
 	r.answer(func(kmsg.Request, kmsg.Response) error {
-		if strings.Count(r.log.String(), "event log read") == 2 {
+		if r.reads() == 2 {
 			once.Do(func() { r.produce(kafkalog.DefaultTopic, kafkalog.NewRecord("", late)) })
 		}
 		return nil
@@ -1284,4 +1287,111 @@ func TestRecordingShowsAnOutage(t *testing.T) {
 	r.wait("it records again", r.bridge.Recording)
 	r.startEngine(nil)
 	r.wait("it shows that the engine is gone", func() bool { return !r.bridge.Recording() })
+}
+
+func (r *rig) reads() int { return strings.Count(r.log.String(), "event log read") }
+
+// slowConn makes a client slow that sends many requests.
+type slowConn struct{ net.Conn }
+
+func (c slowConn) Write(p []byte) (int, error) {
+	time.Sleep(5 * time.Millisecond)
+	return c.Conn.Write(p)
+}
+
+// Reading the whole log takes longer than an unused connection may stay open.
+// Without an engine nothing is written for longer than that, either.
+func TestRunnerFinishesALongRebuild(t *testing.T) {
+	r := newRig(t)
+	r.startEngine(newEngine(1, idBase))
+	r.startBridge()
+	r.waitMore(800)
+	r.stop()
+	r.startEngine(nil)
+	r.recreate(kafkalog.DefaultCheckpointTopic)
+	fast := r.kafka
+	r.idle = 100 * time.Millisecond
+	r.kafka = append([]kgo.Opt{kgo.FetchMaxBytes(1), kgo.FetchMaxPartitionBytes(1),
+		kgo.Dialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			return slowConn{c}, err
+		})}, fast...)
+	started := time.Now()
+	r.startBridge()
+	r.wait("the log is read", func() bool { return r.reads() == 2 })
+	if took := time.Since(started); took < 4*r.idle {
+		t.Fatalf("the log was read in %v; the test needs more records", took)
+	}
+	time.Sleep(4 * r.idle)
+	if n := strings.Count(r.log.String(), "kafka session ended"); n != 0 {
+		t.Fatalf("%d sessions ended", n)
+	}
+	r.kafka = fast
+	r.stop()
+	if got := r.check(); got.source != source {
+		t.Fatalf("log: %+v", got)
+	}
+}
+
+// The events topic was created again while the bridge ran, and no checkpoint
+// has followed yet. The old one must not hide records of the new log.
+func TestRunnerReplacesACheckpointOfAnotherLog(t *testing.T) {
+	r := newRig(t)
+	e := r.startEngine(newEngine(1, idBase))
+	r.startBridge()
+	r.waitMore(300)
+	r.stop() // with a checkpoint
+	r.checkpointEvery = time.Hour
+	r.startBridge()
+	r.waitMore(100)
+	r.stopEngine()
+	old := r.end()
+	r.recreate(kafkalog.DefaultTopic)
+	r.wait("the source has ended", func() bool { return r.bridge.logSource() == "" && r.reads() > 2 })
+	r.wait("the checkpoint is from the new log", func() bool { cp, _ := r.checkpoint(); return cp.Offset < r.end() })
+
+	next := newEngine(2, e.LastID()+1_000)
+	next.Now, next.Unused = e.Now+1e9, false
+	r.startEngine(next)
+	r.wait("the new log is longer than the old one", func() bool { return r.end() > old+50 })
+	reads := r.reads()
+	r.conns.cut()
+	r.wait("the log is read again", func() bool { return r.reads() > reads })
+	r.waitMore(300)
+	if strings.Contains(r.log.String(), "engine refused") {
+		t.Fatal("an engine was refused")
+	}
+}
+
+// The hello of run 2 fails. That of run 3 is in the log, but the bridge loses
+// the connection before it has accepted it.
+func TestRunnerKnowsTheNewestRunAfterAFailedHello(t *testing.T) {
+	r := newRig(t)
+	first := r.startEngine(newEngine(1, idBase))
+	r.startBridge()
+	r.waitMore(300)
+	r.stopEngine()
+	r.failWrites(kafkalog.DefaultTopic)
+	second := newEngine(2, first.LastID()+1_000)
+	second.Now = first.Now + 1e9
+	_, failed := r.bridge.Stats()
+	r.startEngine(second)
+	r.wait("its hello fails", func() bool { _, now := r.bridge.Stats(); return now > failed })
+	r.startEngine(nil)
+	r.wait("the log is read again", func() bool { return r.reads() == 2 })
+	r.produce(kafkalog.DefaultTopic, &kgo.Record{Value: []byte(`{"epoch":"0000000000000001","seq":1,"type":"heartbeat"}`)})
+	var once sync.Once
+	r.cluster.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+		once.Do(r.conns.cut)
+		return nil, nil, false
+	})
+	third := newEngine(3, max(second.LastID(), second.IDBase)+1_000)
+	third.Now = second.Now + 1e9
+	r.startEngine(third)
+	r.waitLog("became visible late")
+	r.waitMore(300)
+	r.stop()
+	if cp, _ := r.checkpoint(); cp.Run != third.Run || cp.Source != source {
+		t.Fatalf("checkpoint %+v, want run %s", cp, third.Run)
+	}
 }

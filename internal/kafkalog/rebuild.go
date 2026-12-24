@@ -13,20 +13,21 @@ import (
 // Rebuild returns the state after the last record of the log, from the latest
 // checkpoint and the records after it. If the log has a source, lost says why
 // these records do not prove that nothing of the source is missing; it is ""
-// if they do. acked is the offset after the last record that Kafka has ever
-// acknowledged to this program.
-func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *State, lost string, err error) {
+// if they do. stale says that the latest checkpoint is not from this log, so it
+// must be replaced before new records reach its offset. acked is the offset
+// after the last record that Kafka has ever acknowledged to this program.
+func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *State, lost string, stale bool, err error) {
 	// The checkpoint first: what it covers is then below the end.
 	cp, found, err := LatestCheckpoint(ctx, opts, c.CheckpointTopic, c.Topic)
 	if err != nil {
-		return nil, "", fmt.Errorf("read the latest checkpoint: %w", err)
+		return nil, "", false, fmt.Errorf("read the latest checkpoint: %w", err)
 	}
 	start, end, _, err := c.Bounds(ctx)
 	switch {
 	case errors.Is(err, ErrPlace):
 		lost = err.Error()
 	case err != nil:
-		return nil, "", err
+		return nil, "", false, err
 	case end < acked:
 		lost = fmt.Sprintf("the log ends at %d, but Kafka has acknowledged records up to %d", end, acked)
 	}
@@ -39,16 +40,17 @@ func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *Sta
 		lost = fmt.Sprintf("there is no checkpoint and the log begins at %d", start)
 	case cp.Offset < end && start <= cp.Offset+1:
 		if s, err = RestoreState(cp); err != nil {
-			return nil, "", fmt.Errorf("checkpoint at offset %d: %w", cp.Offset, err)
+			return nil, "", false, fmt.Errorf("checkpoint at offset %d: %w", cp.Offset, err)
 		}
 		from = cp.Offset + 1
 	default:
+		stale = true
 		lost = fmt.Sprintf("the checkpoint is at %d, but the log has the offsets %d to %d", cp.Offset, start, end-1)
 		s.marks, s.newestEpoch = cp.Marks, cp.Epoch
 	}
 	unread, err := readTo(ctx, opts, c.Topic, from, end, s, !found)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	if lost == "" {
 		lost = unread
@@ -62,7 +64,7 @@ func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *Sta
 	if source == "" && cp.Source == "" && (found || !s.sourced) {
 		lost = ""
 	}
-	return s, lost, nil
+	return s, lost, stale, nil
 }
 
 // ReadTo applies the records from the next offset of s up to end.

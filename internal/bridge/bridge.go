@@ -60,7 +60,7 @@ type Bridge struct {
 	onFailure   func()
 	next        int64          // offset that the next record must get, 0 if any
 	acked       int64          // offset after the highest one acknowledged
-	unsure      kafkalog.Marks // of failed records since the last accepted hello; Kafka may have stored them
+	unsure      kafkalog.Marks // of failed records, which Kafka may have stored
 	lost        string         // how Kafka has lost acknowledged records, "" if it has not
 }
 
@@ -186,7 +186,11 @@ func (b *Bridge) settleLocked(ev feed.Event, r *kgo.Record, err error) error {
 		if n := b.failed.Add(1); n == 1 || n%1000 == 0 {
 			slog.Error("kafka produce failed", "err", err, "failed_total", n)
 		}
-		b.unsure.Raise(kafkalog.MarksOf(ev))
+		marks := kafkalog.MarksOf(ev)
+		if ev.Type != feed.TypeHello { // it follows the hello of the newest run
+			marks.Run = b.state.Marks().Run
+		}
+		b.unsure.Raise(marks)
 		return err
 	}
 	b.produced.Add(1)
@@ -268,7 +272,6 @@ func (b *Bridge) begin(ev feed.Event, source string, place feed.Place, read func
 		return refusedError{err}
 	}
 	b.prev = b.state.NewestTrades()
-	b.unsure = kafkalog.Marks{} // the accepted hello is not lower
 	return nil
 }
 
