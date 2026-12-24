@@ -73,6 +73,10 @@ type ConnOptions struct {
 	// Session is what the caller wants to know about the connection later, for
 	// example in the notice of Drain. Conn.Session returns it.
 	Session any
+	// Refuse answers a request that Accept does not upgrade. The headers for
+	// the status, such as Retry-After, are already set. nil answers in plain
+	// text.
+	Refuse func(w http.ResponseWriter, status int, reason string)
 }
 
 // Registry holds the streams and the connections of a gateway.
@@ -136,11 +140,24 @@ func (r *Registry) Stream(name string, mode Mode) *Stream {
 // Accept upgrades a request and starts the connection. If it returns an error,
 // it has already answered the request.
 func (r *Registry) Accept(w http.ResponseWriter, req *http.Request, o ConnOptions) (*Conn, error) {
-	if refused := r.admit(ClientIP(req, r.opts.TrustedProxies)); refused != nil {
+	refused := r.admit(ClientIP(req, r.opts.TrustedProxies))
+	if refused == nil {
+		if refused = checkHandshake(req); refused != nil {
+			r.release()
+		}
+	}
+	if refused != nil {
 		if refused.retryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(refused.retrySeconds()))
 		}
-		http.Error(w, refused.reason, refused.status)
+		if refused.status == http.StatusUpgradeRequired {
+			w.Header().Set("Sec-WebSocket-Version", "13")
+		}
+		if o.Refuse != nil {
+			o.Refuse(w, refused.status, refused.reason)
+		} else {
+			http.Error(w, refused.reason, refused.status)
+		}
 		return nil, refused
 	}
 	sock, rw, _, err := r.upgrader.Upgrade(req, w)

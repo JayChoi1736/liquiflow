@@ -58,7 +58,7 @@ func main() {
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 		source        = flag.String("source", "", "serve the spot API for this source only: the one that liquiflow-engine --id-file-create has printed, or \"any\" for local trials (empty turns the spot API off)")
 		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")
-		restWeight    = flag.Int("rest-weight-limit", spot.DefaultWeightLimit, "request weight that a client IP may use per minute in the spot API; 0 for no limit")
+		restWeight    = flag.Int("rest-weight-limit", spot.DefaultWeightLimit, "request weight that a client IP may use per minute in the REST and WebSocket API of the spot API together; 0 for no limit")
 		proxies       = flag.String("trusted-proxies", "", "comma-separated networks of the load balancers whose X-Forwarded-For header is believed, e.g. 10.0.0.0/8")
 		limits        wsConfig
 	)
@@ -158,7 +158,7 @@ func main() {
 		values, state := stats.New(srv.Streams, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
 		srv.Streams.State, srv.Streams.Stats = state, values
 		srv.Market, srv.Stats = state, values
-		srv.Spot = spot.New(state, values, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted, Memory: limits.RequestMemory})
+		srv.Spot = spot.New(state, values, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted, Memory: limits.RequestMemory, Registry: srv.Fanout})
 		go state.Watch(ctx)
 		go values.Run(ctx)
 		if src != nil {

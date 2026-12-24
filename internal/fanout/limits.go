@@ -5,8 +5,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/gobwas/ws"
 )
 
 // attemptSpan is the time over which Options.ConnectLimit counts.
@@ -65,6 +68,26 @@ func (r *refusal) Error() string { return r.reason }
 
 // retrySeconds is the value of the Retry-After header, which has no fractions.
 func (r *refusal) retrySeconds() int { return int(math.Ceil(r.retryAfter.Seconds())) }
+
+// checkHandshake refuses what the upgrader would refuse. The upgrader answers
+// in plain text, and only after it has taken the socket from net/http.
+func checkHandshake(req *http.Request) *refusal {
+	h := req.Header
+	version := h.Get("Sec-WebSocket-Version")
+	upgrade := slices.ContainsFunc(strings.Split(h.Get("Connection"), ","), func(option string) bool {
+		return strings.EqualFold(strings.TrimSpace(option), "upgrade")
+	})
+	switch {
+	case !req.ProtoAtLeast(1, 1):
+		return &refusal{http.StatusHTTPVersionNotSupported, 0, ws.ErrHandshakeBadProtocol.Error()}
+	case req.Method != http.MethodGet || req.Host == "" || !upgrade || !strings.EqualFold(h.Get("Upgrade"), "websocket") ||
+		len(h.Get("Sec-WebSocket-Key")) != 24 || version == "":
+		return &refusal{http.StatusBadRequest, 0, "the request is not a WebSocket handshake"}
+	case version != "13":
+		return &refusal{http.StatusUpgradeRequired, 0, ws.ErrHandshakeUpgradeRequired.Error()}
+	}
+	return nil
+}
 
 // ClientIP returns the address that the limits for each client count. It
 // believes X-Forwarded-For only if the request comes from a trusted proxy. An

@@ -79,6 +79,56 @@ func TestSpotPaths(t *testing.T) {
 	}
 }
 
+// The WebSocket API has one path, which nothing else answers or redirects. It
+// needs a registry for its connections.
+func TestSpotWebSocketAPI(t *testing.T) {
+	values, state := stats.New(nil, market.Config{Source: market.SourceAny}, nil)
+	trade(t, state)
+	registry := fanout.New(fanout.DefaultOptions())
+	with := httptest.NewServer((&Server{Hub: hub.New(16), Market: state, Fanout: registry, Spot: spot.New(state, values, spot.Options{Registry: registry})}).Handler())
+	defer with.Close()
+	without := httptest.NewServer((&Server{Hub: hub.New(16), Market: state, Spot: spot.New(state, values, spot.Options{})}).Handler())
+	defer without.Close()
+
+	conn, _, err := websocket.Dial(t.Context(), with.URL+"/ws-api/v3", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	if err := conn.Write(t.Context(), websocket.MessageText, []byte(`{"id":1,"method":"ping"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, msg, err := conn.Read(t.Context()); string(msg) != `{"id":1,"status":200,"result":{},"rateLimits":[]}` {
+		t.Errorf("got %s, %v", msg, err)
+	}
+
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, tt := range []struct {
+		method, url string
+		status      int
+		body        string
+	}{
+		{"GET", with.URL + "/ws-api/v3", 400, `{"code":-1020,`},
+		{"POST", with.URL + "/ws-api/v3", 400, `{"code":-1020,`},
+		{"GET", with.URL + "/ws-api/v3/", 404, "404 page not found"},
+		{"GET", without.URL + "/ws-api/v3", 404, "404 page not found"},
+	} {
+		req, err := http.NewRequest(tt.method, tt.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil || res.StatusCode != tt.status || !strings.HasPrefix(string(body), tt.body) {
+			t.Errorf("%s %s: %d %.100s, %v", tt.method, tt.url, res.StatusCode, body, err)
+		}
+	}
+}
+
 // The gateway serves the streams of the spot API next to /v1. While it shuts
 // down, only /readyz changes for a load balancer.
 func TestSpotStreams(t *testing.T) {

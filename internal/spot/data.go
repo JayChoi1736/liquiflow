@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/sbe"
 )
 
 func (a *API) depth(p *params) (int, answer) {
@@ -20,7 +21,7 @@ func (a *API) depth(p *params) (int, answer) {
 	case limit <= 5000:
 		weight = 250
 	}
-	return weight, a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return weight, a.one(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
 		u, bids, asks, err := a.market.Depth(sym, limit)
 		return depth{sym, u, bids, asks}, err
 	})
@@ -42,6 +43,14 @@ func (r depth) AppendJSON(dst []byte, _ bool) []byte {
 	return append(dst, '}')
 }
 
+func (r depth) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	return f.encode(dst, sbe.DepthResponse{
+		LastUpdateID: r.lastUpdateID, Exponents: sbeExponents,
+		Bids: f.levels(r.sym, r.bids), Asks: f.levels(r.sym, r.asks),
+	})
+}
+
 // appendLevels appends each level as [price, quantity].
 func appendLevels(dst []byte, sym *market.Symbol, levels []market.Level) []byte {
 	dst = append(dst, '[')
@@ -60,7 +69,7 @@ func appendLevels(dst []byte, sym *market.Symbol, levels []market.Level) []byte 
 
 func (a *API) trades(p *params) (int, answer) {
 	sel, limit := p.symbol(), p.limit(500, 1000)
-	return 25, a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return 25, a.one(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
 		page, err := a.market.Trades(sym, market.Range{Limit: limit, FromID: -1, Start: -1, End: -1})
 		if err == nil && page.Older != 0 {
 			err = market.ErrTrades // a shorter list would deny trades that exist
@@ -97,6 +106,18 @@ func (r trades) AppendJSON(dst []byte, microseconds bool) []byte {
 	return append(dst, ']')
 }
 
+func (r trades) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	return f.encode(dst, sbe.TradesResponse{Exponents: sbeExponents, Trades: convert(&f, r.items, r.trade)})
+}
+
+func (r trades) trade(t market.Trade, f *fixed) sbe.Trade {
+	return sbe.Trade{
+		ID: t.ID, Price: f.price(r.sym, t.Px), Qty: f.qty(r.sym, t.Qty), QuoteQty: f.notional(r.sym, t.Px, t.Qty),
+		Time: sbeTime(t.Time), IsBuyerMaker: t.BuyerMaker,
+	}
+}
+
 // tickerWeight is the weight of the tickers for the last and the best prices.
 func tickerWeight(sel selection) int {
 	if sel.single {
@@ -107,7 +128,7 @@ func tickerWeight(sel selection) int {
 
 func (a *API) tickerPrice(p *params) (int, answer) {
 	sel := p.symbols()
-	return tickerWeight(sel), a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return tickerWeight(sel), each(a, sel, priceTickers, func(_ context.Context, sym *market.Symbol) (priceTicker, error) {
 		last, _, err := a.market.LastTrade(sym) // a price of 0 says that there was no trade
 		return priceTicker{sym, last.Px}, err
 	})
@@ -126,9 +147,24 @@ func (r priceTicker) AppendJSON(dst []byte, _ bool) []byte {
 	return append(dst, `"}`...)
 }
 
+func (r priceTicker) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	return f.encode(dst, sbe.PriceTickerSymbolResponse(r.sbe(&f)))
+}
+
+func (r priceTicker) sbe(f *fixed) sbe.PriceTicker {
+	return sbe.PriceTicker{
+		PriceExponent: sbeExponents.PriceExponent, Price: when(r.px != 0, f.price(r.sym, r.px)), Symbol: r.sym.Name,
+	}
+}
+
+func priceTickers(f *fixed, items []priceTicker) sbe.Message {
+	return sbe.PriceTickerResponse{Tickers: convert(f, items, priceTicker.sbe)}
+}
+
 func (a *API) tickerBook(p *params) (int, answer) {
 	sel := p.symbols()
-	return tickerWeight(sel), a.each(sel, func(_ context.Context, sym *market.Symbol) (Result, error) {
+	return tickerWeight(sel), each(a, sel, bookTickers, func(_ context.Context, sym *market.Symbol) (bookTicker, error) {
 		_, best, err := a.market.BBO(sym)
 		return bookTicker{sym, best}, err
 	})
@@ -151,4 +187,22 @@ func (r bookTicker) AppendJSON(dst []byte, _ bool) []byte {
 	dst = append(dst, `","askQty":"`...)
 	dst = market.AppendDecimal(dst, r.best.Ask.Qty, r.sym.QtyDec)
 	return append(dst, `"}`...)
+}
+
+func (r bookTicker) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	return f.encode(dst, sbe.BookTickerSymbolResponse(r.sbe(&f)))
+}
+
+func (r bookTicker) sbe(f *fixed) sbe.BookTicker {
+	bid, ask := r.best.Bid, r.best.Ask
+	return sbe.BookTicker{
+		Exponents: sbeExponents, Symbol: r.sym.Name,
+		BidPrice: when(bid.Qty != 0, f.price(r.sym, bid.Px)), BidQty: f.qty(r.sym, bid.Qty),
+		AskPrice: when(ask.Qty != 0, f.price(r.sym, ask.Px)), AskQty: f.qty(r.sym, ask.Qty),
+	}
+}
+
+func bookTickers(f *fixed, items []bookTicker) sbe.Message {
+	return sbe.BookTickerResponse{Tickers: convert(f, items, bookTicker.sbe)}
 }

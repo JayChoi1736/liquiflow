@@ -1,7 +1,6 @@
 package spot
 
 import (
-	"errors"
 	"log/slog"
 	"math"
 	"strings"
@@ -31,11 +30,6 @@ const (
 	sbePartialDepth  = 20
 )
 
-// sbeExponents make each mantissa the digits of the number in the JSON streams.
-var sbeExponents = sbe.Exponents{PriceExponent: -market.Decimals, QtyExponent: -market.Decimals}
-
-var errTooLarge = errors.New("a price or quantity needs more than 64 bits")
-
 // sbeStreams has the SBE streams of one symbol. The slices are reused for each
 // message.
 type sbeStreams struct {
@@ -49,9 +43,8 @@ type sbeStreams struct {
 }
 
 func (s *Streams) sbeOf(sym *market.Symbol) *sbeStreams {
-	mantissa := func(dec int) int64 { return int64(math.Pow10(market.Decimals - dec)) }
 	return &sbeStreams{
-		sym: sym, pxMantissa: mantissa(sym.PxDec), qtyMantissa: mantissa(sym.QtyDec),
+		sym: sym, pxMantissa: unit(sym.PxDec), qtyMantissa: unit(sym.QtyDec),
 		trade: s.sbeStream(sym, "trade"), best: s.sbeStream(sym, "bestBidAsk"),
 		diff: s.sbeStream(sym, "depth"), partial: s.sbeStream(sym, "depth20"),
 	}
@@ -162,5 +155,3 @@ func (y *sbeStreams) level(l market.Level) sbe.Level {
 	y.tooLarge = y.tooLarge || l.Px > math.MaxInt64/y.pxMantissa || l.Qty > math.MaxInt64/y.qtyMantissa
 	return sbe.Level{Price: l.Px * y.pxMantissa, Qty: l.Qty * y.qtyMantissa}
 }
-
-func sbeTime(ts int64) sbe.Micros { return sbe.Micros(ts / int64(time.Microsecond)) }
