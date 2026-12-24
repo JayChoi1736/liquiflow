@@ -169,8 +169,8 @@ func (r *Registry) Accept(w http.ResponseWriter, req *http.Request, o ConnOption
 		return nil, err
 	}
 	if s, ok := sock.(*net.TCPConn); ok {
-		_ = s.SetWriteBuffer(sendBuffer)
-		_ = s.SetReadBuffer(recvBuffer)
+		_ = s.SetWriteBuffer(SendBuffer)
+		_ = s.SetReadBuffer(ReceiveBuffer)
 	}
 	// A client may send its first message without waiting for the answer. The
 	// buffers of net/http have it then, and the connection must not keep them.

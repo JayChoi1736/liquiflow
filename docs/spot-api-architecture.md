@@ -623,16 +623,16 @@ The mode of each stream follows from its content. A message that contains the co
 
 **Why.**
 
-- *Batching.* A complete write of one 170-byte frame took 6.2 µs and a write of eleven took 8.7 µs. The number of writes decides the cost, not the number of messages. At the reference load, 20 ms cuts 110.6 messages per second to 42.8 writes and adds 7.6 ms on average.
-- *One walk.* Queueing one shared frame for 10,000 in-memory receivers took 0.54 ms on one goroutine. Subscribing to the same stream waits about that long, plus the time to encode.
+- *Batching.* A complete write of one 170-byte frame took 5.5 µs and a write of eleven took 7.0 µs. The number of writes decides the cost, not the number of messages. At the reference load, 20 ms cuts 110.5 messages per second to 44.1 writes and adds 10.4 ms on average.
+- *One walk.* Queueing one shared frame for 10,000 in-memory receivers took 0.26 ms on one goroutine, and 2.3 ms if it has to wake all of their writers. Subscribing to the same stream waits about that long, plus the time to encode.
 - *Encoding inside `Publish`.* The registry calls the encoder under the stream lock. A client that subscribes with a new variant therefore cannot fall between the check "does anybody want this variant" and the delivery.
-- *A slow client stays cheap.* Payload bytes are shared. A full queue holds 1,024 entries of 16 bytes. The entries alone would not limit the bytes, because one slow client can hold old frames that everybody else has sent. The age limit does: no frame is held longer than 5 seconds, which is about 5 MB for all streams together ([section 8](#memory)).
+- *A slow client stays cheap.* Payload bytes are shared. A full queue holds 1,024 entries of 16 bytes. The entries alone would not limit the bytes, because one slow client can hold old frames that everybody else has sent. The age limit does: no frame is held longer than 5 seconds, which is about 4 MB for all streams together ([section 8](#memory)).
 
 **Library.** `github.com/gobwas/ws` v1.4.0 (MIT, with `httphead` and `pool`, also MIT) does the handshake and parses frame headers. liquiflow writes its own prepared frames to the `net.Conn`.
 
 **Rejected.**
 
-- *One system call per message.* It needs about twice the CPU ([section 8](#8-capacity-model)).
+- *One system call per message.* It needs more than twice the CPU ([section 8](#flush-interval)).
 - *One global 20 ms tick for all connections.* All 10,000 writes would start together, and a message in a quiet market would wait for no reason.
 - *`coder/websocket` for the new endpoints.* It writes a header and flushes for each message and accepts no prepared frame.
 - *`gorilla/websocket` with `PreparedMessage`.* It shares the frame but still makes one write per message.
@@ -821,95 +821,41 @@ A client that does not read may see a broken connection instead of the code. It 
 
 ## 8. Capacity model
 
-**Decision.** One gateway for 10,000 clients is sized at 12 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. The calculation gives 3.72 GiB with every memory budget full, and 136 ms from an event to the socket of a healthy connection. The targets are 4 GiB and a p99 of 250 ms. The host must also allow this much TCP memory ([Memory](#memory)). A core means one core of the measured machine.
+**Decision.** One gateway for 10,000 clients is sized at 12 cores, 4 GiB of memory and a 10 Gbit/s network interface, with a flush interval of 20 ms. The targets are 4 GiB and a p99 of 250 ms. The calculation gives 3.72 GiB with every memory budget full, at most 181 ms from an event to the socket of a healthy connection, and 9.7 cores in the busiest second. The host must also allow this much TCP memory ([Memory](#memory)). A core means one core of the measured machine.
 
-**What the result is.** It is an estimate with conditions, not a measurement and not a bound for every client. Nobody has run 10,000 clients.
+**What the result is.** It is an estimate with conditions, not a measurement and not a bound for every client. Nobody has run 10,000 clients. [capacity-10k.md](capacity-10k.md) has the inputs with their sources, the formulas, the sensitivity to other loads, what the calculation does not prove, and the commands for a test with real clients. `go run ./cmd/lfcapacity` calculates the numbers.
 
 | | Included | Not included |
 |---|---|---|
 | Delay | from the moment the gateway has read the event, or the event that ends a depth batch, until the kernel has accepted the frame for the client's socket | engine, bridge and Kafka before that; the network and the client after that |
 | Connections | healthy ones, whose socket accepts each write at once | connections with a full send buffer, see [below](#connections-that-are-not-healthy) |
-| Memory | the Go process and the kernel's socket memory, with every budget below full at the same time | Kafka, ClickHouse, TLS in the gateway, REST connections, clients of `/v1` (each costs a queue of 8,192 slots) |
+| Memory | the Go process and the kernel's socket memory, with every budget below full at the same time | Kafka, ClickHouse, TLS in the gateway, REST connections, clients of `/ws-api/v3` and of `/v1` (each `/v1` client costs a queue of 8,192 slots) |
 
 **Reference load.** C = 10,000 clients on one gateway. Each subscribes to `btcusdt@aggTrade`, `btcusdt@bookTicker` and `btcusdt@depth@100ms`. The engine runs at 500 actions per second over three symbols.
 
 ### Event counts
 
-The counts come from `liquiflow-engine --rate 0 --max-actions 100000 --seed 1`, scaled to 500 actions per second (99,894 counted actions, 199.8 seconds). Sizes are those of our own JSON with 8 decimals and 16-digit IDs.
+The counts come from a replay of 100,000 engine actions (`--seed 1`) at 500 actions per second. Sizes are those of our own messages with 8 decimals and 16-digit IDs.
 
 | BTC-USD | Per second | Payload, average bytes |
 |---|---|---|
-| Best bid or ask changes (`@bookTicker`) | 58.8 | 112 |
-| Trades (`@trade`) | 63.9 | 141 |
-| Aggregate trades (`@aggTrade`) | 41.8 | 186 |
-| `level` events | 166.3 | 151 |
-| `@depth@100ms` | 10.0 | 429 (p99 585) |
-| **Reference client** | **110.6** | **168.5, or 18,630 bytes per second** |
+| Best bid or ask changes (`@bookTicker`) | 58.7 | 112 |
+| Trades (`@trade`) | 63.8 | 141 |
+| Aggregate trades (`@aggTrade`) | 41.7 | 186 |
+| `@depth@100ms` | 10.0 | 430 |
+| SBE `@trade` | 63.8 | 65 |
+| SBE `@bestBidAsk` | 58.7 | 66 |
+| SBE `@depth` | 86.8 | 80 |
+| **Reference client** | **110.5** | **168.6, or 18,634 bytes per second** |
 
-Seeds 2, 3 and 7 gave 107 to 109 messages per second. A run of 5,000,000 actions gave 108.8, and its busiest second had 173.
+With the first version of this model, seeds 2, 3 and 7 gave 107 to 109 messages per second. A run of 5,000,000 actions gave 108.8, and its busiest second had 173.
 
-### Unit costs
-
-The benchmarks of `internal/fanout` measure these values with real connections, except for t_push, which has receivers without a socket.
-
-```sh
-go test ./internal/fanout -run '^$' -bench Publish -benchtime 3000x -count 12
-go test ./internal/fanout -run '^$' -bench Deliver -benchtime 100x -count 12
-go test ./internal/fanout -run '^$' -bench Idle -benchtime 2x -count 5
-```
-
-They ran twice, each time in one process, on an Apple M1 Max with Go 1.26.0, while other work kept the machine at a load average between 28 and 113. The times are the fastest of all 24 runs, and the memory values are the higher of two medians. For t_write, each run reports the fastest of its 100 rounds. Only rounds in which every connection waited for its flush interval count, because a write without this wait costs less.
-
-The times depend on the other work on the machine. The median run gave 9.34 µs for t_write and 110 ns for t_push, and the slowest run gave 11.0 µs for t_write. The safety factor below allows 22.7 µs. If you apply the same factor to the medians, the delay is 158 ms and the CPU use is 12.0 cores. The delay target then still holds, but the 12 cores have no reserve. A message needs 5 memory allocations for each variant, for all receivers together.
-
-| Symbol | Meaning | Value |
-|---|---|---|
-| t_push | queue one shared frame for one of 10,000 receivers | 54 ns |
-| t_write | CPU time of one complete write of 3 frames of 170 bytes on loopback: queue the frames, wake the writer, wait for the flush interval, `writev` | 7.58 µs |
-| h | heap of an idle connection after a write of 64 frames, with 3 streams and with 1,024 streams | 6,719 and 51,055 bytes |
-| s | stack of an idle connection (2 goroutines) | 7,356 bytes |
-
-### Formulas
-
-- m is the number of messages per client and second, and p is their payload in bytes per second.
-- g is the number of moments per second at which at least one message becomes ready. It is 67.6 here.
-- f is the flush interval, N the number of cores, and S = 3 the safety factor for times.
-- N' = 0.75 · N. Go's garbage collector uses 25% of the cores while it marks, and the delay is calculated as if it always did.
-
-| Quantity | Formula |
-|---|---|
-| Writes per client and second | W = 1 / (f + e^(-g·f) / g) |
-| Messages per second | C · m |
-| Bandwidth | C · (p + m · header + W · 66), with 2 or 4 header bytes per frame and 66 bytes of Ethernet, IP and TCP headers per write |
-| CPU cores | S · C · W · t_write |
-| Time of one round (one message to all clients) | T = C · t_push + C · t_write / N' |
-| Fan-out delay of a healthy connection | D = A + max(f, S · T) + 2 · S · T + R |
-| Live Go memory | L = B + C · (heap + stack + queue) |
-| Kernel memory | K = C · (send buffer + receive buffer + socket structures) |
-| Process memory | `GOMEMLIMIT` + K + 64 MiB for the program itself, as long as L stays below `GOMEMLIMIT` |
-
-A is a budget of 5 ms to apply an event, encode it and walk the subscriber lists. R is a budget of 50 ms for timers, the scheduler and pauses of the garbage collector. Both are [not measured](#not-measured-yet).
-
-Each connection has at most one entry in the run queue. A message waits until its connection may write again and then for one round. The second round is a reserve, because Go does not promise to run goroutines in the order in which they became ready. If a round takes longer than f, each connection writes once per round with more frames per write, so the queue of the scheduler does not grow.
-
-### Delay
-
-| Part | Calculation | Result |
-|---|---|---|
-| Apply, encode and walk the lists (A) | budget | 5 ms |
-| Wait for the flush interval or the round | max(20, 3 × 8.97) | 26.9 ms |
-| Two rounds | 2 × 3 × 8.97 | 53.8 ms |
-| Timers, scheduler and collector pauses (R) | budget | 50 ms |
-| **Fan-out delay of a healthy connection** | | **136 ms**, target 250 ms |
-
-One round takes T = 0.54 ms + 10,000 × 7.58 µs / 9 = 8.97 ms. The 114 ms that are left can absorb a larger R, or unit costs of 7.2 times the measured values instead of 3.
-
-#### Connections that are not healthy
+### Connections that are not healthy
 
 A write waits only when the socket's send buffer is full. The buffer holds between 1.3 seconds (busiest second, combined payload, 1,300 bytes of kernel overhead per write) and 6.9 seconds (average, raw payload, no overhead) of the reference streams. This range is an estimate. A connection is therefore healthy as long as the client has acknowledged everything that was sent more than about 1.3 seconds ago. A client that reads more slowly than the streams run is not healthy, even if it acknowledges all the time.
 
 - A write that waits 500 ms is possible on a connection that is not healthy, and the gateway does not close it yet. Its messages reach the socket up to 5 seconds late, and the client later still. After 5 seconds the age limit of [section 3](#3-fan-out) closes the connection.
-- The value of 136 ms is therefore no p99 over all deliveries. The p99 over all deliveries stays within 250 ms only while fewer than 1% of them go to connections that are not healthy. For the reference load this means fewer than 100 of the 10,000 clients.
+- The value of 181 ms is therefore no p99 over all deliveries. The p99 over all deliveries stays within 250 ms only while fewer than 1% of them go to connections that are not healthy. For the reference load this means fewer than 100 of the 10,000 clients.
 - `/metrics` counts the connections whose current write waits and shows the delay as a histogram, so that an operator can check this condition.
 
 ### Memory
@@ -918,78 +864,42 @@ The code enforces the limit in each line, except where "budget" or "test" is wri
 
 | Part | What limits it | Amount |
 |---|---|---|
-| Shared frames that a slow client still holds | A frame leaves every queue within 5 seconds. All streams of all three symbols in all variants are about 1 MB per second, so 5 MB. Merges of three books with 50,000 levels each add 41 MB. The klines, tickers, average prices and partial depths in JSON are 0.45 MB of the 1 MB. `BenchmarkFrame` shows their sizes in the longest form: 404 bytes for a kline, 478 for `@ticker`, 226 for `@miniTicker`, 365 for `@ticker_1h` and 1,367 for `@depth20`. The other sizes are assumed. | budget 64 MiB |
+| Shared frames that a slow client still holds | A frame leaves every queue within 5 seconds. All streams of all three symbols in all variants are 0.8 MB per second, so 4 MB. Merges of three books with 50,000 levels each add 41 MB, which is an estimate. | budget 64 MiB |
 | Client messages above 512 bytes, and replies for one client | `-request-memory`, one counter for REST and WebSocket. The largest reply is about 480 KB. | 256 MiB |
 | Kafka client | fetch size | budget 64 MiB |
-| Bars, books, recent trades, `/v1` journal | fixed sizes | budget 72 MiB |
-| **B, common part** | | **456 MiB** |
-| Heap per connection with subscriptions and limits, and one write of 64 entries | `TestIdleConnectionHeap` fails above 64 KiB, also with 1,024 streams. The design budget is 16 KiB, for a few streams. | test 64 KiB |
-| Stacks per connection | 7.4 KB measured when idle | budget 16 KiB |
+| Bars, books, recent trades, `/v1` journal | fixed sizes. Measured 55 MiB with a history of 32 days, and up to 16 MiB for the journal | budget 80 MiB |
+| **B, common part** | | **464 MiB** |
+| Heap per connection with subscriptions and limits, and one write of 64 entries | `TestIdleConnectionHeap` fails above 64 KiB, also with 1,024 streams. A client of the reference load needs 3.1 KB. | test 64 KiB |
+| Stacks per connection | 9.0 KB measured after work | budget 16 KiB |
 | Queue per connection | 1,024 entries of 16 bytes | 16 KiB |
-| **L, live Go memory** | 456 MiB + 10,000 × 96 KiB | **1.36 GiB** |
-| Go process | `GOMEMLIMIT=2304MiB`, 1.65 times L | 2.25 GiB |
+| **L, live Go memory** | 464 MiB + 10,000 × 96 KiB | **1.37 GiB** |
+| Go process | `GOMEMLIMIT=2304MiB`, 1.64 times L | 2.25 GiB |
 | Program outside the Go runtime | assumed | budget 64 MiB |
 | Send buffers, all full | `SO_SNDBUF` 64 KiB, which Linux doubles | 1.22 GiB |
 | Receive buffers, all full | `SO_RCVBUF` 8 KiB, which Linux doubles | 0.15 GiB |
 | Socket structures | assumed 4 KiB per connection | budget 0.04 GiB |
 | **Process and kernel** | | **3.72 GiB**, target 4 GiB |
 
-- `GOMEMLIMIT` is a soft limit of the Go runtime. The gateway sets it at start, unless the environment does. It holds because the live memory is far below it. The collector has 65% of headroom in the worst case. With the design budget of 16 KiB per connection the live memory is 0.90 GiB, and the collector starts at twice that, as `GOGC=100` says.
+- `GOMEMLIMIT` is a soft limit of the Go runtime. The gateway sets it at start with `-source`, unless the environment does. It holds because the live memory is far below it. The collector has 64% of headroom in the worst case. While all clients are healthy, the Go runtime needs about 0.36 GiB.
 - The queue limit counts entries, not bytes. The bytes are limited by the age limit for shared frames and by `-request-memory` for frames with one receiver.
-- At `-ws-max-connections` (11,000) the sum is 3.87 GiB and the headroom 55%. With 12,000 it would pass 4 GiB.
+- At `-ws-max-connections` (11,000) the sum is 3.87 GiB and the headroom 54%. With 12,000 it would pass 4 GiB.
 - Linux limits the memory of all TCP sockets together to about 9% of the machine's memory by default (`net.ipv4.tcp_mem`). The 1.4 GiB above, and the 1.55 GiB at 11,000 connections, need a machine with more than 16 GiB or a higher value of this setting.
-- The present design needs 2 × 10,000 × 220,240 bytes = 4.1 GiB for idle connections alone.
+- `/v1` needs 2 × 10,000 × 220,240 bytes = 4.1 GiB for idle connections alone.
 
-### CPU and bandwidth
+### Flush interval
 
-The replay of the recorded messages gave W = 42.8. The formula gives 42.0.
+The time of a write hardly depends on the number of frames in it: 5.5 µs for one and 7.0 µs for eleven. The number of writes therefore decides the CPU use. The cores are those of the writes in an average second, with a safety factor of 3.
 
-| Quantity | Calculation | Result |
-|---|---|---|
-| Messages | 10,000 × 110.6 | 1.11 million per second |
-| Bandwidth, raw | 10,000 × (18,630 + 325 + 2,825) | 218 MB/s, 1.74 Gbit/s |
-| Bandwidth, combined | 10,000 × (22,870 + 442 + 2,825) | 261 MB/s, 2.09 Gbit/s |
-| CPU | 3 × 10,000 × 42.8 × 7.58 µs | 9.7 of 12 cores |
-| CPU, busiest second (W ≤ 50) | 3 × 10,000 × 50 × 7.58 µs | 11.4 of 12 cores |
-| CPU while the collector marks | 9.7 + 3 | 12.7, more than the 12 cores |
-
-While the collector marks, the cores are saturated. A round then takes 26.9 ms, which is longer than the flush interval, and each write carries more frames. The delay above already assumes this. The CPU numbers leave out the feed, encoding, statistics, readers and pings, which do not grow with the number of messages times the number of clients.
-
-The choice of the flush interval follows from the same numbers.
-
-| Flush interval | Writes per client and second | Average added delay | Cores with S = 3 |
+| Flush interval | Writes per client and second | Average added delay | Cores |
 |---|---|---|---|
-| none, one write per message (6.16 µs for a single frame) | 110.6 | 0 ms | 20.4 |
-| 0 ms, only what is ready together | 67.6 | 0 ms | 15.4 |
-| 10 ms | 58.4 | 2.3 ms | 13.3 |
-| **20 ms** | **42.8** | **7.6 ms** | **9.7** |
-| 50 ms | 19.9 | 23.6 ms | 4.5 |
+| none, one write per message | 110.5 | 0 ms | 18.4 |
+| 10 ms | 66.1 | 4.9 ms | 11.5 |
+| **20 ms** | **44.1** | **10.4 ms** | **8.1** |
+| 50 ms | 20.0 | 28.2 ms | 3.9 |
 
-The first two rows are a little too high, because these writes would not need a timer.
+**Rejected.** A load test was ruled out for now, because this machine cannot carry it. With 8 cores the delay would be 245 ms, but the busiest second would need 9.7 cores. A flush interval of 50 ms halves the CPU again but adds 18 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system. A shorter age limit, such as 250 ms, would bound the delay of every delivered message, but it would disconnect clients on a mobile network for each short pause.
 
-### Sensitivity
-
-- *Event rate.* W cannot pass 1/f = 50, so five times the events cost about one sixth more writes. Bandwidth grows in proportion, to 7.8 Gbit/s raw and 9.6 Gbit/s combined. The network is the first limit.
-- *Unit costs.* With 3.7 times the measured values the 12 cores are full and D is 154 ms. D reaches 250 ms at 7.2 times. Each write then carries more frames. Connections are not lost.
-- *Several hot symbols.* Clients that split over symbols cause shorter rounds. Clients that subscribe to three symbols triple p.
-
-### Not measured yet
-
-| Input | Used here | Measured by |
-|---|---|---|
-| Write cost on Linux with a real network interface | loopback on macOS × 3 | a later test on separate machines |
-| Time to apply and encode (A), about 700 encodings per second and variant, 3,500 if all variants are in use. Only the encoding of SBE events is [measured](#sbe-streams). `BenchmarkFrame` in `internal/spot` encodes the messages of `streams-1` and `streams-2`. It has not been used for a measurement of time. | budget 5 ms | `capacity` |
-| Timers, scheduler and collector pauses (R) | budget 50 ms | `capacity` for one process, a later test under load |
-| Stack of a busy connection | budget 16 KiB | `capacity` |
-| Even use of all cores, order of goroutines, t_push and t_write on Linux | N' cores in full, one round in reserve, measured values × 3 | a later test on separate machines |
-| CPU for feed, encoding, statistics, readers and pings | left out of the CPU numbers | `capacity` |
-| Kernel memory of a socket, and how it counts small segments | 4 KiB, 1.3 to 6.9 seconds | a later test on separate machines |
-| Share of clients that are not healthy | condition, below 1% | operation |
-| Handshake cost during a reconnect storm | not included | `capacity` |
-
-`cmd/lfcapacity` will replace those assumptions that a single process can measure with values from the finished code.
-
-**Rejected.** A load test was ruled out for now, because this machine cannot carry it. With 8 cores the delay would be 174 ms, but the average load would already need 9.7 cores. A flush interval of 50 ms halves the CPU again but adds 16 ms to each message on average, and the target does not need it. Sizing by average cost without a safety factor would hide that the unit costs come from another operating system. A shorter age limit, such as 250 ms, would bound the delay of every delivered message, but it would disconnect clients on a mobile network for each short pause.
+**Limit of this design.** One goroutine queues each message for every client. In the reference load it is busy for 50% of the busiest second, and more cores do not help it. Clients that have every JSON stream of a symbol, or five times the events, miss the target of 250 ms ([sensitivity](capacity-10k.md#sensitivity)). Such a load needs more gateways, or a change that divides the subscribers of a stream among several goroutines.
 
 ## Packages
 

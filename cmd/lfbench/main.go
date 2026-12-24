@@ -5,13 +5,18 @@
 //	lfbench -engine 127.0.0.1:9100 -engine-token-file engine.token -rate 2000 -d 10s
 //	lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -d 10s
 //	lfbench -ws ws://127.0.0.1:8080/v1/ws -rate 2000 -subscribers 10
+//	lfbench -ws ws://127.0.0.1:8080/ws/btcusdt@aggTrade/btcusdt@depth@100ms -subscribers 10
+//	lfbench -ws ws://127.0.0.1:8090/ws/btcusdt@trade -subscribers 10
 //
 // -rate only labels the report with the engine's configured order rate;
 // lfbench cannot observe it. Omit it when unknown.
 //
 // Latency is receive time minus the event's engine `ts`, so it is only
 // meaningful when both run on the same host (or with synchronized clocks).
-// Snapshot events are excluded from latency.
+// Snapshot events are excluded from latency. On the market streams (/ws and
+// /stream, JSON or SBE), latency is receive time minus the event time of the
+// message, and a check of the update IDs of the depth streams finds lost
+// messages.
 package main
 
 import (
@@ -48,6 +53,7 @@ type runContext struct {
 	rate             int // -1 = not given
 	connections      int
 	duration, warmup time.Duration
+	scope            string
 }
 
 func newRunContext(engine, ws string, rate int, duration, warmup time.Duration) (runContext, error) {
@@ -60,14 +66,17 @@ func newRunContext(engine, ws string, rate int, duration, warmup time.Duration) 
 	if duration <= 0 || warmup < 0 {
 		return runContext{}, fmt.Errorf("-d must be positive and -warmup nonnegative")
 	}
-	transport := "gateway WebSocket"
+	transport, scope := "gateway WebSocket", "client receive after warmup; throughput includes snapshots; latency engine ts to client receive excludes snapshots"
+	if isSpot(ws) {
+		transport, scope = "market streams of the gateway", "client receive after warmup; latency event time to client receive, for messages with an event time"
+	}
 	if engine != "" {
 		transport = "engine TCP"
 		if strings.HasPrefix(engine, "unix:") {
 			transport = "engine Unix socket"
 		}
 	}
-	return runContext{transport: transport, rate: rate, connections: 1, duration: duration, warmup: warmup}, nil
+	return runContext{transport: transport, rate: rate, connections: 1, duration: duration, warmup: warmup, scope: scope}, nil
 }
 
 func (c runContext) report(w io.Writer, measured time.Duration) {
@@ -78,8 +87,8 @@ func (c runContext) report(w io.Writer, measured time.Duration) {
 	case -1:
 		rate = "unknown (-rate not given)"
 	}
-	fmt.Fprintf(w, "transport     %s\nrate          %s\nconnections   %d\nduration      %s requested; %s measured\nwarmup        %s\nscope         client receive after warmup; throughput includes snapshots; latency engine ts to client receive excludes snapshots\n",
-		c.transport, rate, c.connections, c.duration, measured, c.warmup)
+	fmt.Fprintf(w, "transport     %s\nrate          %s\nconnections   %d\nduration      %s requested; %s measured\nwarmup        %s\nscope         %s\n",
+		c.transport, rate, c.connections, c.duration, measured, c.warmup, c.scope)
 }
 
 func (s *stats) add(line []byte, now int64) {
@@ -172,7 +181,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	engine := fs.String("engine", "", "engine address (host:port or unix:/path)")
 	tokenFile := fs.String("engine-token-file", "", "file with the token for a TCP -engine (the engine's --auth-token-file format)")
-	wsURL := fs.String("ws", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws")
+	wsURL := fs.String("ws", "", "gateway WebSocket URL: /v1/ws, or market streams such as ws://127.0.0.1:8080/ws/btcusdt@trade")
 	dur := fs.Duration("d", 10*time.Second, "measurement duration")
 	warmup := fs.Duration("warmup", time.Second, "time to discard before measuring")
 	rate := fs.Int("rate", -1, "engine's configured order rate, recorded in the report (0 = unthrottled; omit if unknown)")
@@ -217,6 +226,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	rc.connections = *subscribers
+	if isSpot(*wsURL) {
+		result, err := runSpot(context.Background(), *wsURL, *subscribers, *warmup, *dur)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		rc.report(stdout, *dur)
+		result.report(stdout, *subscribers, *dur)
+		if len(result.closed) > 0 {
+			fmt.Fprintln(stderr, "the gateway closed clients before the measurement ended")
+			return 1
+		}
+		return 0
+	}
 	if *wsURL != "" {
 		results, err := runSubscribers(context.Background(), *wsURL, *subscribers, *warmup, *dur)
 		if err != nil {

@@ -26,6 +26,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/JayChoi1736/liquiflow/internal/budget"
 	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/history"
@@ -152,6 +153,7 @@ func main() {
 	// has proven it.
 	publish, disconnected := h.Publish, h.Reset
 	if *source != "" {
+		budget.LimitGo()
 		srv.Streams = &spot.Streams{Registry: srv.Fanout, MaxMessages: limits.maxMessages}
 		values, state := stats.New(srv.Streams, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
 		srv.Streams.State, srv.Streams.Stats = state, values

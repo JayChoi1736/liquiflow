@@ -470,7 +470,7 @@ func TestAPIMemory(t *testing.T) {
 }
 
 // spotMessage returns a message of schema 3:5 in hexadecimal digits.
-func spotMessage(t *testing.T, template, blockLength uint16, fields ...any) string {
+func spotMessage(t testing.TB, template, blockLength uint16, fields ...any) string {
 	t.Helper()
 	var b bytes.Buffer
 	for _, v := range append([]any{blockLength, template, uint16(3), uint16(5)}, fields...) {
@@ -508,7 +508,7 @@ func (c *client) askSBE(msg string, status uint16, id string, limits [][5]int64,
 		return part
 	}
 	u16 := func() uint16 { return binary.LittleEndian.Uint16(take(2)) }
-	if head := fmt.Sprintf("%x", take(8)); head != spotMessage(c.T, 50, 3) {
+	if head := fmt.Sprintf("%x", take(8)); head != spotMessage(c, 50, 3) {
 		c.Fatalf("%.100s: header %s", msg, head)
 	}
 	if deprecated := take(1)[0]; deprecated != 0 {
