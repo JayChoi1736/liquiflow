@@ -248,10 +248,10 @@ func (r *Registry) StopAccepting() {
 	}
 }
 
-// Drain refuses new connections, sends each open one its notice, unless that
-// is nil, and closes them with 1001 at even intervals over the window. It
-// returns when all are closed. When ctx ends, it closes the rest at once and
-// returns.
+// Drain refuses new connections, sends each open one the frame that notice
+// returns for it, and closes them with 1001 at even intervals over the window.
+// It returns when all are closed. When ctx ends, it closes the rest at once and
+// returns. notice can be nil, or return nil for a connection that gets none.
 func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration) {
 	r.StopAccepting()
 	r.mu.Lock()
@@ -262,9 +262,11 @@ func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window 
 	r.mu.Unlock()
 	defer r.CloseAll(ws.StatusGoingAway, shutdownReason)
 
-	for _, c := range conns {
-		if f := notice(c); f != nil {
-			c.enqueue(&Frame{data: f.data, at: now()})
+	if notice != nil {
+		for _, c := range conns {
+			if f := notice(c); f != nil {
+				c.enqueue(&Frame{data: f.data, at: now()})
+			}
 		}
 	}
 	start := now()
