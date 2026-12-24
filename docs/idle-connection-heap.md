@@ -42,6 +42,7 @@ The first baseline was 347,720 B. Later cases in the same run start higher, up t
 
 - **Both sizes should agree.** The cost per connection is then constant, and you can multiply it. If they differ by more than a few percent, do not extrapolate.
 - **Use the `compression=on` figure unless you control every client.** The gateway accepts `permessage-deflate` from any client that offers it, and Chrome does. From the first message of 128 bytes or more, such a connection keeps its own compressor. That is about 1.2 MB with Go 1.26 and 0.8 MB with Go 1.27, which has a new `compress/flate`. The results above are for Go 1.26.0. Measure again with the version that builds your gateway.
+- **`TestIdleHeapMeasurement` is judged with the Go version in `go.mod`.** `make test` selects that version. A direct `go test` with Go 1.27 fails by design, because compression must add at least 1 MiB per connection.
 - **The queue is most of the uncompressed cost.** Each `-queue` slot takes 24 bytes per connection, used or not. If you deploy with another `-queue`, set `gatewayQueue` in `cmd/lfbench/idle_heap_test.go` to that value and run the benchmark again.
 
 ## Estimate a connection budget

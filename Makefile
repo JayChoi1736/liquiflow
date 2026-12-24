@@ -9,6 +9,8 @@ ENGINE_TOKEN ?= .liquiflow-dev/engine.token
 # TCP needs the token on both sides; a unix: address takes none.
 ENGINE_AUTH  := $(if $(filter unix:%,$(ENGINE_ADDR)),,--auth-token-file $(ENGINE_TOKEN))
 GATEWAY_AUTH := $(if $(filter unix:%,$(ENGINE_ADDR)),,-engine-token-file $(ENGINE_TOKEN))
+# Every target uses the Go version of go.mod, whichever go is first in PATH.
+export GOTOOLCHAIN := go$(shell sed -n 's/^go //p' go.mod)
 
 .PHONY: all submodules engine gateway run run-engine run-gateway test bench isolation-test clean
 
