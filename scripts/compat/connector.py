@@ -188,8 +188,9 @@ async def streams(s):
         missing = broken or ["no message within 10 s"]
         report("python", "Stream", name.replace(SYMBOL.lower(), "<symbol>"), found.get(name, missing))
     same = sorted(listed or []) == sorted(names)
-    report("python", "Connection", "/stream?streams=", broken)
-    report("python", "Connection", "SUBSCRIBE", [] if same else ["the list lacks a stream"])
+    report("python", "Connection", "/stream?streams=",
+           limit="it cannot name streams in the address, it sends SUBSCRIBE after it has connected")
+    report("python", "Connection", "SUBSCRIBE", broken + ([] if same else ["the list lacks a stream"]))
     report("python", "Connection", "LIST_SUBSCRIPTIONS", [] if same else [listed])
 
     await s.unsubscribe(names[1:])

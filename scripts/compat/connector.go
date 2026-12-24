@@ -64,6 +64,7 @@ func main() {
 	must(c.WebsocketStreams.Connect(nil))
 	streams(c)
 	must(c.WebsocketStreams.CloseWebSocketStreamConnection())
+	fromAddress(client(address, ""))
 	microseconds(client(address, common.MICROSECOND))
 	if _, err := net.LookupHost("example.com"); err == nil {
 		report("Other", "no other host is reachable", "the name was looked up")
@@ -466,10 +467,38 @@ func streams(c *spot.BinanceSpotClient) {
 			report(kind, name)
 		}
 	}
-	compare([]string{"/stream?streams=", "SUBSCRIBE", "LIST_SUBSCRIPTIONS"}, slices.Clone(e.names)...)
+	compare([]string{"SUBSCRIBE", "LIST_SUBSCRIPTIONS"}, slices.Clone(e.names)...)
 	time.Sleep(time.Second)
 	aggTrade.Unsubscribe()
 	compare([]string{"UNSUBSCRIBE"}, slices.Clone(e.names[1:])...)
+}
+
+// fromAddress gets two streams that only the address of the connection names. On
+// sends nothing, it only tells the connector which function to call.
+func fromAddress(c *spot.BinanceSpotClient) {
+	want := map[string]string{"btcusdt@trade": "BTCUSDT", "ethusdt@bookTicker": "ETHUSDT"}
+	must(c.WebsocketStreams.Connect(slices.Sorted(maps.Keys(want))))
+	var problems []string
+	for stream, symbol := range want {
+		got := make(chan any, 1)
+		must(c.WebsocketStreams.On(stream, func(message map[string]any) {
+			data, _ := message["data"].(map[string]any)
+			select {
+			case got <- data["s"]:
+			default:
+			}
+		}))
+		select {
+		case s := <-got:
+			if s != symbol {
+				problems = append(problems, fmt.Sprintf("%s: the symbol is %v", stream, s))
+			}
+		case <-time.After(10 * time.Second):
+			problems = append(problems, stream+": no message within 10 s")
+		}
+	}
+	must(c.WebsocketStreams.CloseWebSocketStreamConnection())
+	report("Connection", "/stream?streams=", problems...)
 }
 
 func microseconds(c *spot.BinanceSpotClient) {

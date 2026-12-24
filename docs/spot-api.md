@@ -110,6 +110,7 @@ The connectors have these limits of their own, seen with version 1.21.0 for Go a
 - **A planned stop of a gateway.** The gateway sends `serverShutdown` and then closes the connection with code 1001. Neither connector opens a new connection for its streams, and the Go connector does not for the WebSocket API either. A program must notice the closed connection and connect again.
 - **`exchangeInfo` in the WebSocket API.** The types of both connectors lack the `id`, `status` and `result` around the answer. The content is in the additional properties, under `result`.
 - **`ping` in the WebSocket API.** The type of the Go connector expects a list as `result`, but the documentation has an object. The answer arrives in `Raw` instead of `Typed`.
+- **Streams in the address.** The Python connector cannot use `/stream?streams=`. It connects to `/stream` and then sends `SUBSCRIBE`. The events are the same. In Go, pass the names of the streams to `WebsocketStreams.Connect`.
 - **`time_unit` of the Python REST client** must be the text `"MICROSECOND"`. The WebSocket clients take `TimeUnit.MICROSECOND`.
 - **SBE, `/ws`, `SET_PROPERTY` and `GET_PROPERTY`** do not exist in the connectors. Use a plain client, such as [`examples/sbe-decoder`](../examples/sbe-decoder/main.go).
 
@@ -262,7 +263,7 @@ An excluded REST path gets HTTP 404 with code -1020, and an excluded method of t
 scripts/compat_check.sh
 ```
 
-The script starts the engine, the bridge, Kafka, ClickHouse and two gateways in Docker, under a project name and on ports of its own. It calls every function that the [design](spot-api-architecture.md#endpoints-and-streams) marks as supported. The callers are the official connectors for Go and Python, and a plain client where a connector has a limit. The script prints one line for each function with `pass`, `fail` or `limit`. A function that nobody has called counts as failed. An answer passes if the connector accepts it, and if it has every field that the connector knows and no other one.
+The script starts the engine, the bridge, Kafka, ClickHouse and two gateways in Docker, under a project name and on ports of its own. It calls every function that the [design](spot-api-architecture.md#endpoints-and-streams) marks as supported. The callers are the official connectors for Go and Python, and a plain client where a connector has a limit. The script prints one line for each function with `pass`, `fail` or `limit`. With `limit`, the connector cannot make the call or present the reply, and the plain client must have passed. A function that nobody has called counts as failed. An answer passes if the connector accepts it, and if it has every field that the connector knows and no other one.
 
 The script also stops the first gateway while [`examples/local-book`](../examples/local-book/main.go) follows it. The example must continue on the second gateway, and each of its books must equal that of the engine. At the end, `scripts/sbe_conformance.sh` compares recorded frames with the official schema.
 

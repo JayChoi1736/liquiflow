@@ -3,9 +3,9 @@
 usage: report.py DESIGN RESULTS...
 
 DESIGN is docs/spot-api-architecture.md. Each row that is "supported" there must
-have been called: by both connectors, or by the plain client if neither has the
-function or if a connector cannot present the reply. RESULTS are the outputs of
-the clients.
+have been called: by both connectors, or by the plain client if a connector does
+not have the function or cannot present the reply. RESULTS are the outputs of the
+clients.
 """
 
 import re
@@ -82,7 +82,7 @@ def main(design_path, *result_paths):
             errors.append(f"{kind} {name}: nobody has called it")
 
     if limits:
-        print("\nlimit: the connector gets the reply but cannot present it, so the plain client checked it", *limits, sep="\n  ")
+        print("\nlimit: the connector cannot make the call or present the reply, so the plain client checked it", *limits, sep="\n  ")
     if errors:
         print("\nFAIL", *errors, sep="\n  ")
         raise SystemExit(1)

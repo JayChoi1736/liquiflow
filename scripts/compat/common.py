@@ -28,7 +28,7 @@ def stay_local():
 def report(client, kind, name, problems=(), limit=""):
     """Prints one result for scripts/compat/report.py.
 
-    limit says why the connector cannot present a reply that it has received.
+    limit says why the connector cannot make the call or present its reply.
     """
     problems = [" ".join(str(p).split()) for p in problems]
     more = f"; and {len(problems) - 3} more" if len(problems) > 3 else ""

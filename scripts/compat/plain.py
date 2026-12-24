@@ -3,9 +3,10 @@
 usage: plain.py calls HOST:PORT SBE_HOST:PORT SCHEMAS
        plain.py shutdown HOST:PORT SBE_HOST:PORT SCHEMAS
 
-Neither connector has SBE, /ws and the properties of a connection. SCHEMAS is a
-directory with the official schema files. They decode every binary message, with
-the decoder of scripts/sbe_check.py.
+Neither connector has SBE, /ws and the properties of a connection, and the Python
+connector cannot name streams in the address. SCHEMAS is a directory with the
+official schema files. They decode every binary message, with the decoder of
+scripts/sbe_check.py.
 
 "shutdown" opens connections of each kind and waits until the gateway is stopped.
 """
@@ -101,6 +102,16 @@ async def raw_streams(http, address):
     async with http.ws_connect(f"ws://{address}/ws/btcusdt@trade") as ws:
         event = await ws.receive_json(timeout=10)
         report("plain", "Connection", "/ws/<stream>", [] if event.get("e") == "trade" else [event])
+    want, got = {"btcusdt@trade": "BTCUSDT", "ethusdt@bookTicker": "ETHUSDT"}, {}
+    async with http.ws_connect(f"ws://{address}/stream?streams={'/'.join(want)}") as ws:  # and sends nothing
+        try:
+            async with asyncio.timeout(10):
+                while got.keys() != want.keys():
+                    event = await ws.receive_json()
+                    got.setdefault(event.get("stream"), event.get("data", {}).get("s"))
+        except TimeoutError:
+            pass
+        report("plain", "Connection", "/stream?streams=", [] if got == want else [f"the symbols by stream are {got}"])
     async with http.ws_connect(f"ws://{address}/ws", headers={"X-MBX-APIKEY": "ignored"}) as ws:
         reply = await ask(ws, {"method": "SET_PROPERTY", "params": ["combined", True], "id": 1})
         await ws.send_json({"method": "SUBSCRIBE", "params": ["btcusdt@trade"], "id": 2})
@@ -122,7 +133,7 @@ async def sbe_streams(http, address, schema):
     async with http.ws_connect(f"ws://{address}/stream?streams={names}") as ws:
         try:
             async with asyncio.timeout(10):
-                while len(found) < len(SBE_STREAMS):
+                while not SBE_STREAMS.keys() <= found.keys():
                     data = await ws.receive_bytes()
                     found.setdefault(schema.message(data)["message"], [])
         except (Mismatch, TimeoutError) as e:
