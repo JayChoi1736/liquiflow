@@ -463,7 +463,7 @@ func (s *State) replaceBook(sy *symbol, b book, trade, agg, ts int64) {
 		return
 	}
 	s.listener.OnUpdate(&Update{
-		Sym: sy.desc, LastID: b.u, Time: ts,
+		Sym: sy.desc, FirstID: old.u + 1, LastID: b.u, Time: ts,
 		Bids: changes(old.bids, b.bids, compareBids), Asks: changes(old.asks, b.asks, compareAsks),
 		BBO: newBest(old.best(), b.best()),
 	})
@@ -486,6 +486,7 @@ func (s *State) applyLevel(sy *symbol, ev feed.Event) {
 		if err != nil || sy.waits || ev.UpdateID != sy.book.u+1 {
 			s.hole() // a book event that is missing leaves no gap in seq
 		} else {
+			up.FirstID = ev.UpdateID
 			up.Bids, up.Asks = levels(l.Bids), levels(l.Asks)
 			sy.mu.Lock()
 			before := sy.book.best()
@@ -514,7 +515,7 @@ func (s *State) endAction(sy *symbol, up Update) {
 		up.Trades = append(up.Trades, t.Trade)
 		up.AggTrades = t.addTo(up.AggTrades)
 	}
-	if sy.desc != nil && len(up.Trades)+len(up.Bids)+len(up.Asks) > 0 {
+	if sy.desc != nil && (up.FirstID != 0 || len(up.Trades) > 0) {
 		up.Sym, up.LastID = sy.desc, sy.book.u
 		s.listener.OnUpdate(&up)
 	}

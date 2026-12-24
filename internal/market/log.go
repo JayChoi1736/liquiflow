@@ -20,10 +20,9 @@ import (
 )
 
 const (
-	askEvery    = time.Second           // questions about the end of the log, without a request
-	askAgain    = 50 * time.Millisecond // while the end is not proven
-	askGap      = 5 * time.Millisecond  // between any two questions
-	syncTimeout = time.Second
+	askEvery = time.Second           // questions about the end of the log, without a request
+	askAgain = 50 * time.Millisecond // while the end is not proven
+	askGap   = 5 * time.Millisecond  // between any two questions
 	// checkpointTimeout is for one try to read the latest checkpoint.
 	checkpointTimeout = 10 * time.Second
 	// maxHeld is how many records wait in memory for the check of a new
@@ -38,6 +37,7 @@ var (
 	errLost       = errors.New("Kafka has lost records that this gateway has read")
 	errConnection = errors.New("connection to Kafka lost")
 	errBehind     = errors.New("this gateway has missed records")
+	errCheckpoint = errors.New("the latest checkpoint does not fit the log")
 )
 
 // Log reads the event log for a State and proves that the State has read it to
@@ -53,7 +53,9 @@ type Log struct {
 	opts  []kgo.Opt
 	check kafkalog.Check
 
-	ask func(kmsg.Requestor) kmsg.Requestor // tests change the answers
+	// Tests change the answers and wait longer.
+	ask      func(kmsg.Requestor) kmsg.Requestor
+	patience time.Duration // of a request
 
 	mu       sync.Mutex
 	requests []chan error // wait for a question that has not been sent yet
@@ -83,7 +85,7 @@ type question struct {
 func NewLog(s *State, opts []kgo.Opt, topic, checkpoints string) *Log {
 	l := &Log{
 		state: s, opts: opts, check: kafkalog.Check{Topic: topic, CheckpointTopic: checkpoints},
-		ask:  func(k kmsg.Requestor) kmsg.Requestor { return k },
+		ask: func(k kmsg.Requestor) kmsg.Requestor { return k }, patience: time.Second,
 		wake: make(chan struct{}, 1),
 	}
 	s.log = l
@@ -110,6 +112,9 @@ func (l *Log) Run(ctx context.Context) error {
 		default:
 			l.refuse(err)
 			pause = askAgain
+			if errors.Is(err, errCheckpoint) {
+				pause = askEvery // only the bridge can help, with another one
+			}
 			if why := err.Error(); why != reported {
 				slog.Warn("the spot API waits for the event log", "err", err)
 				reported = why
@@ -126,7 +131,7 @@ func (l *Log) Run(ctx context.Context) error {
 // sync waits until a question that is sent after this call has been answered
 // and every record below its answer is applied.
 func (l *Log) sync(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, syncTimeout)
+	ctx, cancel := context.WithTimeout(ctx, l.patience)
 	defer cancel()
 	done := make(chan error, 1)
 	l.mu.Lock()
@@ -232,7 +237,9 @@ type epochStart struct {
 func (l *Log) session(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	conns := &connections{changed: make(chan struct{}, 1)}
-	cl, err := kgo.NewClient(append(slices.Clone(l.opts), kgo.WithHooks(conns), kgo.ConsumeResetOffset(kgo.NoResetOffset()))...)
+	cl, err := kgo.NewClient(append(slices.Clone(l.opts), kgo.WithHooks(conns), kgo.ConsumeResetOffset(kgo.NoResetOffset()),
+		kgo.DisableClientMetrics(), // Close would first try to send them over a lost connection
+	)...)
 	if err != nil {
 		cancel()
 		return err
@@ -384,7 +391,7 @@ func (l *Log) beginAnew(ctx context.Context) (from int64, err error) {
 	// another topic. The bridge replaces a checkpoint that does not fit.
 	usable := cp.Place == place || l.state.cfg.Source == SourceAny && cp.Place.Topic == place.Topic
 	if !usable || cp.Offset >= end || cp.Offset+1 < start {
-		return 0, fmt.Errorf("the latest checkpoint is at %d of %+v, but the log has %d to %d of %+v", cp.Offset, cp.Place, start, end, place)
+		return 0, fmt.Errorf("%w: it is at %d of %+v, the log has %d to %d of %+v", errCheckpoint, cp.Offset, cp.Place, start, end, place)
 	}
 	if err := l.state.Restore(cp); err != nil {
 		return 0, fmt.Errorf("checkpoint at offset %d: %w", cp.Offset, err)
@@ -463,7 +470,7 @@ func (s *session) apply(r *kgo.Record) {
 func (s *session) answered(q question) error {
 	switch {
 	case errors.Is(q.err, kafkalog.ErrPlace):
-		s.answer(q.requests, q.err)
+		s.again(q.requests) // Run answers them when the state has been refused
 		return q.err
 	case q.err != nil:
 		s.fail(q, q.err)
@@ -471,9 +478,8 @@ func (s *session) answered(q question) error {
 	case q.end < max(q.next, s.end):
 		// The position now proves nothing: newer records can arrive before
 		// the answer.
-		err := fmt.Errorf("%w: the log ends at %d, but has ended at %d", errLost, q.end, max(q.next, s.end))
-		s.answer(q.requests, err)
-		return err
+		s.again(q.requests)
+		return fmt.Errorf("%w: the log ends at %d, but has ended at %d", errLost, q.end, max(q.next, s.end))
 	}
 	s.pending = append(s.pending, q)
 	return nil
@@ -482,7 +488,7 @@ func (s *session) answered(q question) error {
 func (s *session) fail(q question, err error) {
 	s.proven = false
 	for _, q := range append(s.pending, q) { // earlier answers do not count any more
-		s.answer(q.requests, err)
+		s.again(q.requests)
 	}
 	s.pending = nil
 	s.refuse(err)
@@ -558,10 +564,12 @@ func (s *State) fail(err error) {
 	s.settle()
 }
 
-// reset drops the state. The next hello or checkpoint begins a new one.
+// reset drops the state and its proof. The next hello or checkpoint begins a
+// new one.
 func (s *State) reset() {
 	s.feed.Lock()
 	defer s.feed.Unlock()
+	s.unproven = errNotProven
 	s.restart()
 }
 

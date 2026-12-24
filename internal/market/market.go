@@ -91,16 +91,16 @@ type BBO struct{ Bid, Ask Level }
 // log.
 type Update struct {
 	Sym *Symbol
-	// LastID is the update ID of the book after this update. A depth batch
-	// must reach it whenever it has risen, even if Bids and Asks are empty:
-	// a merge can find the same levels under a higher ID. An update that only
-	// has trades leaves it unchanged.
-	LastID     int64
-	Time       int64 // engine ts
-	Trades     []Trade
-	AggTrades  []AggTrade
-	Bids, Asks []Level // changed levels with their new totals; 0 removes one
-	BBO        *BBO    // nil if unchanged
+	// FirstID and LastID are the update IDs of the book that this update
+	// covers. A depth batch must include them even if Bids and Asks are empty:
+	// a merge can find the same levels under a higher ID. FirstID is 0 if the
+	// book has not changed, because the update only has trades.
+	FirstID, LastID int64
+	Time            int64 // engine ts
+	Trades          []Trade
+	AggTrades       []AggTrade
+	Bids, Asks      []Level // changed levels with their new totals; 0 removes one
+	BBO             *BBO    // nil if unchanged
 }
 
 // Windows are the lengths of the depth batches. Batches of one length end at
