@@ -47,9 +47,10 @@ var kinds = map[string]fanout.Mode{
 // partialDepths are the numbers of levels of the partial depth streams.
 var partialDepths = []int{5, 10, 20}
 
-// Streams serves the JSON streams at /ws and /stream. It is the
-// market.Listener of State, which it publishes to Registry. Set the exported
-// fields before the first event and the first request.
+// Streams serves the JSON streams and the SBE streams, both at /ws and /stream
+// but at different addresses. It is the market.Listener of State, which it
+// publishes to Registry. Set the exported fields before the first event and
+// the first request.
 type Streams struct {
 	Registry *fanout.Registry
 	State    *market.State
@@ -72,6 +73,7 @@ type symbolStreams struct {
 	agg     *stream
 	ticker  *stream
 	batches []*depthBatch
+	sbe     *sbeStreams
 }
 
 // stream is a stream with the beginning of its combined payloads.
@@ -101,7 +103,7 @@ func (s *Streams) of(sym *market.Symbol) *symbolStreams {
 		head := appendString([]byte(`{"stream":`), st.Name())
 		return &stream{st, string(head) + `,"data":`}
 	}
-	y := &symbolStreams{sym: sym, quoted: appendString(nil, sym.Name), trade: open("trade"), agg: open("aggTrade"), ticker: open("bookTicker")}
+	y := &symbolStreams{sym: sym, quoted: appendString(nil, sym.Name), trade: open("trade"), agg: open("aggTrade"), ticker: open("bookTicker"), sbe: s.sbeOf(sym)}
 	for _, window := range []time.Duration{time.Second, 100 * time.Millisecond} {
 		suffix := ""
 		if window == 100*time.Millisecond {
@@ -157,6 +159,7 @@ func (s *Streams) OnUpdate(up *market.Update) {
 			b.add(up)
 		}
 	}
+	s.updateSBE(y.sbe, up)
 }
 
 // OnBatchEnd implements market.Listener. It publishes the changes of the
@@ -169,13 +172,14 @@ func (s *Streams) OnBatchEnd(window time.Duration) {
 				s.endBatch(y, b)
 			}
 		}
+		s.endBatchSBE(y.sbe, window)
 	}
 }
 
 func (s *Streams) endBatch(y *symbolStreams, b *depthBatch) {
 	if b.first != 0 {
 		s.publish(b.diff, func(dst []byte, unit time.Duration) []byte { return y.appendDepthUpdate(dst, b, unit) })
-		b.first, b.bids, b.asks = 0, b.bids[:0], b.asks[:0]
+		b.clear()
 	}
 	// The book is copied only if somebody receives it.
 	book := sync.OnceValue(func() *depth {
@@ -209,6 +213,8 @@ func (b *depthBatch) add(up *market.Update) {
 	b.asks = merge(b.asks, up.Asks, 1)
 }
 
+func (b *depthBatch) clear() { b.first, b.bids, b.asks = 0, b.bids[:0], b.asks[:0] }
+
 // merge sets the levels of changes in side, which is sorted by price. order is
 // 1 if the lowest price comes first and -1 if the highest does.
 func merge(side, changes []market.Level, order int) []market.Level {
@@ -239,6 +245,9 @@ func (s *Streams) OnRemoved(sym *market.Symbol) {
 	for kind := range kinds {
 		s.stream(sym, kind).Close(statusRestart, restartReason)
 	}
+	for kind := range sbeKinds {
+		s.sbeStream(sym, kind).Close(statusRestart, restartReason)
+	}
 	delete(s.symbols, sym)
 }
 
@@ -251,9 +260,13 @@ type target struct {
 	stream *fanout.Stream
 }
 
-// find returns the streams with these names, or an error that names the first
-// one that does not exist.
-func (s *Streams) find(names []string) ([]target, error) {
+// find returns the JSON or the SBE streams with these names, or an error that
+// names the first one that does not exist.
+func (s *Streams) find(names []string, sbe bool) ([]target, error) {
+	kinds, stream := kinds, s.stream
+	if sbe {
+		kinds, stream = sbeKinds, s.sbeStream
+	}
 	symbols := map[string]*market.Symbol{}
 	for _, sym := range s.State.Symbols() {
 		symbols[strings.ToLower(sym.Name)] = sym
@@ -265,7 +278,7 @@ func (s *Streams) find(names []string) ([]target, error) {
 		if _, known := kinds[kind]; !known || sym == nil {
 			return nil, fmt.Errorf("unknown stream %.100q", name)
 		}
-		out = append(out, target{sym, s.stream(sym, kind)})
+		out = append(out, target{sym, stream(sym, kind)})
 	}
 	return out, nil
 }
@@ -293,19 +306,31 @@ func (s *Streams) subscribe(c *fanout.Conn, v fanout.Variant, targets []target) 
 	return nil
 }
 
-// Handle adds the endpoints of the streams to mux.
-func (s *Streams) Handle(mux *http.ServeMux) {
-	raw := func(w http.ResponseWriter, r *http.Request) { s.open(w, r, 0, r.PathValue("stream")) }
+// Handle adds the endpoints of the JSON streams to mux.
+func (s *Streams) Handle(mux *http.ServeMux) { s.handle(mux, false) }
+
+// SBEHandler serves the SBE streams. They have the paths of the JSON streams
+// and need an address of their own.
+func (s *Streams) SBEHandler() http.Handler {
+	mux := http.NewServeMux()
+	s.handle(mux, true)
+	return mux
+}
+
+func (s *Streams) handle(mux *http.ServeMux, sbe bool) {
+	raw := func(w http.ResponseWriter, r *http.Request) { s.open(w, r, sbe, 0, r.PathValue("stream")) }
 	mux.HandleFunc("GET /ws", raw)
 	mux.HandleFunc("GET /ws/{stream...}", raw)
-	wrapped := func(w http.ResponseWriter, r *http.Request) { s.open(w, r, combined, r.URL.Query().Get("streams")) }
+	wrapped := func(w http.ResponseWriter, r *http.Request) {
+		s.open(w, r, sbe, combined, r.URL.Query().Get("streams"))
+	}
 	mux.HandleFunc("GET /stream", wrapped)
 	mux.HandleFunc("GET /stream/{$}", wrapped)
 }
 
 // open upgrades a request and subscribes the connection to the streams in
 // list, which separates them by slashes and can be empty.
-func (s *Streams) open(w http.ResponseWriter, r *http.Request, v fanout.Variant, list string) {
+func (s *Streams) open(w http.ResponseWriter, r *http.Request, sbe bool, v fanout.Variant, list string) {
 	switch unit := r.URL.Query().Get("timeUnit"); unit {
 	case "", "MILLISECOND", "millisecond":
 	case "MICROSECOND", "microsecond":
@@ -326,7 +351,7 @@ func (s *Streams) open(w http.ResponseWriter, r *http.Request, v fanout.Variant,
 		slices.Sort(names)
 		names = slices.Compact(names)
 	}
-	targets, err := s.find(names)
+	targets, err := s.find(names, sbe)
 	if err != nil {
 		refuse(w, http.StatusBadRequest, invalidRequest("%v", err))
 		return
@@ -336,7 +361,7 @@ func (s *Streams) open(w http.ResponseWriter, r *http.Request, v fanout.Variant,
 		return
 	}
 
-	ses := &session{streams: s}
+	ses := &session{streams: s, sbe: sbe}
 	ses.variant.Store(uint32(v))
 	ses.mu.Lock() // a request of the client waits until the connection has its streams
 	defer ses.mu.Unlock()
@@ -344,7 +369,7 @@ func (s *Streams) open(w http.ResponseWriter, r *http.Request, v fanout.Variant,
 	if err != nil {
 		return // Accept has answered
 	}
-	_ = s.subscribe(c, v, targets) // it fails only if the connection has ended
+	_ = s.subscribe(c, ses.dataVariant(), targets) // it fails only if the connection has ended
 }
 
 func refuse(w http.ResponseWriter, status int, e *controlError) {
@@ -373,8 +398,12 @@ func (s *Streams) Drain(ctx context.Context, delay, window time.Duration) {
 		if !ok {
 			return nil
 		}
+		v := ses.current()
+		if ses.sbe {
+			v &^= combined // the documentation of the SBE streams has only the raw form
+		}
 		t := time.Now()
-		return fanout.NewFrame(false, appendVariant(nil, ses.current(), shutdownHead, func(dst []byte, unit time.Duration) []byte {
+		return fanout.NewFrame(false, appendVariant(nil, v, shutdownHead, func(dst []byte, unit time.Duration) []byte {
 			return appendShutdown(dst, t.UnixNano(), t.Add(left).UnixNano(), unit)
 		}))
 	}, window)

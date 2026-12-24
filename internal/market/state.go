@@ -385,8 +385,8 @@ func (s *State) advance(ts int64) {
 	if ts <= before {
 		return
 	}
-	s.time = ts
 	if before == 0 {
+		s.time = ts
 		return // this event is in a window that has already begun
 	}
 	for _, w := range Windows {
@@ -394,6 +394,7 @@ func (s *State) advance(ts int64) {
 			s.listener.OnBatchEnd(w)
 		}
 	}
+	s.time = ts
 	if before/int64(time.Second) == ts/int64(time.Second) {
 		return
 	}
@@ -637,6 +638,11 @@ func (s *State) Sync(ctx context.Context) error {
 
 // Symbols returns the symbols of the newest hello, in its order.
 func (s *State) Symbols() []*Symbol { return slices.Clone(s.view.Load().symbols) }
+
+// Time returns the feed time: the ts of the newest applied event of any kind.
+// Only a Listener may call it, and only while it is called. In OnBatchEnd the
+// newest event is the last one of the window.
+func (s *State) Time() int64 { return s.time }
 
 // read calls f with the state of sym, which stays unchanged meanwhile.
 func (s *State) read(sym *Symbol, f func(*symbol) error) error {
