@@ -90,7 +90,7 @@ type State struct {
 	hello       json.RawMessage // nil while waiting for the next one
 	books       map[string]*symbolState
 	refused     error // of the newest hello
-	sourced     bool  // a record or the checkpoint named a source
+	sourced     bool  // a record named a source
 
 	marks     Marks
 	source    string
@@ -125,7 +125,7 @@ func RestoreState(cp Checkpoint) (*State, error) {
 	}
 	s := NewState()
 	s.epoch, s.newestEpoch, s.offset, s.seq = cp.Epoch, cp.Epoch, cp.Offset, cp.Seq
-	s.marks, s.source, s.place, s.sourced = cp.Marks, cp.Source, cp.Place, cp.Source != ""
+	s.marks, s.source, s.place = cp.Marks, cp.Source, cp.Place
 	maps.Copy(s.units, cp.Units)
 	maps.Copy(s.lastTrade, cp.LastTrade)
 	for _, ev := range events {
@@ -218,6 +218,10 @@ func (s *State) Skip(offset int64) {
 	s.wait()
 }
 
+// Miss says that a record is not in the log. The state of the engine is then
+// unknown until the next hello.
+func (s *State) Miss() { s.wait() }
+
 // LoseSource forgets everything that only counts together with the source.
 // The marks stay.
 func (s *State) LoseSource() {
@@ -275,7 +279,8 @@ func (s *State) Apply(ev feed.Event, offset int64) {
 	}
 	if s.refused == nil {
 		s.marks.Raise(MarksOf(ev))
-		if ev.Type == feed.TypeTrade && ev.TradeID != 0 {
+		// Records of a source can follow the checkpoint that has ended it.
+		if ev.Type == feed.TypeTrade && ev.TradeID != 0 && ev.LogSource == s.source {
 			ev.Raw = feed.AddField(ev.Raw, "prev", strconv.FormatInt(ev.Prev, 10))
 			s.open = append(s.open, ev)
 		}

@@ -87,10 +87,18 @@ func main() {
 func metricsHandler(b *bridge.Bridge) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", metrics.Handler(func() []metrics.Metric {
+		recording := int64(0)
+		if b.Recording() {
+			recording = 1
+		}
 		return []metrics.Metric{{
 			Name: "lfbridge_kafka_produce_pending_records", Type: "gauge",
 			Help:  "Engine events handed to the Kafka producer and not yet acknowledged or failed (checkpoints excluded).",
 			Value: int64(b.Pending()),
+		}, {
+			Name: "lfbridge_recording", Type: "gauge",
+			Help:  "1 while an accepted engine is connected and Kafka gives complete answers, else 0.",
+			Value: recording,
 		}, {
 			Name: "lfbridge_checkpoints_too_large_total", Type: "counter",
 			Help:  "Checkpoints that Kafka did not store because they exceed max.message.bytes of their topic.",

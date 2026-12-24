@@ -45,7 +45,6 @@ func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *Sta
 	default:
 		lost = fmt.Sprintf("the checkpoint is at %d, but the log has the offsets %d to %d", cp.Offset, start, end-1)
 		s.marks, s.newestEpoch = cp.Marks, cp.Epoch
-		s.sourced = cp.Source != ""
 	}
 	unread, err := readTo(ctx, opts, c.Topic, from, end, s, !found)
 	if err != nil {
@@ -54,12 +53,14 @@ func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *Sta
 	if lost == "" {
 		lost = unread
 	}
-	_, place := s.Source()
+	source, place := s.Source()
 	if lost == "" && place != c.Place() {
 		lost = fmt.Sprintf("the log was recorded at %+v and is now at %+v", place, c.Place())
 	}
-	if !s.sourced {
-		lost = "" // nothing to lose
+	// Without a source there is nothing to lose. A checkpoint without one has
+	// ended the source of the records around it.
+	if source == "" && cp.Source == "" && (found || !s.sourced) {
+		lost = ""
 	}
 	return s, lost, nil
 }

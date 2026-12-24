@@ -119,6 +119,8 @@ class SetupTests(Case):
         self.assertEqual(self.run_engine("--id-file-create", "kafka", id_file=False).returncode, 2)
         for flag in ("--id-base", "--time-base"):
             self.assertEqual(self.run_engine(flag, "1x").returncode, 2)
+        late = self.run_engine("--time-base", 2**63 - 1, "--max-actions", 1, id_file=False)
+        self.assertEqual((late.returncode, late.stdout), (2, b""))
 
     def test_setup_that_stops_or_fails_can_be_repeated(self):
         for step in STEPS:
@@ -461,6 +463,29 @@ class ConsumerTests(Case):
         self.assertIsNone(self.hello(self.connect()))
         slow.close()
         self.assertIsNotNone(self.hello(self.connect()))
+
+    def test_each_closed_consumer_makes_room_for_the_next(self):
+        # They close while the engine sends. How it notices that differs
+        # between systems.
+        self.setup_file("connect")
+        self.start("--rate", 0)
+        for i in range(150):
+            deadline = time.monotonic() + 5
+            while not self.read_some(1 + i * 7919 % 400000):
+                self.assertLess(time.monotonic(), deadline, f"consumer {i} is not served")
+                time.sleep(0.01)
+
+    def read_some(self, size):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(10)
+            s.connect(self.socket_path)
+            got = 0
+            try:
+                while got < size and (n := len(s.recv(1 << 16))):
+                    got += n
+            except ConnectionResetError:
+                pass
+            return got
 
     def test_kafka_source_serves_several_consumers(self):
         self.setup_file("kafka")

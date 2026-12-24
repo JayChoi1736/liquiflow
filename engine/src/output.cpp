@@ -79,6 +79,10 @@ std::string peer_name(const sockaddr_storage& ss) {
   return std::string(host) + ":" + std::to_string(port);
 }
 
+// Whether the error of a send or recv says that the peer has closed its side.
+// On macOS a Unix socket reports ENOTCONN then.
+bool closed_by_peer(int err) { return err == ECONNRESET || err == EPIPE || err == ENOTCONN; }
+
 }  // namespace
 
 bool bind_address_permitted(const sockaddr* addr, bool allow_external_bind) {
@@ -405,7 +409,7 @@ void SocketPublisher::send_pending(Client& c) {
 void SocketPublisher::lose(Client& c, int err, const char* why) {
   c.dead = true;
   if (!c.why) c.why = why;
-  if (!exclusive_ || !c.served || err == ECONNRESET || err == EPIPE) return;
+  if (!exclusive_ || !c.served || closed_by_peer(err)) return;
   // For example a timeout: nothing says that the client has closed its side,
   // and a later read could look as if it had.
   ::close(c.fd);
@@ -433,7 +437,7 @@ void SocketPublisher::drain_input(Client& c) {
         c.why = c.authed ? "closed by peer" : "authentication failed: closed before AUTH line";
       }
     } else {
-      c.peer_closed = errno == ECONNRESET;
+      c.peer_closed = closed_by_peer(errno);
       lose(c, errno, "recv failed");
     }
     return;

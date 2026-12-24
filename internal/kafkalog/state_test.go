@@ -474,6 +474,32 @@ func TestStateTakesOnlyAnUnusedSource(t *testing.T) {
 	}
 }
 
+// Kafka can store records of a source after the checkpoint that has ended it.
+// Their IDs count, but the next run begins without a trade before it, as for a
+// reader that has seen the whole log.
+func TestTradesOfALostSourceAreNotLinked(t *testing.T) {
+	e := feedtest.New(1, idBase, "A")
+	e.Source, e.Unused = "k1", true
+	hello := parse(t, string(bridge.Stamp([]byte(e.Start()), "e1")))
+	trade := parse(t, fmt.Sprintf(`{"epoch":"e1","seq":2,"ts":%d,"type":"trade","sym":"A","tid":%d,"aid":%d}`, e.Now+1, idBase+7, idBase+7))
+	next := parse(t, fmt.Sprintf(`{"epoch":"e2","seq":2,"ts":%d,"type":"hello","snapshot":true,"symbols":["A"],"run":"%s","id_base":%d,"last_id":%d}`,
+		e.Now+2, e.Run, idBase, idBase+7))
+	hello.LogSource, trade.LogSource = "k1", "k1"
+
+	full, ended := kafkalog.NewState(), kafkalog.NewState()
+	for _, s := range []*kafkalog.State{full, ended} {
+		s.Apply(hello, 0)
+		if s == ended {
+			s.LoseSource()
+		}
+		s.Apply(trade, 1)
+		s.Apply(next, 2)
+		if source, _ := s.Source(); source != "" || len(s.NewestTrades()) != 0 || s.Marks().MaxID != idBase+7 {
+			t.Errorf("source %q, newest trades %v, marks %+v", source, s.NewestTrades(), s.Marks())
+		}
+	}
+}
+
 func TestRecordHeaders(t *testing.T) {
 	place := feed.Place{Cluster: "4L6g3nShT-eMCtK--X86sw", Broker: 7, Topic: feed.TopicID{1, 2, 0xff}}
 	for _, ev := range []feed.Event{

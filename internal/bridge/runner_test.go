@@ -378,14 +378,26 @@ type summary struct {
 	trades  int
 	epochs  int
 	markers int
+	holes   int // epochs in which a record is missing
 }
 
+// check reads a log in which nothing is missing.
 func (r *rig) check() summary {
+	r.t.Helper()
+	got := r.checkWithHoles()
+	if got.holes != 0 {
+		r.t.Fatalf("records are missing in %d epochs", got.holes)
+	}
+	return got
+}
+
+func (r *rig) checkWithHoles() summary {
 	r.t.Helper()
 	log := r.read()
 	var out summary
 	epoch, src := "", ""
 	var seq uint64
+	hole := false // a record of this epoch is missing
 	prev, maxID, maxTS := map[string]int64{}, int64(0), int64(0)
 	for _, offset := range slices.Sorted(func(yield func(int64) bool) {
 		for o := range log {
@@ -407,7 +419,7 @@ func (r *rig) check() summary {
 			if ev.LogSource != src { // the source begins or ends here
 				prev = map[string]int64{}
 			}
-			epoch, src, seq = ev.Epoch, ev.LogSource, ev.Seq
+			epoch, src, seq, hole = ev.Epoch, ev.LogSource, ev.Seq, false
 			out.epochs++
 			h, err := feed.ParseHello(ev.Raw)
 			if err != nil || ev.LogPlace.Cluster == "" || ev.LogPlace.Topic == (feed.TopicID{}) {
@@ -428,10 +440,14 @@ func (r *rig) check() summary {
 		if !ev.Snapshot {
 			seq++
 		}
-		if ev.Seq != seq {
-			r.t.Fatalf("%s: want seq %d", where, seq)
+		if ev.Seq != seq && !hole {
+			hole = true
+			out.holes++
 		}
 		if ev.Type == feed.TypeTrade {
+			if hole { // it may name a trade that is missing
+				ev.Prev = prev[ev.Sym]
+			}
 			if ev.Prev != prev[ev.Sym] || ev.TradeID <= ev.Prev {
 				r.t.Fatalf("%s: trade %d of %s names %d, the one before is %d", where, ev.TradeID, ev.Sym, ev.Prev, prev[ev.Sym])
 			}
@@ -790,7 +806,7 @@ func TestRunnerStartsAgainAfterAFailedWrite(t *testing.T) {
 	if failed == 0 {
 		t.Fatal("no record failed")
 	}
-	if got := r.check(); got.source != source || got.epochs != 2 {
+	if got := r.checkWithHoles(); got.source != source || got.epochs != 2 {
 		t.Fatalf("log: %+v", got)
 	}
 
@@ -800,6 +816,7 @@ func TestRunnerStartsAgainAfterAFailedWrite(t *testing.T) {
 	r.cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: kafkalog.DefaultTopic, Err: kerr.InvalidRecord})
 	r.startEngine(next)
 	r.wait("its hello fails", func() bool { _, now := r.bridge.Stats(); return now > failed })
+	r.startEngine(nil)
 	low := newEngine(3, next.IDBase)
 	low.Now = next.Now + 1e9
 	r.startEngine(low)
@@ -1045,4 +1062,226 @@ func TestEnsureTopicsUsesOneReplica(t *testing.T) {
 			t.Errorf("topic %s: %+v", name, p)
 		}
 	}
+}
+
+func (r *rig) failWrites(topic string) {
+	r.cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: topic, Err: kerr.InvalidRecord})
+}
+
+// The hello of a run fails once. That must not count against a later run.
+func TestRunnerForgetsAFailedHello(t *testing.T) {
+	r := newRig(t)
+	r.failWrites(kafkalog.DefaultTopic)
+	first := r.startEngine(newEngine(1, idBase))
+	r.startBridge()
+	r.waitMore(100)
+	r.stopEngine()
+	second := newEngine(2, first.LastID()+1_000)
+	second.Now = first.Now + 1e9
+	r.startEngine(second)
+	r.waitMore(100)
+	reads := strings.Count(r.log.String(), "event log read")
+	r.conns.cut()
+	r.wait("the log is read again", func() bool { return strings.Count(r.log.String(), "event log read") > reads })
+	r.waitMore(300)
+	r.stop()
+	if strings.Contains(r.log.String(), "engine refused") {
+		t.Fatal("an engine was refused")
+	}
+	r.check()
+}
+
+// The end of the log is gone, or a topic was created again, while the bridge
+// runs. The source ends, and the bridge goes on recording for /v1.
+func TestRunnerGoesOnAfterItHasLostTheSource(t *testing.T) {
+	for name, damage := range map[string]func(*rig){
+		"the last records are gone": func(r *rig) {
+			log := r.read()
+			r.recreate(kafkalog.DefaultTopic)
+			r.produce(kafkalog.DefaultTopic, r.records(log, int64(len(log))-40)...)
+		},
+		"events topic created again":      func(r *rig) { r.recreate(kafkalog.DefaultTopic) },
+		"checkpoint topic created again":  func(r *rig) { r.recreate(kafkalog.DefaultCheckpointTopic) },
+		"both topics were created again":  func(r *rig) { r.recreate(kafkalog.DefaultTopic); r.recreate(kafkalog.DefaultCheckpointTopic) },
+		"checkpoint topic does not exist": func(r *rig) { _ = r.cluster.DeleteTopic(kafkalog.DefaultCheckpointTopic) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			e := r.startEngine(newEngine(1, idBase))
+			r.startBridge()
+			r.waitMore(400)
+			r.stopEngine()
+			damage(r)
+			r.startEngine(e)
+			// Two empty topics have no source to lose, so the log need not say it.
+			r.wait("the source has ended", func() bool { return r.bridge.logSource() == "" })
+			sessions := strings.Count(r.log.String(), "kafka session ended")
+			r.waitMore(400)
+			if now := strings.Count(r.log.String(), "kafka session ended"); now > sessions+2 {
+				t.Fatalf("%d more sessions for 400 records", now-sessions)
+			}
+			r.wait("a checkpoint follows", func() bool { cp, _ := r.checkpoint(); return len(cp.Events) > 0 })
+			r.stop()
+			if cp, _ := r.checkpoint(); cp.Source != "" || cp.Run != e.Run || cp.Offset != r.end()-1 {
+				t.Fatalf("checkpoint %+v, log end %d", cp, r.end())
+			}
+		})
+	}
+}
+
+// records returns the records of a log before offset end.
+func (r *rig) records(log map[int64]feed.Event, end int64) (out []*kgo.Record) {
+	for offset := range end {
+		out = append(out, kafkalog.NewRecord("", log[offset]))
+	}
+	return out
+}
+
+// Without a source nothing ends when the checkpoint topic is created again.
+// The next checkpoint goes to the new topic.
+func TestRunnerWritesToANewCheckpointTopic(t *testing.T) {
+	r := newRig(t)
+	e := newEngine(1, idBase)
+	e.Unused = false
+	r.startEngine(e)
+	r.startBridge()
+	r.wait("there is a checkpoint", func() bool { _, ok := r.checkpoint(); return ok })
+	r.recreate(kafkalog.DefaultCheckpointTopic)
+	r.wait("the new topic has a checkpoint", func() bool { _, ok := r.checkpoint(); return ok })
+	r.stop()
+	if got := r.check(); got.epochs != 1 {
+		t.Fatalf("log: %+v", got)
+	}
+}
+
+// A loss is stored at once. If the bridge stops then and Kafka looks right
+// again, the source has still ended.
+func TestRunnerStoresALossBeforeItEnds(t *testing.T) {
+	r := newRig(t)
+	r.startEngine(newEngine(1, idBase))
+	r.startBridge()
+	r.waitMore(300)
+	r.mu.Lock()
+	r.flush = "10000"
+	r.mu.Unlock()
+	r.waitLog("the log loses its source")
+	r.stop()
+	if n := strings.Count(r.log.String(), "event log read"); n != 1 {
+		t.Fatalf("the log was read %d times before the loss was stored", n)
+	}
+	if cp, _ := r.checkpoint(); cp.Source != "" || cp.MaxID == 0 || cp.Run == "" {
+		t.Fatalf("checkpoint %+v", cp)
+	}
+	r.mu.Lock()
+	r.flush = "1"
+	r.mu.Unlock()
+	r.startBridge()
+	r.waitMore(300)
+	r.stop()
+	if got := r.check(); got.source != "" || got.epochs != 2 {
+		t.Fatalf("log: %+v", got)
+	}
+}
+
+// An earlier bridge whose clock was ahead writes a hello after the new bridge
+// has read the log. The new one needs a higher epoch, or its records would
+// count for nobody.
+func TestRunnerPassesTheEpochOfALateHello(t *testing.T) {
+	r := newRig(t)
+	e := r.startEngine(newEngine(1, idBase))
+	r.startBridge()
+	r.waitMore(300)
+	r.stop()
+	r.startEngine(nil)
+	cp, _ := r.checkpoint()
+	const ahead = "7000000000000000"
+	late := parse(t, string(Stamp([]byte(e.Snapshot()[0]), ahead)))
+	late.LogSource, late.LogPlace = source, cp.Place
+	var once sync.Once
+	r.answer(func(kmsg.Request, kmsg.Response) error {
+		if strings.Count(r.log.String(), "event log read") == 2 {
+			once.Do(func() { r.produce(kafkalog.DefaultTopic, kafkalog.NewRecord("", late)) })
+		}
+		return nil
+	})
+	r.startBridge()
+	r.wait("the late hello is in the log", func() bool { return r.end() == cp.Offset+2 })
+	r.startEngine(e)
+	r.waitLog("nobody would count the records")
+	r.waitMore(300)
+	r.stop()
+	got, _ := r.checkpoint()
+	if got.Epoch <= ahead || got.MaxID <= cp.MaxID || got.Source != source {
+		t.Fatalf("checkpoint %+v after %+v", got, cp)
+	}
+}
+
+// A first hello that is recorded and then refused does not leave its source
+// for the runs after it.
+func TestRunnerDoesNotKeepTheSourceOfARefusedHello(t *testing.T) {
+	r := newRig(t)
+	line := fmt.Sprintf(`{"seq":1,"ts":%d,"type":"trade","sym":"BTC-USD","tid":%d,"aid":%d}`, idBase*1000, idBase+500, idBase+500)
+	late := parse(t, string(Stamp([]byte(line), "0000000000000001")))
+	var once sync.Once
+	r.answer(func(kmsg.Request, kmsg.Response) error {
+		if strings.Contains(r.log.String(), "event log read") {
+			once.Do(func() { r.produce(kafkalog.DefaultTopic, kafkalog.NewRecord("", late)) })
+		}
+		return nil
+	})
+	r.startBridge()
+	r.wait("the late record is in the log", func() bool { return r.end() == 1 })
+	first := newEngine(1, idBase)
+	first.Now = idBase*1000 + 1e9
+	r.startEngine(first)
+	r.waitLog("engine refused")
+	r.startEngine(nil)
+	next := newEngine(2, idBase+1_000)
+	next.Now, next.Unused = first.Now+1e9, false
+	r.startEngine(next)
+	r.waitMore(200)
+	r.stop()
+	log := r.read()
+	for offset := int64(2); offset < int64(len(log)); offset++ {
+		if log[offset].LogSource != "" {
+			t.Fatalf("offset %d has the source %q", offset, log[offset].LogSource)
+		}
+	}
+}
+
+// Trades that were recorded behind a failed record are part of the state, so
+// the marks and the links of the next connection include them.
+func TestBridgeCountsRecordsBehindALostOne(t *testing.T) {
+	p := &fakeProducer{fail: map[uint64]bool{3: true}}
+	b := &Bridge{Producer: p}
+	b.NewEpoch("")
+	b.Emit(parse(t, `{"seq":1,"ts":1,"type":"hello","symbols":["A"],"run":"r","id_base":100,"last_id":100}`))
+	for seq := 2; seq < 5; seq++ {
+		b.Emit(parse(t, fmt.Sprintf(`{"seq":%d,"ts":%d,"type":"trade","sym":"A","tid":%d,"aid":%d}`, seq, seq, 99+seq, 99+seq)))
+	}
+	if cp, ok := b.Checkpoint(); !ok || cp.Seq != 2 || cp.MaxID != 101 {
+		t.Fatalf("before the marker: %+v, want the state before the lost record", cp)
+	}
+	b.Disconnect()
+	cp, _ := b.Checkpoint()
+	if cp.MaxID != 103 || cp.LastTrade["A"].TID != 103 || len(cp.Events) != 0 || cp.Offset != 3 {
+		t.Fatalf("after the marker: %+v", cp)
+	}
+}
+
+func TestRecordingShowsAnOutage(t *testing.T) {
+	r := newRig(t)
+	r.startBridge()
+	r.waitLog("event log read")
+	if r.bridge.Recording() {
+		t.Fatal("recording without an engine")
+	}
+	r.startEngine(newEngine(1, idBase))
+	r.wait("it records", r.bridge.Recording)
+	r.answer(func(kmsg.Request, kmsg.Response) error { return errors.New("timeout") })
+	r.wait("it shows that Kafka does not answer", func() bool { return !r.bridge.Recording() })
+	r.answer(nil)
+	r.wait("it records again", r.bridge.Recording)
+	r.startEngine(nil)
+	r.wait("it shows that the engine is gone", func() bool { return !r.bridge.Recording() })
 }

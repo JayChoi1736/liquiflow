@@ -43,21 +43,24 @@ type Bridge struct {
 
 	epoch            atomic.Pointer[string]
 	lastSeq          uint64
-	source           string           // of the log
+	source           string           // of the records
 	place            feed.Place       // of the log
 	prev             map[string]int64 // newest trade per symbol handed to Kafka
 	emitted          atomic.Uint64
 	produced, failed atomic.Uint64
 	tooLarge         atomic.Uint64
+	recording        atomic.Bool // an accepted engine is connected
+	proven           atomic.Bool // the last answer of Kafka was a complete one
 
 	mu          sync.Mutex
-	state       *kafkalog.State // acknowledged events, for checkpoints
-	written     int64           // events offset of the last checkpoint Kafka acknowledged
-	failedEpoch string          // epoch in which a record was lost
+	state       *kafkalog.State      // acknowledged events, for checkpoints
+	written     int64                // events offset of the last checkpoint Kafka acknowledged
+	failedEpoch string               // epoch in which a record was lost
+	complete    *kafkalog.Checkpoint // the state before that record, until failedEpoch ends
 	onFailure   func()
 	next        int64          // offset that the next record must get, 0 if any
-	acked       int64          // offset after the highest one ever acknowledged
-	unsure      kafkalog.Marks // of failed records, which Kafka may have stored
+	acked       int64          // offset after the highest one acknowledged
+	unsure      kafkalog.Marks // of failed records since the last accepted hello; Kafka may have stored them
 	lost        string         // how Kafka has lost acknowledged records, "" if it has not
 }
 
@@ -146,27 +149,34 @@ func (b *Bridge) done(r *kgo.Record, err error) {
 	ev, _ := r.Context.Value(eventKey{}).(feed.Event)
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.state == nil {
+		b.state, b.written = kafkalog.NewState(), -1
+	}
 	if err := b.settleLocked(ev, r, err); err != nil {
 		if ev.Epoch != "" && ev.Epoch != b.failedEpoch {
 			b.failedEpoch = ev.Epoch
+			if b.complete == nil {
+				cp := b.state.Checkpoint()
+				b.complete = &cp
+			}
 			slog.Error("event lost from the log; reconnecting to the engine for a new epoch", "epoch", ev.Epoch, "seq", ev.Seq, "err", err)
 			if b.onFailure != nil {
 				b.onFailure()
 			}
 		}
+		b.state.Miss()
+		return
+	}
+	if ev.Type == "" {
 		return
 	}
 	// Promises for one partition run in produce order, so the state
-	// follows the log. After a loss the epoch's state would be incomplete:
-	// it stops advancing (checkpoints stay at the last complete point)
-	// until the epoch's disconnect marker clears it.
-	if ev.Type == "" || (ev.Epoch == b.failedEpoch && ev.Type != feed.TypeDisconnect) {
-		return
-	}
-	if b.state == nil {
-		b.state, b.written = kafkalog.NewState(), -1
-	}
+	// follows the log. After a loss it lacks the engine's books: checkpoints
+	// stay at the last complete point until the epoch ends.
 	b.state.Apply(ev, r.Offset)
+	if ev.Epoch != b.failedEpoch || ev.Type == feed.TypeDisconnect {
+		b.complete = nil
+	}
 }
 
 // settleLocked counts the outcome of a record. It returns an error if the
@@ -197,8 +207,8 @@ func (b *Bridge) resume(s *kafkalog.State) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	s.Raise(b.unsure)
-	b.state, b.written, b.next, b.lost = s, -1, 0, ""
-	b.source, _ = s.Source()
+	b.state, b.complete, b.written = s, nil, -1
+	b.next, b.acked, b.lost = 0, s.Offset()+1, ""
 }
 
 // refusedError says that the bridge must not record an engine.
@@ -249,23 +259,38 @@ func (b *Bridge) begin(ev feed.Event, source string, place feed.Place, read func
 		if after, _ := b.state.Source(); after != before {
 			return fmt.Errorf("an earlier bridge has changed the source of the log from %q to %q", before, after)
 		}
+		if newest := b.state.Epoch(); ev.Epoch <= newest {
+			return fmt.Errorf("an earlier bridge has recorded epoch %s; nobody would count the records of %s", newest, ev.Epoch)
+		}
 	}
 	b.state.Apply(ev, offset)
 	if err := b.state.Refused(); err != nil {
 		return refusedError{err}
 	}
 	b.prev = b.state.NewestTrades()
+	b.unsure = kafkalog.Marks{} // the accepted hello is not lower
 	return nil
 }
 
 // The following methods describe the state for a Runner.
 
-// hasSource reports whether the log has a source.
-func (b *Bridge) hasSource() bool {
+// logSource returns the source of the log, "" for none.
+func (b *Bridge) logSource() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	source, _ := b.state.Source()
-	return source != ""
+	return source
+}
+
+// withoutSource returns a checkpoint that ends the source of the log. Only
+// the marks stay, so it needs no complete state.
+func (b *Bridge) withoutSource() kafkalog.Checkpoint {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	cp := b.checkpointLocked()
+	marks := b.state.Marks()
+	marks.Raise(b.unsure)
+	return kafkalog.Checkpoint{Epoch: cp.Epoch, Offset: cp.Offset, Seq: cp.Seq, Events: []json.RawMessage{}, Marks: marks}
 }
 
 // recorded reports whether an accepted hello was acknowledged since resume.
@@ -295,10 +320,18 @@ func (b *Bridge) ackedEnd() (end int64, lost string) {
 func (b *Bridge) Checkpoint() (kafkalog.Checkpoint, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.state == nil || b.state.Offset() <= b.written {
+	if b.state == nil {
 		return kafkalog.Checkpoint{}, false
 	}
-	return b.state.Checkpoint(), true
+	cp := b.checkpointLocked()
+	return cp, cp.Offset > b.written
+}
+
+func (b *Bridge) checkpointLocked() kafkalog.Checkpoint {
+	if b.complete != nil {
+		return *b.complete
+	}
+	return b.state.Checkpoint()
 }
 
 // CheckpointWritten records that Kafka acknowledged the checkpoint at
@@ -313,6 +346,10 @@ func (b *Bridge) CheckpointWritten(offset int64) {
 // CheckpointsTooLarge returns how many checkpoints Kafka did not accept
 // because of their size.
 func (b *Bridge) CheckpointsTooLarge() uint64 { return b.tooLarge.Load() }
+
+// Recording reports whether events of an engine reach the log: an accepted
+// engine is connected, and the last answer of Kafka was a complete one.
+func (b *Bridge) Recording() bool { return b.recording.Load() && b.proven.Load() }
 
 // Stats returns records acknowledged by Kafka and records that failed.
 func (b *Bridge) Stats() (produced, failed uint64) {

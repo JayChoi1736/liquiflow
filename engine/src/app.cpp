@@ -138,6 +138,11 @@ int run_app(int argc, char** argv, const System& system) {
     std::fprintf(stderr, "liquiflow-engine: --id-file-create needs --id-file\n");
     return 2;
   }
+  if (time_base / 1000 > kMaxId) {  // the year 2255, as for the IDs
+    std::fprintf(stderr, "liquiflow-engine: --time-base %lld is too late\n",
+                 static_cast<long long>(time_base));
+    return 2;
+  }
   if (!parse_symbols(symbols, cfg.symbols)) {
     std::fprintf(stderr, "invalid --symbols: %s\n", symbols.c_str());
     return 2;

@@ -41,10 +41,9 @@ type Runner struct {
 	settle, askEvery, retryRefused time.Duration
 	ask                            func(kmsg.Requestor) kmsg.Requestor
 
-	check       *kafkalog.Check
-	checkpoints *kgo.Client // one for all sessions, so checkpoints stay in order
-	lost        string      // why the log must lose its source, until that is stored
-	setBack     string      // run that was set back; refused until it restarts
+	check   *kafkalog.Check
+	lost    string // why the log must lose its source, until that is stored
+	setBack string // run that was set back; refused until it restarts
 }
 
 const (
@@ -52,7 +51,8 @@ const (
 	shutdownTimeout = 10 * time.Second
 	// Kafka closes idle connections after 10 minutes. The bridge does it
 	// first, so that it does not find out when it needs one.
-	idleTimeout = 5 * time.Minute
+	idleTimeout      = 5 * time.Minute
+	storeLossTimeout = 5 * time.Second
 	// Kafka's own limit for the topic decides about larger checkpoints.
 	maxCheckpointBytes = 64 << 20
 )
@@ -69,17 +69,6 @@ func (r *Runner) Run(ctx context.Context) error {
 		r.ask = func(k kmsg.Requestor) kmsg.Requestor { return k }
 	}
 	r.check = &kafkalog.Check{Topic: r.Topic, CheckpointTopic: r.CheckpointTopic}
-	var err error
-	r.checkpoints, err = kgo.NewClient(append(slices.Clone(r.Kafka),
-		kgo.DefaultProduceTopic(r.CheckpointTopic),
-		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
-		kgo.ProducerBatchMaxBytes(maxCheckpointBytes),
-	)...)
-	if err != nil {
-		return err
-	}
-	defer r.checkpoints.Close()
-
 	for backoff := 250 * time.Millisecond; ; backoff = min(backoff*2, 5*time.Second) {
 		started := time.Now()
 		err := r.session(ctx)
@@ -112,6 +101,9 @@ type session struct {
 	close  func() // the client, once
 	broken atomic.Bool
 
+	checkpoints *kgo.Client
+	resumed     bool // the state of the bridge is that of the log
+
 	mu     sync.Mutex
 	proven chan struct{} // closed while Kafka gives complete answers
 }
@@ -125,7 +117,7 @@ func (s *session) fail(err error) {
 	go s.close() // also ends a wait for room in the client's buffer
 }
 
-// loseSource ends the session. The next one ends the source of the log.
+// loseSource ends the session and then the source of the log.
 func (s *session) loseSource(why error) {
 	s.mu.Lock()
 	s.lost = why.Error()
@@ -154,9 +146,10 @@ func (r *Runner) session(parent context.Context) error {
 	s := &session{Runner: r, proven: make(chan struct{})}
 	s.ctx, s.end = context.WithCancelCause(parent)
 	defer s.end(nil)
-	if err := r.ensureTopics(s.ctx); err != nil {
+	if err := s.openCheckpoints(); err != nil {
 		return err
 	}
+	defer func() { s.checkpoints.Close() }()
 	var err error
 	s.client, err = kgo.NewClient(append(slices.Clone(r.Kafka),
 		kgo.DefaultProduceTopic(r.Topic),
@@ -178,6 +171,9 @@ func (r *Runner) session(parent context.Context) error {
 		for r.Bridge.Pending() > 0 {
 			time.Sleep(time.Millisecond)
 		}
+		r.Bridge.recording.Store(false)
+		r.Bridge.proven.Store(false)
+		s.endSource()
 	}()
 	defer context.AfterFunc(parent, func() {
 		time.AfterFunc(shutdownTimeout, func() { s.fail(parent.Err()) })
@@ -197,13 +193,14 @@ func (r *Runner) session(parent context.Context) error {
 			sleep(s.ctx, r.retryRefused)
 		}
 	}
+	tasks.Wait()
 	if !s.broken.Load() { // Run was cancelled
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := s.client.Flush(ctx); err != nil {
 			slog.Warn("flush on shutdown incomplete", "err", err)
 		} else if cp, ok := b.Checkpoint(); ok && b.recorded() {
-			if err := r.store(ctx, cp); err != nil {
+			if err := s.store(ctx, cp); err != nil {
 				slog.Warn("no checkpoint on shutdown", "err", err)
 			}
 		}
@@ -211,17 +208,28 @@ func (r *Runner) session(parent context.Context) error {
 	return context.Cause(s.ctx)
 }
 
-// ensureTopics uses a client of its own, because a connection that is not
-// used later would be closed as idle and end the session.
-func (r *Runner) ensureTopics(ctx context.Context) error {
-	cl, err := kgo.NewClient(r.Kafka...)
+// openCheckpoints creates missing topics and connects a new client for the
+// checkpoints. A client never writes to a topic again that was created anew.
+func (s *session) openCheckpoints() error {
+	cl, err := kgo.NewClient(append(slices.Clone(s.Kafka),
+		kgo.DefaultProduceTopic(s.CheckpointTopic),
+		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
+		kgo.ProducerBatchMaxBytes(maxCheckpointBytes),
+	)...)
 	if err != nil {
 		return err
 	}
-	defer cl.Close()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 	defer cancel()
-	return kafkalog.EnsureTopics(ctx, cl, r.Topic, r.CheckpointTopic)
+	if err := kafkalog.EnsureTopics(ctx, cl, s.Topic, s.CheckpointTopic); err != nil {
+		cl.Close()
+		return err
+	}
+	if s.checkpoints != nil {
+		s.checkpoints.Close()
+	}
+	s.checkpoints = cl
+	return nil
 }
 
 // start checks the broker and rebuilds the state from the log.
@@ -237,27 +245,56 @@ func (s *session) start() error {
 	// Kafka may still store the last request of an earlier bridge or session.
 	sleep(s.ctx, s.settle)
 	b := s.Bridge
-	acked, missing := b.ackedEnd()
+	acked, _ := b.ackedEnd()
 	state, lost, err := kafkalog.Rebuild(s.ctx, s.Kafka, s.check, acked)
 	if err != nil {
 		return err
 	}
-	for _, why := range []string{missing, lost} {
-		if s.lost == "" {
-			s.lost = why
-		}
+	if s.lost == "" { // else the last session could not store a loss
+		s.lost = lost
 	}
 	if s.lost != "" {
-		slog.Error("the log loses its source: the bridge cannot prove that it knows every record; the spot API needs a new deployment", "why", s.lost)
 		state.LoseSource()
-		if err := s.store(s.ctx, state.Checkpoint()); err != nil {
-			return fmt.Errorf("store that the log has no source: %w", err)
+		if err := s.storeLoss(s.ctx, state.Checkpoint()); err != nil {
+			return err
 		}
-		s.lost = ""
 	}
 	b.resume(state)
+	s.resumed = true
 	source, place := state.Source()
 	slog.Info("event log read", "offset", state.Offset(), "marks", state.Marks(), "source", source, "place", place)
+	return nil
+}
+
+// endSource stores a loss that this session has noticed, before a crash or a
+// stop of the bridge can make it forget. If Kafka does not answer, the next
+// session does it.
+func (s *session) endSource() {
+	if !s.resumed {
+		return
+	}
+	if _, missing := s.Bridge.ackedEnd(); s.lost == "" {
+		s.lost = missing
+	}
+	if s.Bridge.logSource() == "" {
+		s.lost = ""
+	}
+	if s.lost == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), storeLossTimeout)
+	defer cancel()
+	if err := s.storeLoss(ctx, s.Bridge.withoutSource()); err != nil {
+		slog.Warn("trying again after the log has been read", "err", err)
+	}
+}
+
+func (s *session) storeLoss(ctx context.Context, cp kafkalog.Checkpoint) error {
+	if err := s.store(ctx, cp); err != nil {
+		return fmt.Errorf("store that the log has no source (%s): %w", s.lost, err)
+	}
+	slog.Error("the log loses its source: the bridge cannot prove that it knows every record; the spot API needs a new deployment", "why", s.lost)
+	s.lost = ""
 	return nil
 }
 
@@ -278,7 +315,7 @@ func (s *session) watch() {
 				s.fail(err)
 				return
 			}
-		case err != nil && s.Bridge.hasSource():
+		case err != nil && s.Bridge.logSource() != "":
 			s.loseSource(err)
 			return
 		default:
@@ -290,6 +327,7 @@ func (s *session) watch() {
 }
 
 func (s *session) setProven(proven bool) {
+	s.Bridge.proven.Store(proven)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	select {
@@ -329,14 +367,10 @@ func (s *session) record() error {
 	b := s.Bridge
 	ctx, stop := context.WithCancelCause(s.ctx)
 	defer stop(nil)
-	recording := false // the hello of this connection is in the log
 	engine := s.Engine
-	engine.OnConnect = func() {
-		recording = false
-		b.NewEpoch(b.logEpoch())
-	}
+	engine.OnConnect = func() { b.NewEpoch(b.logEpoch()) }
 	engine.OnDisconnect = func() {
-		if recording && s.waitProven(s.ctx) && !s.broken.Load() {
+		if b.recording.Swap(false) && s.waitProven(s.ctx) && !s.broken.Load() {
 			b.Disconnect()
 		}
 	}
@@ -347,13 +381,13 @@ func (s *session) record() error {
 		var err error
 		switch {
 		case ev.Type == feed.TypeHello:
-			recording = false
+			b.recording.Store(false)
 			err = s.begin(ctx, ev)
-			recording = err == nil
-		case !recording:
+			b.recording.Store(err == nil)
+		case !b.recording.Load():
 			err = refusedError{errors.New("the engine does not begin with a hello")}
 		case max(ev.UpdateID, ev.TradeID, ev.AggID) > feed.MaxID:
-			recording = false
+			b.recording.Store(false)
 			err = refusedError{fmt.Errorf("%s event with an ID above %d", ev.Type, int64(feed.MaxID))}
 		default:
 			b.Emit(ev)
@@ -386,7 +420,8 @@ func (s *session) begin(ctx context.Context, ev feed.Event) error {
 		}
 		_, _, _, err = s.check.Bounds(ctx)
 	}
-	if err != nil && b.hasSource() {
+	source := b.logSource()
+	if err != nil && source != "" {
 		s.loseSource(err)
 		return err
 	}
@@ -402,7 +437,6 @@ func (s *session) begin(ctx context.Context, ev feed.Event) error {
 	if err := b.check(h); err != nil {
 		return s.refuse(h, err)
 	}
-	source := b.source
 	if source == "" && h.Unused && provable && strings.HasPrefix(h.Source, "k") {
 		source = h.Source // nobody has received an ID of it, so nothing is missing
 	}
@@ -444,21 +478,28 @@ func (s *session) writeCheckpoints() {
 		if !ok || !s.Bridge.recorded() {
 			continue
 		}
-		if err := s.store(s.ctx, cp); err != nil && s.ctx.Err() == nil {
-			slog.Warn("checkpoint write failed; retrying next interval", "err", err)
+		err := s.store(s.ctx, cp)
+		if err == nil || s.ctx.Err() != nil {
+			continue
+		}
+		slog.Warn("checkpoint write failed; retrying next interval", "err", err)
+		if !errors.Is(err, kerr.MessageTooLarge) {
+			if err := s.openCheckpoints(); err != nil {
+				slog.Warn("no new connection for checkpoints", "err", err)
+			}
 		}
 	}
 }
 
 // store writes a checkpoint and waits until Kafka has it or ctx ends. In the
 // second case Kafka may still get it, before any later checkpoint.
-func (r *Runner) store(ctx context.Context, cp kafkalog.Checkpoint) error {
+func (s *session) store(ctx context.Context, cp kafkalog.Checkpoint) error {
 	value, err := json.Marshal(cp)
 	if err != nil {
 		return err
 	}
 	stored := make(chan error, 1)
-	r.checkpoints.Produce(context.Background(), &kgo.Record{Key: kafkalog.Key(r.Topic), Value: value},
+	s.checkpoints.Produce(context.Background(), &kgo.Record{Key: kafkalog.Key(s.Topic), Value: value},
 		func(_ *kgo.Record, err error) { stored <- err })
 	select {
 	case err = <-stored:
@@ -466,12 +507,12 @@ func (r *Runner) store(ctx context.Context, cp kafkalog.Checkpoint) error {
 		return context.Cause(ctx)
 	}
 	if errors.Is(err, kerr.MessageTooLarge) {
-		r.Bridge.tooLarge.Add(1)
+		s.Bridge.tooLarge.Add(1)
 		slog.Error("checkpoint is larger than Kafka accepts; raise max.message.bytes of its topic before Kafka deletes the records after the last checkpoint",
-			"topic", r.CheckpointTopic, "bytes", len(value))
+			"topic", s.CheckpointTopic, "bytes", len(value))
 	}
 	if err == nil {
-		r.Bridge.CheckpointWritten(cp.Offset)
+		s.Bridge.CheckpointWritten(cp.Offset)
 	}
 	return err
 }
