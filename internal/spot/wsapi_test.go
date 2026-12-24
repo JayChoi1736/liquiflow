@@ -589,6 +589,7 @@ func TestAPIShutdown(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			s, g := start(t)
 			c := g.dial(query)
+			synctest.Wait() // the client can be faster than the registry, which then knows no connection yet
 			go s.Drain(t.Context(), 50*time.Millisecond, 2*time.Second)
 			typ, msg, err := c.next()
 			if err != nil || fmt.Sprintf("%x", msg) != want || (typ == websocket.MessageBinary) != (query == sbeSession) {
@@ -604,6 +605,7 @@ func TestAPIShutdown(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, g := start(t)
 		c := g.dial("")
+		synctest.Wait()
 		s.State.Disconnected()
 		c.wantClose(websocket.StatusServiceRestart)
 	})
