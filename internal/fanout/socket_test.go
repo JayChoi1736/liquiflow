@@ -452,6 +452,32 @@ func TestNothingIsLeftAfterClose(t *testing.T) {
 	}
 }
 
+// Without a notice, the close frame is all that a client gets from Drain.
+func TestDrainWithoutNotice(t *testing.T) {
+	const conns = 5
+	r := New(DefaultOptions())
+	url := serve(t, r, nil)
+	before := runtime.NumGoroutine()
+	var clients sync.WaitGroup
+	for range conns {
+		c := dial(t, url)
+		clients.Go(func() {
+			if frames := c.wantClose(ws.StatusGoingAway, "server shutdown"); len(frames) != 0 {
+				t.Errorf("got %v before the close frame", frames)
+			}
+		})
+	}
+	waitFor(t, "connections", func() bool { return r.openConns() == conns })
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	r.Drain(ctx, nil, 0)
+	if ctx.Err() != nil || r.openConns() != 0 {
+		t.Errorf("Drain left %d connections", r.openConns())
+	}
+	clients.Wait()
+	waitFor(t, "goroutines are gone", func() bool { return runtime.NumGoroutine() <= before })
+}
+
 // A client may send its first message together with the handshake. The server
 // must not lose it, and must not agree to compression.
 func TestHandshake(t *testing.T) {
