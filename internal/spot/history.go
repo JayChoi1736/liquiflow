@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/sbe"
 	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
@@ -60,6 +61,18 @@ func (r aggTrades) AppendJSON(dst []byte, microseconds bool) []byte {
 	return append(dst, ']')
 }
 
+func (r aggTrades) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	return f.encode(dst, sbe.AggTradesResponse{Exponents: sbeExponents, AggTrades: convert(&f, r.items, r.trade)})
+}
+
+func (r aggTrades) trade(t market.AggTrade, f *fixed) sbe.AggTrade {
+	return sbe.AggTrade{
+		AggTradeID: t.ID, Price: f.price(r.sym, t.Px), Qty: f.qty(r.sym, t.Qty), FirstTradeID: t.FirstID, LastTradeID: t.LastID,
+		Time: sbeTime(t.Time), IsBuyerMaker: t.BuyerMaker,
+	}
+}
+
 // klines answers klines and uiKlines. The documentation does not say how
 // Binance changes the latter for charts, so both have the same bars here.
 func (a *API) klines(p *params) (int, answer) {
@@ -106,4 +119,19 @@ func (r klines) AppendJSON(dst []byte, microseconds bool) []byte {
 		dst = append(dst, `","0"]`...) // the last element has no meaning
 	}
 	return append(dst, ']')
+}
+
+func (r klines) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	return f.encode(dst, sbe.KlinesResponse{Exponents: sbeExponents, Klines: convert(&f, r.items, r.kline)})
+}
+
+func (r klines) kline(k stats.Kline, f *fixed) sbe.Kline {
+	return sbe.Kline{
+		OpenTime: sbeTime(k.T), CloseTime: sbeTime(k.CloseTime), NumTrades: k.Count,
+		OpenPrice: f.price(r.sym, k.Open), HighPrice: f.price(r.sym, k.High),
+		LowPrice: f.price(r.sym, k.Low), ClosePrice: f.price(r.sym, k.Close),
+		Volume: f.volume(r.sym, k.Volume), QuoteVolume: f.quote(r.sym, k.Quote),
+		TakerBuyBaseVolume: f.volume(r.sym, k.BuyVolume), TakerBuyQuoteVolume: f.quote(r.sym, k.BuyQuote),
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"strconv"
 
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/sbe"
 	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
@@ -36,6 +37,15 @@ func (r avgPrice) AppendJSON(dst []byte, microseconds bool) []byte {
 	return append(dst, '}')
 }
 
+// AppendSBE always has the time. JSON shows 0 for a symbol that has never
+// traded, and null would stand for -1.
+func (r avgPrice) AppendSBE(dst []byte) ([]byte, error) {
+	return sbe.AveragePriceResponse{
+		Mins: int64(r.Minutes), PriceExponent: sbeExponents.PriceExponent,
+		Price: when(r.Price != 0, r.Price), CloseTime: sbe.Some(sbeTime(r.Time)),
+	}.AppendSBE(dst)
+}
+
 func (a *API) ticker24h(p *params) (int, answer) {
 	sel, mini := p.tickers()
 	weight := 2
@@ -47,7 +57,7 @@ func (a *API) ticker24h(p *params) (int, answer) {
 	}
 	return weight, each(a, sel, tickersOf(true, mini), func(_ context.Context, sym *market.Symbol) (ticker, error) {
 		t, err := view(a.stats, sym, (*stats.View).Day)
-		r := ticker{sym: sym, Ticker: t, mini: mini}
+		r := ticker{sym: sym, Ticker: t, day: true, mini: mini}
 		if err == nil && !mini {
 			r.best = new(market.BBO)
 			_, *r.best, err = a.market.BBO(sym)
@@ -83,6 +93,7 @@ func (a *API) tickerOf(p *params, get func(*stats.View) (stats.Ticker, error)) (
 type ticker struct {
 	sym *market.Symbol
 	stats.Ticker
+	day  bool        // of ticker/24hr, which has its own SBE messages
 	mini bool        // of the type MINI, which has less fields
 	best *market.BBO // only in the full ticker of 24 hours, which has more
 }
@@ -138,6 +149,75 @@ func (r ticker) AppendJSON(dst []byte, microseconds bool) []byte {
 	dst = append(dst, `,"count":`...)
 	dst = strconv.AppendInt(dst, r.Count, 10)
 	return append(dst, '}')
+}
+
+func (r ticker) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	var m sbe.Message
+	switch {
+	case r.day && r.mini:
+		m = sbe.Ticker24hSymbolMiniResponse(r.miniSBE(&f))
+	case r.day:
+		m = sbe.Ticker24hSymbolFullResponse(r.daySBE(&f))
+	case r.mini:
+		m = sbe.TickerSymbolMiniResponse(r.miniSBE(&f))
+	default:
+		m = sbe.TickerSymbolFullResponse(r.fullSBE(&f))
+	}
+	return f.encode(dst, m)
+}
+
+// tickersOf returns the message for several tickers of one kind.
+func tickersOf(day, mini bool) group[ticker] {
+	return func(f *fixed, items []ticker) sbe.Message {
+		switch {
+		case day && mini:
+			return sbe.Ticker24hMiniResponse{Tickers: convert(f, items, ticker.miniSBE)}
+		case day:
+			return sbe.Ticker24hFullResponse{Tickers: convert(f, items, ticker.daySBE)}
+		case mini:
+			return sbe.TickerMiniResponse{Tickers: convert(f, items, ticker.miniSBE)}
+		}
+		return sbe.TickerFullResponse{Tickers: convert(f, items, ticker.fullSBE)}
+	}
+}
+
+func (r ticker) miniSBE(f *fixed) sbe.TickerMini {
+	traded := r.Count != 0
+	return sbe.TickerMini{
+		Exponents: sbeExponents, Symbol: r.sym.Name,
+		OpenPrice: when(traded, f.price(r.sym, r.Open)), HighPrice: when(traded, f.price(r.sym, r.High)),
+		LowPrice: when(traded, f.price(r.sym, r.Low)), LastPrice: when(traded, f.price(r.sym, r.Close)),
+		Volume: f.volume(r.sym, r.Volume), QuoteVolume: f.quote(r.sym, r.Quote),
+		OpenTime: sbeTime(r.T), CloseTime: sbeTime(r.CloseTime),
+		FirstID: when(traded, r.First), LastID: when(traded, r.Last), NumTrades: r.Count,
+	}
+}
+
+func (r ticker) fullSBE(f *fixed) sbe.TickerFull {
+	t, traded := r.miniSBE(f), r.Count != 0
+	return sbe.TickerFull{
+		Exponents: t.Exponents, Symbol: t.Symbol,
+		PriceChange:        when(traded, f.price(r.sym, r.Change())),
+		PriceChangePercent: when(traded, float32(r.ChangePercent())/1000),
+		WeightedAvgPrice:   when(traded, r.AvgPrice(r.sym)),
+		OpenPrice:          t.OpenPrice, HighPrice: t.HighPrice, LowPrice: t.LowPrice, LastPrice: t.LastPrice,
+		Volume: t.Volume, QuoteVolume: t.QuoteVolume, OpenTime: t.OpenTime, CloseTime: t.CloseTime,
+		FirstID: t.FirstID, LastID: t.LastID, NumTrades: t.NumTrades,
+	}
+}
+
+func (r ticker) daySBE(f *fixed) sbe.Ticker24hFull {
+	t, best := r.fullSBE(f), bookTicker{r.sym, *r.best}.sbe(f)
+	return sbe.Ticker24hFull{
+		Exponents: t.Exponents, Symbol: t.Symbol,
+		PriceChange: t.PriceChange, PriceChangePercent: t.PriceChangePercent, WeightedAvgPrice: t.WeightedAvgPrice,
+		PrevClosePrice: when(r.PrevClose != 0, f.price(r.sym, r.PrevClose)), LastQty: f.volume(r.sym, r.LastQty),
+		BidPrice: best.BidPrice, BidQty: best.BidQty, AskPrice: best.AskPrice, AskQty: best.AskQty,
+		OpenPrice: t.OpenPrice, HighPrice: t.HighPrice, LowPrice: t.LowPrice, LastPrice: t.LastPrice,
+		Volume: t.Volume, QuoteVolume: t.QuoteVolume, OpenTime: t.OpenTime, CloseTime: t.CloseTime,
+		FirstID: t.FirstID, LastID: t.LastID, NumTrades: t.NumTrades,
+	}
 }
 
 // appendPercent appends v, which is in thousandths of a percent, in percent with

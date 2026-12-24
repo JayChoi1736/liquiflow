@@ -174,6 +174,17 @@ func (r exchangeInfo) AppendJSON(dst []byte, microseconds bool) []byte {
 	return append(dst, body...)
 }
 
+func (r exchangeInfo) AppendSBE(dst []byte) ([]byte, error) {
+	var f fixed
+	info := sbe.ExchangeInfoResponse{Symbols: convert(&f, r.symbols, r.symbol)}
+	if r.weightLimit > 0 {
+		info.RateLimits = []sbe.RateLimit{{
+			RateLimitType: sbe.RateLimitRequestWeight, Interval: sbe.IntervalMinute, IntervalNum: 1, RateLimit: int64(r.weightLimit),
+		}}
+	}
+	return f.encode(dst, info)
+}
+
 // describe says what the engine does with the symbol. It matches limit and
 // market orders of the simulator and has none of the optional order features.
 func describe(sym *market.Symbol, sets bool) symbolInfo {
@@ -183,7 +194,7 @@ func describe(sym *market.Symbol, sets bool) symbolInfo {
 		BaseCommissionPrecision: market.Decimals, QuoteCommissionPrecision: market.Decimals,
 		OrderTypes:           []string{"LIMIT", "MARKET"},
 		IsSpotTradingAllowed: true,
-		Filters:              filters(sym),
+		Filters:              filtersJSON(sym),
 		Permissions:          []string{}, PermissionSets: [][]string{},
 		DefaultSelfTradePreventionMode: "NONE", AllowedSelfTradePreventionModes: []string{"NONE"},
 	}
@@ -193,26 +204,53 @@ func describe(sym *market.Symbol, sets bool) symbolInfo {
 	return info
 }
 
+// symbol says the same as describe.
+func (r exchangeInfo) symbol(sym *market.Symbol, f *fixed) sbe.SymbolInfo {
+	price, lot, value := filters(f, sym)
+	info := sbe.SymbolInfo{
+		Symbol: sym.Name, Status: sbe.StatusTrading, BaseAsset: sym.Base, QuoteAsset: sym.Quote,
+		BaseAssetPrecision: market.Decimals, QuoteAssetPrecision: market.Decimals,
+		BaseCommissionPrecision: market.Decimals, QuoteCommissionPrecision: market.Decimals,
+		OrderTypes:             sbe.OrderTypeLimit | sbe.OrderTypeMarket,
+		IsSpotTradingAllowed:   true,
+		PegInstructionsAllowed: sbe.Some(false),
+		Filters:                []sbe.Filter{price, lot, value},
+	}
+	if r.sets {
+		info.PermissionSets = [][]string{{spotPermission}}
+	}
+	return info
+}
+
 // filters returns the rules for prices and quantities. The engine has no upper
 // limits. A maximum price of 0 says so. The other two filters have no such
 // value, so they show the largest number that 64 bits hold with 8 decimals.
-func filters(sym *market.Symbol) []any {
-	maxQty := int64(math.MaxInt64)
-	for range market.Decimals - sym.QtyDec {
-		maxQty /= 10
-	}
+func filters(f *fixed, sym *market.Symbol) (price sbe.PriceFilter, lot sbe.LotSizeFilter, value sbe.NotionalFilter) {
+	maxQty := math.MaxInt64 / unit(sym.QtyDec)
 	if sym.QtyStep > 0 {
 		maxQty -= maxQty % sym.QtyStep
 	}
-	price := func(ticks int64) string { return string(market.AppendDecimal(nil, ticks, sym.PxDec)) }
-	qty := func(units int64) string { return string(market.AppendDecimal(nil, units, sym.QtyDec)) }
+	price = sbe.PriceFilter{
+		PriceExponent: sbeExponents.PriceExponent, MinPrice: f.price(sym, sym.MinPx), TickSize: f.price(sym, sym.PxStep),
+	}
+	lot = sbe.LotSizeFilter{
+		QtyExponent: sbeExponents.QtyExponent, MinQty: f.qty(sym, sym.MinQty), MaxQty: f.qty(sym, maxQty), StepSize: f.qty(sym, sym.QtyStep),
+	}
+	value = sbe.NotionalFilter{
+		PriceExponent: sbeExponents.PriceExponent, MinNotional: f.notional(sym, sym.MinPx, sym.MinQty), MaxNotional: math.MaxInt64,
+	}
+	return price, lot, value
+}
+
+func filtersJSON(sym *market.Symbol) []any {
+	price, lot, value := filters(new(fixed), sym)
+	text := func(v int64) string { return string(market.AppendDecimal(nil, v, market.Decimals)) }
 	return []any{
-		priceFilter{"PRICE_FILTER", price(sym.MinPx), price(0), price(sym.PxStep)},
-		lotSize{"LOT_SIZE", qty(sym.MinQty), qty(maxQty), qty(sym.QtyStep)},
+		priceFilter{"PRICE_FILTER", text(price.MinPrice), text(price.MaxPrice), text(price.TickSize)},
+		lotSize{"LOT_SIZE", text(lot.MinQty), text(lot.MaxQty), text(lot.StepSize)},
 		notional{
-			FilterType:  "NOTIONAL",
-			MinNotional: string(sym.AppendNotional(nil, sym.MinPx, sym.MinQty)),
-			MaxNotional: string(market.AppendDecimal(nil, math.MaxInt64, market.Decimals)),
+			"NOTIONAL", text(value.MinNotional), value.ApplyMinToMarket,
+			text(value.MaxNotional), value.ApplyMaxToMarket, int(value.AvgPriceMins),
 		},
 	}
 }
