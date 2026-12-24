@@ -312,6 +312,11 @@ func TestReturnRateLimits(t *testing.T) {
 		c.ask(`{"id":10,"method":"ping","params":{"returnRateLimits":0}}`, `{"id":10,`+wrong+`}`)
 		c = g.dial("?returnRateLimits=true")
 		c.ask(`{"id":11,"method":"ping"}`, `{"id":11,"status":200,"result":{},`+usage(47)+`}`)
+		// Statistics cost 4 for each of the two symbols, also if the status excludes them.
+		c.ask(`{"id":12,"method":"ticker.tradingDay","params":{"symbolStatus":"HALT"}}`, `{"id":12,"status":200,"result":[],`+usage(55)+`}`)
+		c.ask(`{"id":13,"method":"ticker","params":{"symbolStatus":"HALT"}}`, `{"id":13,"status":200,"result":[],`+usage(63)+`}`)
+		c.ask(`{"id":14,"method":"ticker","params":{"windowSize":"1h"}}`,
+			`{"id":14,"status":400,"error":{"code":-1102,"msg":"This path needs the parameter symbol or symbols or symbolStatus."},`+usage(67)+`}`)
 
 		unlimited := serveAPI(t, newAPI(t, Options{Registry: instant(nil)}, twoSymbols...)).dial("")
 		unlimited.ask(`{"id":1,"method":"ping"}`, `{"id":1,"status":200,"result":{},"rateLimits":[]}`)

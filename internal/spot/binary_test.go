@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -266,6 +267,37 @@ func TestSameValues(t *testing.T) {
 	}
 }
 
+// REST wants the names of the symbols for these statistics, the WebSocket API
+// does not.
+func TestTickersOfAllSymbols(t *testing.T) {
+	forms := forms(t, newLogAPI(t, nil, midnight...))
+	for _, tt := range []struct {
+		path    string
+		params  args
+		symbols int
+	}{
+		{"ticker/tradingDay", args{}, 2},
+		{"ticker/tradingDay", args{"symbolStatus": "TRADING", "timeZone": "8"}, 2},
+		{"ticker/tradingDay", args{"symbolStatus": "HALT"}, 0},
+		{"ticker/tradingDay", args{"symbolStatus": "HALT", "type": "MINI"}, 0},
+		{"ticker", args{"symbolStatus": "TRADING", "windowSize": "3m"}, 2},
+		{"ticker", args{"symbolStatus": "TRADING", "type": "MINI"}, 2},
+		{"ticker", args{"symbolStatus": "BREAK"}, 0},
+	} {
+		named := args{"symbols": bothSymbols}
+		maps.Copy(named, tt.params)
+		want := forms[0].ask(t, tt.path, named)
+		if items, _ := want.([]any); len(items) != tt.symbols {
+			t.Fatalf("%s %v: %v, want %d symbols", tt.path, named, want, tt.symbols)
+		}
+		for _, f := range forms[2:] {
+			if got := f.ask(t, tt.path, tt.params); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: %s %v\n got %v\nwant %v", f.name, tt.path, tt.params, got, want)
+			}
+		}
+	}
+}
+
 // sameClock requires a time that is at most a minute after that of an earlier
 // answer.
 func sameClock(t *testing.T, got, earlier any) {
@@ -334,6 +366,9 @@ func TestSBEHeaders(t *testing.T) {
 		check([]string{onlySBE}, tt.schema, true, tt.code)
 		check([]string{"application/sbe, application/json"}, tt.schema, false, 0)
 		check([]string{"application/sbe", "application/json"}, tt.schema, false, 0)
+		check([]string{"application/sbe, application/json;q=0"}, tt.schema, true, tt.code)
+		check([]string{"application/json;q=0.001, application/sbe"}, tt.schema, false, 0)
+		check([]string{"application/json, application/sbe;q=0"}, tt.schema, false, 0)
 	}
 
 	for _, tt := range []struct {
@@ -350,6 +385,13 @@ func TestSBEHeaders(t *testing.T) {
 		{[]string{"APPLICATION/SBE"}, true},
 		{[]string{"application/sbe;q=0.9"}, true},
 		{[]string{"application/json;q=0.5, Application/Sbe; q=1.0"}, true},
+		{[]string{"application/sbe;q=0.001"}, true},
+		{[]string{"application/sbe, application/json;q=0"}, true},
+		// A weight of 0 refuses the form.
+		{[]string{"application/json, application/sbe;q=0"}, false},
+		{[]string{"application/json", "application/sbe; Q=0.000"}, false},
+		{[]string{"application/sbe;q=0"}, false},
+		{[]string{"application/sbe;q=0, application/json;q=0"}, false},
 	} {
 		check(tt.accept, []string{"3:5"}, tt.inSBE, 0)
 	}
