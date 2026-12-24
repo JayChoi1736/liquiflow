@@ -55,6 +55,8 @@ func main() {
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 		source        = flag.String("source", "", "serve the spot API for this source only: the one that liquiflow-engine --id-file-create has printed, or \"any\" for local trials (empty turns the spot API off)")
 		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")
+		restWeight    = flag.Int("rest-weight-limit", spot.DefaultWeightLimit, "request weight that a client IP may use per minute in the spot API; 0 for no limit")
+		proxies       = flag.String("trusted-proxies", "", "comma-separated networks of the load balancers whose X-Forwarded-For header is believed, e.g. 10.0.0.0/8")
 		limits        wsConfig
 	)
 	limits.flags(flag.CommandLine)
@@ -89,6 +91,16 @@ func main() {
 		slog.Error("bad limits", "err", err)
 		os.Exit(2)
 	}
+	if *restWeight < 0 {
+		slog.Error("-rest-weight-limit must not be negative")
+		os.Exit(2)
+	}
+	trusted, err := parseNetworks(*proxies)
+	if err != nil {
+		slog.Error("bad -trusted-proxies", "err", err)
+		os.Exit(2)
+	}
+	limits.TrustedProxies = trusted
 
 	// ctx ends the feed. After a signal, the streams still get data until
 	// their connections are closed.
@@ -136,6 +148,7 @@ func main() {
 		state := market.NewState(srv.Streams, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge})
 		srv.Streams.State = state
 		srv.Market = state
+		srv.Spot = spot.New(state, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted, Memory: limits.RequestMemory})
 		go state.Watch(ctx)
 		if src != nil {
 			events := market.NewLog(state, kafkaOpts, *kafkaTopic, *kafkaCPTopic)

@@ -1,11 +1,9 @@
 package spot
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -111,6 +109,35 @@ func TestQuietMarket(t *testing.T) {
 	c.want(`{"e":"depthUpdate","E":1798074012000,"s":"BTCUSDT","U":501,"u":501,"b":[],"a":[]}`, strings.Replace(book, "500", "501", 1))
 }
 
+// Each partial depth stream has its number of levels, the best ones first.
+func TestPartialDepth(t *testing.T) {
+	g := serving(t, nil)
+	var bids, asks []string
+	for i := range 25 {
+		bids = append(bids, fmt.Sprintf("[%d,%d]", 6499800-i, 10+i))
+		asks = append(asks, fmt.Sprintf("[%d,%d]", 6500200+i, 10+i))
+	}
+	g.event(0, "level", `,"sym":"BTC-USD","u":501,"bids":[`+strings.Join(bids, ",")+`],"asks":[`+strings.Join(asks, ",")+`]`)
+	c := g.dial("/stream?streams=btcusdt@depth5@100ms/btcusdt@depth10@100ms/btcusdt@depth20@100ms/btcusdt@depth5/btcusdt@depth10/btcusdt@depth20")
+	g.event(time.Second, "heartbeat", "")
+	// Two bids and one ask of the first book are better than all of these.
+	for _, tt := range []struct{ stream, lastBid, lastAsk string }{
+		{"btcusdt@depth5@100ms", `["64997.98000000","0.00012000"]`, `["65002.03000000","0.00013000"]`},
+		{"btcusdt@depth10@100ms", `["64997.93000000","0.00017000"]`, `["65002.08000000","0.00018000"]`},
+		{"btcusdt@depth20@100ms", `["64997.83000000","0.00027000"]`, `["65002.18000000","0.00028000"]`},
+		{"btcusdt@depth5", `["64997.98000000","0.00012000"]`, `["65002.03000000","0.00013000"]`},
+		{"btcusdt@depth10", `["64997.93000000","0.00017000"]`, `["65002.08000000","0.00018000"]`},
+		{"btcusdt@depth20", `["64997.83000000","0.00027000"]`, `["65002.18000000","0.00028000"]`},
+	} {
+		got := c.read()
+		begin := `{"stream":"` + tt.stream + `","data":{"lastUpdateId":501,"bids":[["65000.00000000","0.00030000"],["64999.00000000","0.00010000"],["64998.00000000","0.00010000"],`
+		middle := tt.lastBid + `],"asks":[["65001.00000000","0.00020000"],["65002.00000000","0.00010000"],`
+		if !strings.HasPrefix(got, begin) || !strings.Contains(got, middle) || !strings.HasSuffix(got, tt.lastAsk+`]}}`) {
+			t.Errorf("%s: got %s", tt.stream, got)
+		}
+	}
+}
+
 func TestControlReplies(t *testing.T) {
 	g := serving(t, func(o *fanout.Options) { o.MaxStreams = 3 })
 	g.streams.MaxMessages = 0
@@ -119,13 +146,13 @@ func TestControlReplies(t *testing.T) {
 	for _, path := range []string{"/ws", "/stream"} {
 		c := g.dial(path)
 		for _, tt := range [][2]string{
-			{`{"method":"LIST_SUBSCRIPTIONS","id":3}`, `{"result":[],"id":3}`},
-			{`{"method":"SUBSCRIBE","params":["btcusdt@aggTrade","btcusdt@depth"],"id":-9223372036854775808}`, `{"result":null,"id":-9223372036854775808}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":40}`, `{"result":[],"id":40}`},
+			{`{"method":"SUBSCRIBE","params":["ethusdt@aggTrade","btcusdt@depth"],"id":-9223372036854775808}`, `{"result":null,"id":-9223372036854775808}`},
 			{`{"method":"SUBSCRIBE","params":["btcusdt@depth"],"id":"` + long + `"}`, `{"result":null,"id":"` + long + `"}`},
 			{`{"method":"SUBSCRIBE","params":[],"id":null}`, `{"result":null,"id":null}`},
 			{`{"id":9223372036854775807,"params":["ethusdt@trade","btcusdt@depth"],"method":"UNSUBSCRIBE"}`, `{"result":null,"id":9223372036854775807}`},
 			{`{"method":"UNSUBSCRIBE","params":["nothing"],"id":"0f0d3c52-2bb9-4e0b-8c43-27a3c3ee1a0b"}`, `{"result":null,"id":"0f0d3c52-2bb9-4e0b-8c43-27a3c3ee1a0b"}`},
-			{`{"method":"LIST_SUBSCRIPTIONS","params":[],"id":3}`, `{"result":["btcusdt@aggTrade"],"id":3}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","params":[],"id":41}`, `{"result":["ethusdt@aggTrade"],"id":41}`},
 
 			// The rows of the documented table of errors, in its order.
 			{`{"method":"SET_PROPERTY","params":["combine",true],"id":5}`, `{"code":0,"msg":"Unknown property","id":5}`},
@@ -164,8 +191,8 @@ func TestControlReplies(t *testing.T) {
 			{`{"method":"SUBSCRIBE","params":["btcusdt@trade","btcusdt@depth","ethusdt@depth"],"id":7}`, `{"code":2,"msg":"Invalid request: too many streams, the limit is 3 for each connection","id":7}`},
 
 			// No error has changed anything.
-			{`{"method":"LIST_SUBSCRIPTIONS","id":8}`, `{"result":["btcusdt@aggTrade"],"id":8}`},
-			{`{"method":"GET_PROPERTY","params":["combined"],"id":2}`, fmt.Sprintf(`{"result":%t,"id":2}`, path == "/stream")},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":8}`, `{"result":["ethusdt@aggTrade"],"id":8}`},
+			{`{"method":"GET_PROPERTY","params":["combined"],"id":42}`, fmt.Sprintf(`{"result":%t,"id":42}`, path == "/stream")},
 		} {
 			c.ask(tt[0], tt[1])
 		}
@@ -216,8 +243,8 @@ func TestRefusedRequests(t *testing.T) {
 		{g, "/stream?streams=btcusdt@trade//btcusdt@depth", 400, `{"code":2,"msg":"Invalid request: unknown stream \"\""}`},
 		{g, "/stream?streams=btcusdt@trade/btcusdt@depth/btcusdt@depth5", 400, `{"code":2,"msg":"Invalid request: too many streams, the limit is 2 for each connection"}`},
 		{g, "/ws?timeUnit=second", 400, `{"code":2,"msg":"Invalid request: unknown timeUnit \"second\""}`},
-		{starting, "/ws/btcusdt@trade", 503, `{"code":-1001,"msg":"Market data is not available at the moment. Try again."}`},
-		{starting, "/stream", 503, `{"code":-1001,"msg":"Market data is not available at the moment. Try again."}`},
+		{starting, "/ws/btcusdt@trade", 503, `{"code":-1001,"msg":"The market data is not available right now. Try again."}`},
+		{starting, "/stream", 503, `{"code":-1001,"msg":"The market data is not available right now. Try again."}`},
 	} {
 		_, resp, err := websocket.Dial(t.Context(), tt.g.url+tt.path, nil)
 		if err == nil || resp == nil || resp.StatusCode != tt.status {
@@ -238,7 +265,9 @@ func TestTooManyMessages(t *testing.T) {
 	for i := range 5 {
 		c.ask(fmt.Sprintf(`{"method":"LIST_SUBSCRIPTIONS","id":%d}`, i), fmt.Sprintf(`{"result":[],"id":%d}`, i))
 	}
-	c.send(`{"method":"LIST_SUBSCRIPTIONS","id":5}`)
+	for range 6 { // in less than a second, also if the ones above took longer
+		_ = c.conn.Write(c.Context(), websocket.MessageText, []byte(`{"method":"LIST_SUBSCRIPTIONS","id":5}`))
+	}
 	c.wantClose(websocket.StatusPolicyViolation)
 }
 
@@ -277,58 +306,4 @@ func TestRemovedSymbol(t *testing.T) {
 	btc.want(`{"e":"depthUpdate","E":1798074011001,"s":"BTCUSDT","U":501,"u":520,"b":[],"a":[]}`)
 	both.wantClose(websocket.StatusServiceRestart)
 	btc.ask(`{"method":"SUBSCRIBE","params":["ethusdt@trade"],"id":1}`, `{"code":2,"msg":"Invalid request: unknown stream \"ethusdt@trade\"","id":1}`)
-}
-
-func TestDrain(t *testing.T) {
-	g := serving(t, nil)
-	const window = 200 * time.Millisecond
-	clients := map[string]*client{
-		`{"e":"serverShutdown","E":%d,"T":%d}`:                                        g.dial("/ws/btcusdt@trade"),
-		`{"stream":"!serverShutdown","data":{"e":"serverShutdown","E":%d,"T":%d}}`:    g.dial("/stream"),
-		`{"stream":"!serverShutdown","data":{"e":"serverShutdown","E":%d,"T":%d}}   `: g.dial("/stream?timeUnit=MICROSECOND"),
-	}
-	before := time.Now()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		g.streams.Drain(t.Context(), 50*time.Millisecond, window)
-	}()
-	for format, c := range clients {
-		var m struct {
-			Data *json.RawMessage
-			Type string `json:"e"`
-			E, T int64
-		}
-		msg := c.read()
-		if err := json.Unmarshal([]byte(msg), &m); err != nil {
-			t.Fatal(err)
-		}
-		if m.Data != nil {
-			if err := json.Unmarshal(*m.Data, &m); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if want := fmt.Sprintf(strings.TrimSpace(format), m.E, m.T); msg != want {
-			t.Errorf("got %s, want %s", msg, want)
-		}
-		unit := time.Millisecond
-		if strings.HasSuffix(format, " ") {
-			unit = time.Microsecond
-		}
-		if from := before.UnixNano() / int64(unit); m.E < from || m.E > from+int64(5*time.Second/unit) || m.T-m.E != int64(window/unit) {
-			t.Errorf("%s: the notice was sent after %d", msg, from)
-		}
-		if !g.streams.Draining() {
-			t.Error("Draining is false")
-		}
-		c.wantClose(websocket.StatusGoingAway)
-	}
-	<-done
-	rec := httptest.NewRecorder()
-	mux := http.NewServeMux()
-	g.streams.Handle(mux)
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ws", nil))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Errorf("a connection after the end gets status %d", rec.Code)
-	}
 }

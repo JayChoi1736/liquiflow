@@ -1,6 +1,6 @@
 # Spot market data API: architecture
 
-This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. It is a design. Of the new endpoints, the streams of trades and of the order book exist (`streams-1` in the [work items](#work-items)). Nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
+This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1` and `streams-1` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
 
 The contract is the public [Binance Spot documentation](https://github.com/binance/binance-spot-api-docs), read at commit `0bdd70b9b4dc52631819a1cb57be5949602e0770` (2026-12-23). That repository has no license, so liquiflow links to it and never copies its schemas, payloads or text.
 
@@ -762,6 +762,8 @@ A 24-hour volume that is too low looks correct, so an error is better.
 
 A client message is limited to 64 KiB, which is enough for 1,024 stream names. A longer one closes the connection with 1009. The minute to complete a message above 512 bytes ([section 3](#3-fan-out)) is a constant as well. The weights of the endpoints are in the [tables below](#rest).
 
+The request weight counts per minute of the gateway's clock, and `Retry-After` is the number of seconds until the next minute. A request that gets 429 adds nothing. A wrong request adds its weight like a correct one. A client has 10 seconds to read a REST reply, because the reply counts against `-request-memory` until then.
+
 `-trusted-proxies` lists the networks whose `X-Forwarded-For` header is believed. Behind a load balancer it is required. Without it all clients share one IP and the 301st connection in 5 minutes is refused. An IPv6 client is counted by its /64 network.
 
 **Why.** Each gateway counts alone, in memory. The limits protect one gateway, and one gateway's memory is what they must protect.
@@ -785,7 +787,7 @@ sequenceDiagram
   O->>G: SIGTERM
   G->>L: /readyz answers 503
   Note over G: 5 s, new upgrades get 503
-  G->>C: serverShutdown, T = planned end
+  G->>C: serverShutdown, T = end of this connection
   Note over G,C: 30 s, connections close evenly with 1001
   C->>L: reconnect
   L->>C: gateway B, same IDs
@@ -1264,7 +1266,7 @@ func (r *Registry) StopAccepting()
 
 // Drain sends each connection its own form of serverShutdown and closes them
 // evenly over the window. Without a notice it only closes them.
-func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration)
+func (r *Registry) Drain(ctx context.Context, notice func(c *Conn, left time.Duration) *Frame, window time.Duration)
 
 func (r *Registry) Metrics() []metrics.Metric
 
@@ -1287,12 +1289,32 @@ func (b *Bytes) Reserve(n int) (release func(), ok bool)
 ```go
 package spot
 
-// Query answers one request. REST and the WebSocket API both call it.
-func (a *API) Query(ctx context.Context, method string, p Params) (Result, *Error)
+// Options has the request weight per client and minute, the trusted proxies and
+// the counter behind -request-memory.
+func New(m *market.State, o Options) *API
 
+// ServeHTTP answers /api/v3/*.
+func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request)
+
+// A method checks the parameters of one kind of request and returns its weight
+// and the function that answers it. REST and the WebSocket API use the same
+// methods. A parameter is text, and a list is the text of a JSON array.
+type method struct {
+	params []string
+	plan   func(*API, *params) (weight int, answer answer)
+}
+
+type answer func(context.Context) (Result, error)
+
+// Error has the HTTP status and the code and msg of the body.
+type Error struct {
+	Status, Code int
+	Msg          string
+}
+
+// Result gets sbe.Message as well when the work item ws-api adds SBE.
 type Result interface {
 	AppendJSON(dst []byte, microseconds bool) []byte
-	sbe.Message // AppendSBE(dst []byte) ([]byte, error)
 }
 ```
 
@@ -1355,7 +1377,26 @@ These conventions apply to all work items.
 | `/api/v3/orderList` and `/api/v3/orderList/oco`, `/oto`, `/otoco`, `/opo`, `/opoco`, `/api/v3/sor/order`, `/api/v3/sor/order/test` | excluded | | Market data only. |
 | `/api/v3/account`, `/api/v3/account/commission`, `/api/v3/allOrders`, `/api/v3/allOrderList`, `/api/v3/openOrderList`, `/api/v3/myTrades`, `/api/v3/myAllocations`, `/api/v3/myFilters`, `/api/v3/myPreventedMatches`, `/api/v3/rateLimit/order`, `/api/v3/order/amendments` | excluded | | There are no accounts. |
 
-Excluded paths answer HTTP 404 with a JSON error body.
+Excluded paths answer HTTP 404 with a JSON error body and the code -1020. Another method than `GET` or `HEAD` on a supported path gets 405 with the same code.
+
+The documentation leaves some points open. liquiflow decides them as follows.
+
+| Point | Decision |
+|---|---|
+| Unknown parameter | -1104, or -1101 on a path without parameters |
+| Parameter sent twice | -1101 |
+| Empty parameter | -1105. A mandatory one that is missing gets -1102. |
+| `symbols` that is no JSON array of strings, or a name with other characters than a symbol can have | -1100. A well-formed name that does not exist gets -1121. The documentation also has -1135 for bad JSON, but [a report about the live API](https://caso2.com/python-binance-jp-api/) shows -1100 for such a list. |
+| `limit` of 0, with other characters than digits, or above 2^31 - 1 | -1130, -1100, -1018 |
+| `limit` above the maximum | The maximum counts. The documentation says so for `depth`, and `trades` does the same. |
+| Order of several symbols | That of `exchangeInfo`, also if the request names them in another order |
+| A symbol without a trade, or without one side of the book | Price and quantity `0.00000000` |
+| `msg` | Our own text. Programs must look at `code`. |
+| `rateLimits` | Only `REQUEST_WEIGHT`, because no other documented limit exists here |
+| `orderTypes` and the flags of a symbol | What the simulated engine matches: limit and market orders, and none of the optional features |
+| `maxPrice` | 0, which means no maximum |
+| `maxQty`, `maxNotional` | The engine has no maximum. These fields have no value for that, so they show the largest number that 64 bits hold with 8 decimals. |
+| `ping` and `time` while the gateway [refuses](#rules-for-a-gateway) | 503 with -1001, like every other path |
 
 ### JSON streams
 
@@ -1390,6 +1431,7 @@ The replies to control messages have the documented form. Binance shows the `id`
 | `SUBSCRIBE` while the gateway cannot prove within 1 second that its data is current | Error with code -1001 and the `id`. If the gateway refuses at once ([rule 7](#rules-for-a-gateway)), the connection is closed instead |
 | `UNSUBSCRIBE` with a stream that the connection does not have | `"result":null`, because the result is the one that the client wants |
 | Several streams in `/ws/<stream>`, separated by slashes | The connection gets all of them, as after `SUBSCRIBE` |
+| Start of the streams in a URL | A moment after the 101 response. Events in between are not sent. The reply to `SUBSCRIBE` comes after the start. |
 | `id` with hyphens or underscores | Accepted, because a UUID with 36 characters has hyphens |
 | Other values of `timeUnit` | HTTP 400 |
 | `Origin` header | Ignored. The data is public, and there are no cookies. |

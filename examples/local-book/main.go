@@ -110,7 +110,11 @@ func (c *client) follow(ctx context.Context) error {
 	// 3 and 4. Get a snapshot that is not older than the first update.
 	s, err := c.snapshot(ctx)
 	for ; err == nil && s.LastUpdateID < u.FirstID; s, err = c.snapshot(ctx) {
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case err := <-ended:
+			return err
+		case <-time.After(minBackoff):
+		}
 	}
 	if err != nil {
 		return err
@@ -170,5 +174,6 @@ func (c *client) snapshot(ctx context.Context) (s snapshot, err error) {
 	if resp.StatusCode != http.StatusOK {
 		return s, fmt.Errorf("the snapshot failed: %s", resp.Status)
 	}
-	return s, json.NewDecoder(resp.Body).Decode(&s)
+	err = json.NewDecoder(resp.Body).Decode(&s)
+	return s, err
 }

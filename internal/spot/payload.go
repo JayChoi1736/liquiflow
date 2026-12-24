@@ -54,15 +54,8 @@ func (y *symbolStreams) appendDepthUpdate(dst []byte, b *depthBatch, unit time.D
 	dst = y.appendEvent(dst, "depthUpdate", b.time, unit)
 	dst = appendInt(dst, `,"U":`, b.first)
 	dst = appendInt(dst, `,"u":`, b.last)
-	dst = y.appendLevels(append(dst, `,"b":`...), b.bids)
-	dst = y.appendLevels(append(dst, `,"a":`...), b.asks)
-	return append(dst, '}')
-}
-
-func (y *symbolStreams) appendPartialDepth(dst []byte, u int64, bids, asks []market.Level) []byte {
-	dst = appendInt(dst, `{"lastUpdateId":`, u)
-	dst = y.appendLevels(append(dst, `,"bids":`...), bids)
-	dst = y.appendLevels(append(dst, `,"asks":`...), asks)
+	dst = appendLevels(append(dst, `,"b":`...), y.sym, b.bids)
+	dst = appendLevels(append(dst, `,"a":`...), y.sym, b.asks)
 	return append(dst, '}')
 }
 
@@ -89,17 +82,6 @@ func appendTradeEnd(dst []byte, ts int64, buyerMaker bool, unit time.Duration) [
 
 func (y *symbolStreams) appendPxQty(dst []byte, px, qty int64) []byte {
 	return append(y.appendDecimals(dst, `,"p":"`, px, `","q":"`, qty), '"')
-}
-
-func (y *symbolStreams) appendLevels(dst []byte, levels []market.Level) []byte {
-	dst = append(dst, '[')
-	for i, l := range levels {
-		if i > 0 {
-			dst = append(dst, ',')
-		}
-		dst = append(y.appendDecimals(dst, `["`, l.Px, `","`, l.Qty), `"]`...)
-	}
-	return append(dst, ']')
 }
 
 func (y *symbolStreams) appendDecimals(dst []byte, beforePx string, px int64, beforeQty string, qty int64) []byte {

@@ -1,0 +1,138 @@
+// Package spot serves the spot market data API over HTTP and WebSocket. Its
+// paths, parameters, field names, control messages and error codes are those of
+// rest-api.md and web-socket-streams.md in
+// https://github.com/binance/binance-spot-api-docs. The data is that of
+// internal/market and never comes from Binance. The design is in
+// docs/spot-api-architecture.md.
+package spot
+
+import (
+	"context"
+	"encoding/json"
+	"net/netip"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/JayChoi1736/liquiflow/internal/budget"
+	"github.com/JayChoi1736/liquiflow/internal/market"
+)
+
+// DefaultWeightLimit is the documented request weight of a client per minute.
+const DefaultWeightLimit = 6000
+
+// Options are the limits of the API.
+type Options struct {
+	WeightLimit    int            // per client IP and minute, 0 for none
+	TrustedProxies []netip.Prefix // whose X-Forwarded-For header is believed
+	Memory         *budget.Bytes  // replies that clients have not read yet
+}
+
+// API answers requests from the state of one gateway.
+type API struct {
+	market  *market.State
+	opts    Options
+	weights weights
+}
+
+// New returns the API for the state m.
+func New(m *market.State, o Options) *API {
+	return &API{market: m, opts: o, weights: weights{limit: o.WeightLimit}}
+}
+
+// Result is a successful answer.
+type Result interface {
+	// AppendJSON appends the answer. Its times are in milliseconds or in
+	// microseconds.
+	AppendJSON(dst []byte, microseconds bool) []byte
+}
+
+// method is one kind of request. plan checks the parameters and returns what
+// the request costs, also if they are wrong, and how to answer it.
+type method struct {
+	params []string
+	plan   func(*API, *params) (weight int, answer answer)
+}
+
+type answer func(context.Context) (Result, error)
+
+func (a *API) plan(m method, values map[string]string) (int, answer, error) {
+	p := &params{values: values}
+	p.only(m.params)
+	weight, answer := m.plan(a, p)
+	if p.err != nil {
+		return weight, nil, p.err
+	}
+	return weight, answer, nil
+}
+
+// find returns the symbols that sel names, in the order of the engine. Every
+// answer about the market begins here, because the data must first be as new as
+// what the client can have seen on another gateway.
+func (a *API) find(ctx context.Context, sel selection) ([]*market.Symbol, error) {
+	if err := a.market.Sync(ctx); err != nil {
+		return nil, err
+	}
+	all := a.market.Symbols()
+	found := all
+	if sel.names != nil {
+		found = slices.DeleteFunc(all, func(s *market.Symbol) bool { return !slices.Contains(sel.names, s.Name) })
+		if len(found) < len(sel.names) {
+			return nil, badRequest(codeBadSymbol, "No symbol has this name.")
+		}
+	}
+	if sel.status != "" && sel.status != trading {
+		if sel.single {
+			return nil, badRequest(codeStatusMismatch, "The status of the symbol is not %s.", sel.status)
+		}
+		return nil, nil
+	}
+	return found, nil
+}
+
+// each answers with one object for each symbol. They are in an array unless the
+// request has named its symbol with the parameter symbol.
+func (a *API) each(sel selection, get func(*market.Symbol) (Result, error)) answer {
+	return func(ctx context.Context) (Result, error) {
+		symbols, err := a.find(ctx, sel)
+		if err != nil {
+			return nil, err
+		}
+		results := make(array, len(symbols))
+		for i, sym := range symbols {
+			if results[i], err = get(sym); err != nil {
+				return nil, err
+			}
+		}
+		if sel.single {
+			return results[0], nil
+		}
+		return results, nil
+	}
+}
+
+type array []Result
+
+func (r array) AppendJSON(dst []byte, microseconds bool) []byte {
+	dst = append(dst, '[')
+	for i, item := range r {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = item.AppendJSON(dst, microseconds)
+	}
+	return append(dst, ']')
+}
+
+// appendTime appends the Unix time ns, which is in nanoseconds.
+func appendTime(dst []byte, ns int64, microseconds bool) []byte {
+	if microseconds {
+		return strconv.AppendInt(dst, ns/int64(time.Microsecond), 10)
+	}
+	return strconv.AppendInt(dst, ns/int64(time.Millisecond), 10)
+}
+
+func appendString(dst []byte, s string) []byte {
+	quoted, _ := json.Marshal(s)
+	return append(dst, quoted...)
+}

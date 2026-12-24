@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +12,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,7 +99,7 @@ func newExchange(t *testing.T, kafka bool, gateways int) *exchange {
 		g.streams.State = g.state
 		mux := http.NewServeMux()
 		g.streams.Handle(mux)
-		mux.HandleFunc("GET /api/v3/depth", g.depth)
+		mux.Handle(spot.Prefix, spot.New(g.state, spot.Options{}))
 		g.Server = httptest.NewServer(mux)
 		t.Cleanup(g.Close)
 		x.gateways = append(x.gateways, g)
@@ -121,30 +119,6 @@ func newExchange(t *testing.T, kafka bool, gateways int) *exchange {
 		address.Close()
 	})
 	return x
-}
-
-// depth serves the snapshot from the state behind the streams.
-func (g *gateway) depth(w http.ResponseWriter, r *http.Request) {
-	err := g.state.Sync(r.Context())
-	for _, sym := range g.state.Symbols() {
-		if err != nil || sym.Name != r.FormValue("symbol") {
-			continue
-		}
-		limit, _ := strconv.Atoi(r.FormValue("limit"))
-		u, bids, asks, err := g.state.Depth(sym, limit)
-		if err != nil {
-			break
-		}
-		levels := func(side []market.Level) (out []level) {
-			for _, l := range side {
-				out = append(out, level{decimal(l.Px, sym.PxDec), decimal(l.Qty, sym.QtyDec)})
-			}
-			return out
-		}
-		_ = json.NewEncoder(w).Encode(snapshot{u, levels(bids), levels(asks)})
-		return
-	}
-	http.Error(w, "", http.StatusServiceUnavailable)
 }
 
 func decimal(v int64, dec int) string { return string(market.AppendDecimal(nil, v, dec)) }

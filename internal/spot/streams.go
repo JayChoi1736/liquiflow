@@ -1,6 +1,3 @@
-// Package spot serves the spot market data API. Its contract is the public
-// documentation at https://github.com/binance/binance-spot-api-docs. The design
-// is in docs/spot-api-architecture.md.
 package spot
 
 import (
@@ -70,7 +67,7 @@ type Streams struct {
 // symbolStreams has the streams of one symbol and its open depth batches.
 type symbolStreams struct {
 	sym     *market.Symbol
-	quoted  string // its name in JSON
+	quoted  []byte // its name in JSON
 	trade   *stream
 	agg     *stream
 	ticker  *stream
@@ -101,9 +98,10 @@ func (s *Streams) of(sym *market.Symbol) *symbolStreams {
 	}
 	open := func(kind string) *stream {
 		st := s.stream(sym, kind)
-		return &stream{st, `{"stream":` + quote(st.Name()) + `,"data":`}
+		head := appendString([]byte(`{"stream":`), st.Name())
+		return &stream{st, string(head) + `,"data":`}
 	}
-	y := &symbolStreams{sym: sym, quoted: quote(sym.Name), trade: open("trade"), agg: open("aggTrade"), ticker: open("bookTicker")}
+	y := &symbolStreams{sym: sym, quoted: appendString(nil, sym.Name), trade: open("trade"), agg: open("aggTrade"), ticker: open("bookTicker")}
 	for _, window := range []time.Duration{time.Second, 100 * time.Millisecond} {
 		suffix := ""
 		if window == 100*time.Millisecond {
@@ -124,11 +122,6 @@ func (s *Streams) of(sym *market.Symbol) *symbolStreams {
 
 func (s *Streams) stream(sym *market.Symbol, kind string) *fanout.Stream {
 	return s.Registry.Stream(strings.ToLower(sym.Name)+"@"+kind, kinds[kind])
-}
-
-func quote(s string) string {
-	b, _ := json.Marshal(s) // a string cannot fail
-	return string(b)
 }
 
 // publish sends one payload. encode appends it with the times in this unit.
@@ -184,17 +177,13 @@ func (s *Streams) endBatch(y *symbolStreams, b *depthBatch) {
 		s.publish(b.diff, func(dst []byte, unit time.Duration) []byte { return y.appendDepthUpdate(dst, b, unit) })
 		b.first, b.bids, b.asks = 0, b.bids[:0], b.asks[:0]
 	}
-	type top struct {
-		u          int64
-		bids, asks []market.Level
-	}
 	// The book is copied only if somebody receives it.
-	book := sync.OnceValue(func() *top {
+	book := sync.OnceValue(func() *depth {
 		u, bids, asks, err := s.State.Depth(y.sym, slices.Max(partialDepths))
 		if err != nil {
 			return nil
 		}
-		return &top{u, bids, asks}
+		return &depth{y.sym, u, bids, asks}
 	})
 	for i, n := range partialDepths {
 		st := b.partial[i]
@@ -204,7 +193,7 @@ func (s *Streams) endBatch(y *symbolStreams, b *depthBatch) {
 				return nil
 			}
 			return s.frame(st, v, func(dst []byte, _ time.Duration) []byte {
-				return y.appendPartialDepth(dst, t.u, t.bids[:min(n, len(t.bids))], t.asks[:min(n, len(t.asks))])
+				return depth{y.sym, t.lastUpdateID, t.bids[:min(n, len(t.bids))], t.asks[:min(n, len(t.asks))]}.AppendJSON(dst, false)
 			})
 		})
 	}
@@ -328,7 +317,7 @@ func (s *Streams) open(w http.ResponseWriter, r *http.Request, v fanout.Variant,
 	// First, so that the client gets nothing older than it has seen on
 	// another gateway.
 	if err := s.State.Sync(r.Context()); err != nil {
-		refuse(w, http.StatusServiceUnavailable, unavailable(nil))
+		refuse(w, http.StatusServiceUnavailable, unavailable(err, nil))
 		return
 	}
 	var names []string
@@ -370,8 +359,8 @@ func (s *Streams) Draining() bool { return s.draining.Load() }
 
 // Drain ends the service before the program stops. It refuses new connections,
 // gives the load balancer the time delay to notice Draining, tells each client
-// when the last connection ends, and closes them evenly over the window. It
-// returns when all are closed or ctx ends.
+// when its connection ends, and closes them evenly over the window. It returns
+// when all are closed or ctx ends.
 func (s *Streams) Drain(ctx context.Context, delay, window time.Duration) {
 	s.draining.Store(true)
 	s.Registry.StopAccepting()
@@ -379,14 +368,14 @@ func (s *Streams) Drain(ctx context.Context, delay, window time.Duration) {
 	case <-time.After(delay):
 	case <-ctx.Done():
 	}
-	t := time.Now()
-	s.Registry.Drain(ctx, func(c *fanout.Conn) *fanout.Frame {
+	s.Registry.Drain(ctx, func(c *fanout.Conn, left time.Duration) *fanout.Frame {
 		ses, ok := c.Session().(*session)
 		if !ok {
 			return nil
 		}
+		t := time.Now()
 		return fanout.NewFrame(false, appendVariant(nil, ses.current(), shutdownHead, func(dst []byte, unit time.Duration) []byte {
-			return appendShutdown(dst, t.UnixNano(), t.Add(window).UnixNano(), unit)
+			return appendShutdown(dst, t.UnixNano(), t.Add(left).UnixNano(), unit)
 		}))
 	}, window)
 }

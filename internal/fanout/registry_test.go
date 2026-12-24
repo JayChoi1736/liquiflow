@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -223,12 +224,16 @@ func TestDrain(t *testing.T) {
 				}
 			}()
 		}
+		var left []time.Duration
 		notice := NewFrame(false, []byte("bye"))
-		r.Drain(t.Context(), func(*Conn) *Frame { return notice }, 30*time.Second)
+		r.Drain(t.Context(), func(_ *Conn, d time.Duration) *Frame { left = append(left, d); return notice }, 30*time.Second)
 		if d := now() - start; d != 30*time.Second {
 			t.Errorf("Drain returned after %v", d)
 		}
 		synctest.Wait()
+		if !slices.Equal(left, closed) {
+			t.Errorf("the notices promise %v, but the connections closed after %v", left, closed)
+		}
 		for i, at := range closed {
 			if want := time.Duration(i+1) * time.Second; at != want {
 				t.Errorf("connection %d closed after %v, want %v", i, at, want)
@@ -249,7 +254,7 @@ func TestDrainStopsWithItsContext(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		r.Drain(ctx, func(*Conn) *Frame { return nil }, time.Hour)
+		r.Drain(ctx, func(*Conn, time.Duration) *Frame { return nil }, time.Hour)
 		if d := now() - start; d != time.Second {
 			t.Errorf("Drain returned after %v", d)
 		}
@@ -260,7 +265,7 @@ func TestDrainWithoutConnections(t *testing.T) {
 	inBubble(t, DefaultOptions(), func(t *testing.T, r *Registry) {
 		start := now()
 		r.StopAccepting()
-		r.Drain(t.Context(), func(*Conn) *Frame { return nil }, time.Hour)
+		r.Drain(t.Context(), func(*Conn, time.Duration) *Frame { return nil }, time.Hour)
 		if now() != start {
 			t.Errorf("Drain waited %v for nobody", now()-start)
 		}
@@ -279,7 +284,7 @@ func TestUpgradeDuringShutdown(t *testing.T) {
 			peer.answerPings()
 		}()
 		start := now()
-		r.Drain(t.Context(), func(*Conn) *Frame { return nil }, time.Minute)
+		r.Drain(t.Context(), func(*Conn, time.Duration) *Frame { return nil }, time.Minute)
 		if d := now() - start; d != time.Second {
 			t.Errorf("Drain returned after %v, want the end of the last upgrade", d)
 		}

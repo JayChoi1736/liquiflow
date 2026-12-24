@@ -52,9 +52,10 @@ func tooManyStreams(limit int, id json.RawMessage) *controlError {
 	return e
 }
 
-// unavailable says that the gateway cannot prove now that its data is current.
-func unavailable(id json.RawMessage) *controlError {
-	return &controlError{Code: -1001, Msg: "Market data is not available at the moment. Try again.", ID: id}
+// unavailable is the refusal of the REST API for data that is not proven.
+func unavailable(err error, id json.RawMessage) *controlError {
+	e := refusal(err)
+	return &controlError{Code: e.Code, Msg: e.Msg, ID: id}
 }
 
 // methods are the control methods. A method returns the result as JSON.
@@ -180,7 +181,7 @@ func (ses *session) subscribe(c *fanout.Conn, req controlRequest) (string, *cont
 	s := ses.streams
 	// As in Streams.open, before the client learns that it is subscribed.
 	if err := s.State.Sync(context.Background()); err != nil {
-		return "", unavailable(req.id)
+		return "", unavailable(err, req.id)
 	}
 	targets, err := s.find(names)
 	if err != nil {
@@ -192,7 +193,7 @@ func (ses *session) subscribe(c *fanout.Conn, req controlRequest) (string, *cont
 	case errors.Is(err, fanout.ErrTooManyStreams):
 		return "", tooManyStreams(s.Registry.Options().MaxStreams, req.id)
 	case err != nil:
-		return "", unavailable(req.id) // the connection ends, so nobody gets this
+		return "", unavailable(err, req.id) // the connection ends, so nobody gets this
 	}
 	return "null", nil
 }

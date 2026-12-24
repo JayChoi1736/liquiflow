@@ -36,7 +36,7 @@ func BenchmarkFrame(b *testing.B) {
 		}},
 		{"bookTicker", y.ticker, func(dst []byte, _ time.Duration) []byte { return y.appendBookTicker(dst, id, best) }},
 		{"depth of 10 levels", y.batches[0].diff, func(dst []byte, unit time.Duration) []byte { return y.appendDepthUpdate(dst, batch, unit) }},
-		{"depth20", y.batches[0].partial[2], func(dst []byte, _ time.Duration) []byte { return y.appendPartialDepth(dst, id, full, full) }},
+		{"depth20", y.batches[0].partial[2], func(dst []byte, _ time.Duration) []byte { return depth{y.sym, id, full, full}.AppendJSON(dst, false) }},
 	} {
 		b.Run(bb.name, func(b *testing.B) {
 			b.ReportAllocs()

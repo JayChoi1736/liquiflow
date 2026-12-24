@@ -1,12 +1,12 @@
 package spot
 
 import (
+	"context"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,11 +16,6 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 )
-
-func TestMain(m *testing.M) {
-	slog.SetDefault(slog.New(slog.DiscardHandler))
-	os.Exit(m.Run())
-}
 
 // second is a full second of engine time.
 const second = int64(1_798_074_011_000_000_000)
@@ -36,6 +31,7 @@ type gateway struct {
 	url     string
 	seq     int
 	epoch   string
+	opening sync.WaitGroup // requests that the handler has not finished
 }
 
 func newGateway(t *testing.T, kafka bool, limits func(*fanout.Options)) *gateway {
@@ -48,12 +44,18 @@ func newGateway(t *testing.T, kafka bool, limits func(*fanout.Options)) *gateway
 	s.State = market.NewState(s, market.Config{Source: market.SourceAny, Kafka: kafka})
 	mux := http.NewServeMux()
 	s.Handle(mux)
-	srv := httptest.NewServer(mux)
+	g := &gateway{T: t, streams: s, epoch: "1"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.opening.Add(1)
+		defer g.opening.Done()
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(func() {
 		s.Registry.CloseAll(1001, "")
 		srv.Close()
 	})
-	return &gateway{T: t, streams: s, url: srv.URL, epoch: "1"}
+	g.url = srv.URL
+	return g
 }
 
 // line applies a line of the engine.
@@ -108,20 +110,29 @@ type client struct {
 	conn *websocket.Conn
 }
 
+// dial returns a connection that has its streams.
 func (g *gateway) dial(path string) *client {
 	g.Helper()
 	conn, _, err := websocket.Dial(g.Context(), g.url+path, &websocket.DialOptions{HTTPHeader: http.Header{"X-Mbx-Apikey": {"ignored"}}})
 	if err != nil {
 		g.Fatal(err)
 	}
+	g.opening.Wait()
 	conn.SetReadLimit(1 << 20)
 	g.Cleanup(func() { _ = conn.CloseNow() })
 	return &client{g.T, conn}
 }
 
+// next reads a message. A test that waits for nothing must not hang.
+func (c *client) next() (websocket.MessageType, []byte, error) {
+	ctx, cancel := context.WithTimeout(c.Context(), 10*time.Second)
+	defer cancel()
+	return c.conn.Read(ctx)
+}
+
 func (c *client) read() string {
 	c.Helper()
-	typ, msg, err := c.conn.Read(c.Context())
+	typ, msg, err := c.next()
 	if err != nil {
 		c.Fatal(err)
 	}
@@ -160,7 +171,7 @@ func (c *client) ask(msg, reply string) {
 func (c *client) wantClose(code websocket.StatusCode) {
 	c.Helper()
 	for {
-		if _, _, err := c.conn.Read(c.Context()); err != nil {
+		if _, _, err := c.next(); err != nil {
 			if got := websocket.CloseStatus(err); got != code {
 				c.Fatalf("the connection ended with %v, want code %d", err, code)
 			}

@@ -61,6 +61,9 @@ type Server struct {
 	Market *market.State
 	// Streams serves /ws and /stream from Market; nil leaves them out.
 	Streams *spot.Streams
+	// Spot answers the paths of the spot API under spot.Prefix; nil turns
+	// them off.
+	Spot http.Handler
 
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
@@ -88,7 +91,15 @@ func (s *Server) Handler() http.Handler {
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(static))
-	return mux
+	if s.Spot == nil {
+		return mux
+	}
+	// The spot API answers every method itself. In the same mux its pattern
+	// would conflict with "GET /".
+	all := http.NewServeMux()
+	all.Handle("/", mux)
+	all.Handle(spot.Prefix, s.Spot)
+	return all
 }
 
 func (s *Server) heartbeat() time.Duration {

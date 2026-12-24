@@ -3,8 +3,6 @@ package main
 import (
 	"errors"
 	"flag"
-	"net/netip"
-	"strings"
 	"time"
 
 	"github.com/JayChoi1736/liquiflow/internal/budget"
@@ -29,7 +27,7 @@ func (c *wsConfig) flags(fs *flag.FlagSet) {
 	o := &c.Options
 	fs.IntVar(&o.MaxStreams, "ws-max-streams", o.MaxStreams, "streams per connection of the spot API; 0 for no limit, as with the other -ws limits")
 	fs.IntVar(&c.maxMessages, "ws-max-messages", 5, "messages per second that a client may send, with ping and pong; more close the connection")
-	fs.IntVar(&o.ConnectLimit, "ws-connect-limit", o.ConnectLimit, "connection attempts per client IP in 5 minutes")
+	fs.IntVar(&o.ConnectLimit, "ws-connect-limit", o.ConnectLimit, "new connections per client IP in 5 minutes")
 	fs.DurationVar(&o.MaxLifetime, "ws-max-lifetime", o.MaxLifetime, "close a connection after this time")
 	fs.DurationVar(&o.PingInterval, "ws-ping-interval", o.PingInterval, "time between two pings")
 	fs.DurationVar(&o.PongTimeout, "ws-pong-timeout", o.PongTimeout, "close a connection that has not answered a ping for this time")
@@ -37,11 +35,7 @@ func (c *wsConfig) flags(fs *flag.FlagSet) {
 	fs.IntVar(&o.AcceptRate, "ws-accept-rate", o.AcceptRate, "new connections per second, for all clients together")
 	fs.DurationVar(&o.MaxQueueAge, "ws-max-queue-age", o.MaxQueueAge, "close a connection that has not taken a message for this time")
 	fs.DurationVar(&o.FlushInterval, "ws-flush-interval", o.FlushInterval, "shortest time between two writes to one connection; messages in between share a write")
-	fs.IntVar(&c.requestMemoryMB, "request-memory", 256, "MiB for long requests and replies of all clients together; 0 for no limit")
-	fs.Func("trusted-proxies", "comma-separated networks whose X-Forwarded-For header is believed, e.g. 10.0.0.0/8", func(s string) (err error) {
-		o.TrustedProxies, err = parseNetworks(s)
-		return err
-	})
+	fs.IntVar(&c.requestMemoryMB, "request-memory", 256, "MiB for long requests and for replies of all clients of the spot API together; 0 for no limit")
 	fs.DurationVar(&c.drain, "drain", 30*time.Second, "after SIGTERM, close the connections of the spot API evenly over this time; 0 closes them at once")
 }
 
@@ -57,20 +51,4 @@ func (c *wsConfig) check() error {
 	}
 	c.RequestMemory = budget.New(int64(c.requestMemoryMB) << 20)
 	return nil
-}
-
-func parseNetworks(s string) (networks []netip.Prefix, err error) {
-	for part := range strings.SplitSeq(s, ",") {
-		part = strings.TrimSpace(part)
-		network, err := netip.ParsePrefix(part)
-		if err != nil {
-			ip, ipErr := netip.ParseAddr(part)
-			if ipErr != nil {
-				return nil, err
-			}
-			network = netip.PrefixFrom(ip, ip.BitLen())
-		}
-		networks = append(networks, network.Masked())
-	}
-	return networks, nil
 }

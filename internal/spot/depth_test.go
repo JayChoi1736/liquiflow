@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed/feedtest"
 )
 
@@ -20,7 +21,6 @@ type collector struct {
 }
 
 func collect(g *gateway, path string) *collector {
-	g.streams.MaxMessages = 0
 	c := &collector{client: g.dial(path), replies: make(chan struct{}), done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
@@ -55,7 +55,11 @@ func (c *collector) catchUp() {
 // the bridge or the engine has restarted.
 func TestGatewaysSendTheSame(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
-	first, second := newGateway(t, true, nil), newGateway(t, true, nil)
+	// Every message is written at once and read before the next step. No message
+	// of a latest-value stream is then replaced.
+	atOnce := func(o *fanout.Options) { o.FlushInterval = 0 }
+	first, second := newGateway(t, true, atOnce), newGateway(t, true, atOnce)
+	first.streams.MaxMessages, second.streams.MaxMessages = 0, 0
 	e := feedtest.New(1, 1_798_074_011_526_000, "BTC-USD", "ETH-USD")
 	epoch := 0
 	record := func(lines []string) {
@@ -97,10 +101,8 @@ func TestGatewaysSendTheSame(t *testing.T) {
 		if len(clients) == 1 && second.streams.State.Err() == nil {
 			clients = append(clients, collect(second, path))
 		}
-		if i%100 == 0 {
-			for _, c := range clients {
-				c.catchUp()
-			}
+		for _, c := range clients {
+			c.catchUp()
 		}
 	}
 	for _, c := range clients {

@@ -256,9 +256,10 @@ func (r *Registry) StopAccepting() {
 
 // Drain refuses new connections, sends each open one the frame that notice
 // returns for it, and closes them with 1001 at even intervals over the window.
-// It returns when all are closed. When ctx ends, it closes the rest at once and
-// returns. notice can be nil, or return nil for a connection that gets none.
-func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration) {
+// left is the time until the gateway closes this connection. Drain returns when
+// all are closed. When ctx ends, it closes the rest at once and returns. notice
+// can be nil, or return nil for a connection that gets none.
+func (r *Registry) Drain(ctx context.Context, notice func(c *Conn, left time.Duration) *Frame, window time.Duration) {
 	r.StopAccepting()
 	r.mu.Lock()
 	conns := make([]*Conn, 0, len(r.conns))
@@ -268,18 +269,21 @@ func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window 
 	r.mu.Unlock()
 	defer r.CloseAll(ws.StatusGoingAway, shutdownReason)
 
+	start := now()
+	end := func(i int) time.Duration { // of the connection i
+		return start + window*time.Duration(i+1)/time.Duration(len(conns))
+	}
 	if notice != nil {
-		for _, c := range conns {
-			if f := notice(c); f != nil {
+		for i, c := range conns {
+			if f := notice(c, end(i)-now()); f != nil {
 				c.enqueue(&Frame{data: f.data, at: now()})
 			}
 		}
 	}
-	start := now()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for i, c := range conns {
-		timer.Reset(start + window*time.Duration(i+1)/time.Duration(len(conns)) - now())
+		timer.Reset(end(i) - now())
 		select {
 		case <-timer.C:
 			c.Close(ws.StatusGoingAway, shutdownReason)
