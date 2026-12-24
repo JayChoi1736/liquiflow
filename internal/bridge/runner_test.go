@@ -1423,35 +1423,43 @@ func TestRunnerReadsTheWholeLogBehindAForeignCheckpoint(t *testing.T) {
 	}
 }
 
-// The events topic is created again while the bridge runs, and before it reads
-// the log again, the new one has grown past the latest checkpoint.
+// The events topic is created again while the bridge runs, and before it writes
+// again, the new one has grown past the latest checkpoint. The bridge notices
+// this without a lost connection, too.
 func TestRunnerReadsATopicThatWasCreatedWhileItRan(t *testing.T) {
-	r := newRig(t)
-	old := newEngine(1, idBase)
-	old.Unused = false // so no source is lost
-	r.startEngine(old)
-	r.startBridge()
-	r.waitMore(100)
-	r.stopEngine()
-	r.wait("the marker is in a checkpoint", func() bool { cp, _ := r.checkpoint(); return cp.Offset == r.end()-1 })
-	end := r.end()
+	for name, cut := range map[string]bool{"connection lost": true, "connection kept": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			old := newEngine(1, idBase)
+			old.Unused = false // so no source is lost
+			r.startEngine(old)
+			r.startBridge()
+			r.waitMore(100)
+			r.stop()
+			r.startEngine(nil)
+			r.startBridge()
+			r.wait("the log is read", func() bool { return r.reads() == 2 })
+			end := r.end()
 
-	r.recreate(kafkalog.DefaultTopic)
-	high := old.LastID() + 1_000_000
-	recs := []*kgo.Record{{Value: fmt.Appendf(nil, `{"epoch":"0000000000000001","seq":1,"ts":%d,"type":"trade","sym":"BTC-USD","tid":%d,"aid":%d}`, old.Now+1, high, high)}}
-	for seq := range end + 50 {
-		recs = append(recs, &kgo.Record{Value: fmt.Appendf(nil, `{"epoch":"0000000000000001","seq":%d,"type":"heartbeat"}`, seq+2)})
-	}
-	r.produce(kafkalog.DefaultTopic, recs...)
-	r.conns.cut()
-	r.wait("the log is read again", func() bool { return r.reads() == 2 })
+			r.recreate(kafkalog.DefaultTopic)
+			high := old.LastID() + 1_000_000
+			recs := []*kgo.Record{{Value: fmt.Appendf(nil, `{"epoch":"0000000000000001","seq":1,"ts":%d,"type":"trade","sym":"BTC-USD","tid":%d,"aid":%d}`, old.Now+1, high, high)}}
+			for seq := range end + 50 {
+				recs = append(recs, &kgo.Record{Value: fmt.Appendf(nil, `{"epoch":"0000000000000001","seq":%d,"type":"heartbeat"}`, seq+2)})
+			}
+			r.produce(kafkalog.DefaultTopic, recs...)
+			if cut {
+				r.conns.cut()
+			}
 
-	low := newEngine(2, high-1_000)
-	low.Now = old.Now + 1e9
-	r.startEngine(low)
-	r.waitLog(fmt.Sprintf("id_base %d is not higher than max_id %d", low.IDBase, high))
-	if cp, _ := r.checkpoint(); cp.MaxID != high || cp.Place.Topic != r.present() {
-		t.Fatalf("checkpoint %+v, want max_id %d of topic %s", cp, high, r.present())
+			low := newEngine(2, high-1_000)
+			low.Now = old.Now + 1e9
+			r.startEngine(low)
+			r.waitLog(fmt.Sprintf("id_base %d is not higher than max_id %d", low.IDBase, high))
+			if cp, _ := r.checkpoint(); cp.MaxID != high || cp.Place.Topic != r.present() || r.end() != int64(len(recs)) {
+				t.Fatalf("checkpoint %+v, want max_id %d of topic %s; log end %d", cp, high, r.present(), r.end())
+			}
+		})
 	}
 }
 

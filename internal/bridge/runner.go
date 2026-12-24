@@ -434,6 +434,9 @@ func (s *session) begin(ctx context.Context, ev feed.Event) error {
 		return err
 	}
 	provable := err == nil
+	if now := s.check.Place().Topic; now != b.logTopic() {
+		return fmt.Errorf("the log must be read again: the state is from topic %s, but the log is now topic %s", b.logTopic(), now)
+	}
 
 	h, err := feed.ParseHello(ev.Raw)
 	if err != nil {

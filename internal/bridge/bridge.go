@@ -285,6 +285,14 @@ func (b *Bridge) logSource() string {
 	return source
 }
 
+// logTopic returns the events topic whose records the state has.
+func (b *Bridge) logTopic() feed.TopicID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, place := b.state.Source()
+	return place.Topic
+}
+
 // withoutSource returns a checkpoint that ends the source of the log. Only
 // the marks and the place stay, so it needs no complete state.
 func (b *Bridge) withoutSource() kafkalog.Checkpoint {

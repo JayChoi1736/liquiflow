@@ -80,8 +80,9 @@ func TestRebuildUsesOnlyACheckpointOfItsTopic(t *testing.T) {
 			if err := s.Check(feed.Hello{Run: "next", IDBase: 1500, LastID: 1500, Time: 1000}); err == nil {
 				t.Error("a run that begins below trade 2001 was accepted")
 			}
-			if got := s.Checkpoint().Place; got != present {
-				t.Errorf("the next checkpoint is from %+v, want %+v", got, present)
+			s.LoseSource() // as the bridge does before it replaces the checkpoint
+			if cp := s.Checkpoint(); cp.Place != present || cp.Epoch != tc.epoch || cp.Marks != tc.want {
+				t.Errorf("the next checkpoint has %+v, epoch %s and %+v", cp.Place, cp.Epoch, cp.Marks)
 			}
 		})
 	}

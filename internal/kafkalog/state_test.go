@@ -475,6 +475,77 @@ func TestStateTakesOnlyAnUnusedSource(t *testing.T) {
 	}
 }
 
+// An earlier bridge can have recorded a run that the table refuses today, and
+// one with an older epoch can write late. Their IDs and times are in the log,
+// so they count, and the engine that is still running can go on.
+func TestStateCountsEveryEventInTheLog(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lines []string
+		want  kafkalog.Marks
+	}{
+		"a hello that is refused": {[]string{
+			`{"epoch":"e3","seq":1,"ts":300,"type":"hello","symbols":["A"],"run":"low","id_base":1500,"last_id":1500}`,
+		}, kafkalog.Marks{Run: "high", MaxID: 2001, MaxTime: 201}},
+		"events behind an id_base that is too low": {[]string{
+			`{"epoch":"e3","seq":1,"ts":300,"type":"hello","symbols":["A"],"run":"low","id_base":1500,"last_id":1500}`,
+			`{"epoch":"e3","seq":2,"ts":301,"type":"trade","sym":"A","tid":1501,"aid":1501}`,
+			`{"epoch":"e3","seq":3,"ts":302,"type":"trade","sym":"A","tid":5000,"aid":5000}`,
+		}, kafkalog.Marks{Run: "low", MaxID: 5000, MaxTime: 302}},
+		"events behind a clock that was set back": {[]string{
+			`{"epoch":"e3","seq":1,"ts":199,"type":"hello","symbols":["A"],"run":"next","id_base":3000,"last_id":3000}`,
+			`{"epoch":"e3","seq":2,"ts":200,"type":"trade","sym":"A","tid":3001,"aid":3001}`,
+		}, kafkalog.Marks{Run: "next", MaxID: 3001, MaxTime: 201}},
+		"a late trade of an older epoch": {[]string{
+			`{"epoch":"e1","seq":9,"ts":202,"type":"trade","sym":"A","tid":2009,"aid":2009}`,
+		}, kafkalog.Marks{Run: "high", MaxID: 2009, MaxTime: 202}},
+	} {
+		s := kafkalog.NewState()
+		for i, line := range append([]string{
+			`{"epoch":"e2","seq":1,"ts":200,"type":"hello","symbols":["A"],"run":"high","id_base":2000,"last_id":2000}`,
+			`{"epoch":"e2","seq":2,"ts":201,"type":"trade","sym":"A","tid":2001,"aid":2001}`,
+		}, tc.lines...) {
+			s.Apply(parse(t, line), int64(i))
+		}
+		if s.Marks() != tc.want {
+			t.Errorf("%s: marks %+v, want %+v", name, s.Marks(), tc.want)
+		}
+		if err := s.Check(feed.Hello{Run: "new", IDBase: tc.want.MaxID, LastID: tc.want.MaxID, Time: 400}); err == nil {
+			t.Errorf("%s: another run may use ID %d again", name, tc.want.MaxID)
+		}
+		if err := s.Check(feed.Hello{Run: tc.want.Run, IDBase: 1, LastID: tc.want.MaxID, Time: 400}); err != nil {
+			t.Errorf("%s: the newest run is refused: %v", name, err)
+		}
+	}
+}
+
+// A hello without the source of the log ends it, also if the checkpoint that
+// said so is lost. The decimals of that source do not bind the runs after it.
+func TestStateEndsTheSourceWithAHelloOfAnother(t *testing.T) {
+	line := `{"epoch":"e%d","seq":1,"ts":%d,"type":"hello","symbols":["A"],"run":"r%d","id_base":%d,"last_id":%d,"unused":%v,"instruments":[{"sym":"A","px_dec":%d}]}`
+	for _, tc := range []struct {
+		sources []string // of the hellos
+		want    string
+	}{
+		{[]string{"k1", ""}, ""},
+		{[]string{"k1", "k2"}, ""},
+		{[]string{"k1", "", "k2"}, "k2"},
+	} {
+		s := kafkalog.NewState()
+		for i, source := range tc.sources {
+			n := i + 1
+			ev := parse(t, fmt.Sprintf(line, n, n*100, n, n*1000, n*1000, source != "", n))
+			ev.LogSource = source
+			s.Apply(ev, int64(i))
+			if err := s.Refused(); err != nil {
+				t.Errorf("sources %q: hello %d is refused: %v", tc.sources, n, err)
+			}
+		}
+		if got, _ := s.Source(); got != tc.want || s.Marks().MaxID != int64(len(tc.sources)*1000) {
+			t.Errorf("sources %q: the log has the source %q and %+v, want %q", tc.sources, got, s.Marks(), tc.want)
+		}
+	}
+}
+
 // Kafka can store records of a source after the checkpoint that has ended it.
 // Their IDs count, but the next run begins without a trade before it, as for a
 // reader that has seen the whole log.

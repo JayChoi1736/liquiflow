@@ -92,8 +92,9 @@ type State struct {
 	seq         uint64
 	hello       json.RawMessage // nil while waiting for the next one
 	books       map[string]*symbolState
-	refused     error // of the newest hello
-	sourced     bool  // a record named a source
+	refused     error  // of the newest hello
+	run         string // of the newest hello, also of a refused one
+	sourced     bool   // a record named a source
 
 	marks     Marks
 	source    string
@@ -226,10 +227,11 @@ func (s *State) Skip(offset int64) {
 func (s *State) Miss() { s.wait() }
 
 // LoseSource forgets everything that only counts together with the source.
-// The marks and the place stay.
+// The marks, the place and the newest epoch stay.
 func (s *State) LoseSource() {
 	s.setSource("")
 	s.wait()
+	s.epoch = s.newestEpoch // Checkpoint stores only this one
 }
 
 // wait drops the state of the engine until the next hello.
@@ -271,8 +273,17 @@ func (s *State) symbol(sym string) *symbolState {
 // returns it.
 func (s *State) Apply(ev feed.Event, offset int64) {
 	s.offset = offset
+	if ev.Type != feed.TypeHello {
+		// It is in the log, so it counts whoever wrote it. An earlier bridge
+		// can have accepted a hello that is refused here.
+		m := MarksOf(ev)
+		if ev.Epoch == s.epoch {
+			m.Run = s.run
+		}
+		s.marks.Raise(m)
+	}
 	if ev.Epoch < s.epoch {
-		return // written late by an earlier bridge; counts for nobody
+		return // written late by an earlier bridge; the rest counts for nobody
 	}
 	s.newestEpoch = max(s.newestEpoch, ev.Epoch)
 	s.sourced = s.sourced || ev.LogSource != ""
@@ -280,13 +291,10 @@ func (s *State) Apply(ev feed.Event, offset int64) {
 		s.applyHello(ev)
 		return
 	}
-	if s.refused == nil {
-		s.marks.Raise(MarksOf(ev))
-		// Records of a source can follow the checkpoint that has ended it.
-		if ev.Type == feed.TypeTrade && ev.TradeID != 0 && ev.LogSource == s.source {
-			ev.Raw = feed.AddField(ev.Raw, "prev", strconv.FormatInt(ev.Prev, 10))
-			s.open = append(s.open, ev)
-		}
+	// Records of a source can follow the checkpoint that has ended it.
+	if s.refused == nil && ev.Type == feed.TypeTrade && ev.TradeID != 0 && ev.LogSource == s.source {
+		ev.Raw = feed.AddField(ev.Raw, "prev", strconv.FormatInt(ev.Prev, 10))
+		s.open = append(s.open, ev)
 	}
 	if ev.Type == feed.TypeDisconnect {
 		s.endActions("")
@@ -303,17 +311,22 @@ func (s *State) Apply(ev feed.Event, offset int64) {
 func (s *State) applyHello(ev feed.Event) {
 	s.wait()
 	s.epoch, s.seq, s.hello = ev.Epoch, ev.Seq, ev.Raw
+	ended := s.source != "" && ev.LogSource != s.source
+	if ended {
+		s.setSource("") // before the check, because its units no longer count
+	}
 	h, err := feed.ParseHello(ev.Raw)
 	if err == nil {
 		err = s.Check(h)
 	}
+	s.run = h.Run
 	if s.refused = err; err != nil {
-		return // no event of this run follows
+		return
 	}
 	s.endActions("")
 	// Only a source that nobody has used can begin in a log that has none.
 	source := ev.LogSource
-	if source != s.source && (s.source != "" || !h.Unused) {
+	if source != s.source && (ended || !h.Unused) {
 		source = ""
 	}
 	s.setSource(source)
