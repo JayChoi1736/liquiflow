@@ -15,6 +15,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/spot"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 // trade gives the state an engine with one symbol and an event after its
@@ -35,9 +36,9 @@ func trade(t *testing.T, state *market.State) {
 
 // The spot API has its paths beside those of /v1, and only with a state.
 func TestSpotPaths(t *testing.T) {
-	state := market.NewState(nil, market.Config{Source: market.SourceAny})
+	values, state := stats.New(nil, market.Config{Source: market.SourceAny}, nil)
 	trade(t, state)
-	with := httptest.NewServer((&Server{Hub: hub.New(16), Market: state, Spot: spot.New(state, spot.Options{})}).Handler())
+	with := httptest.NewServer((&Server{Hub: hub.New(16), Market: state, Spot: spot.New(state, values, spot.Options{})}).Handler())
 	defer with.Close()
 	without := httptest.NewServer((&Server{Hub: hub.New(16)}).Handler())
 	defer without.Close()
@@ -50,6 +51,7 @@ func TestSpotPaths(t *testing.T) {
 		{with, "GET", "/api/v3/ping", 200, "{}"},
 		{with, "HEAD", "/api/v3/ping", 200, ""},
 		{with, "GET", "/api/v3/ticker/bookTicker", 200, `[{"symbol":"BTCUSDT",`},
+		{with, "GET", "/api/v3/ticker/24hr", 200, `[{"symbol":"BTCUSDT",`},
 		{with, "GET", "/api/v3/account", 404, `{"code":-1020,`},
 		{with, "POST", "/api/v3/order", 404, `{"code":-1020,`},
 		{with, "DELETE", "/api/v3/order", 404, `{"code":-1020,`},

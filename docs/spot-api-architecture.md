@@ -1,6 +1,6 @@
 # Spot market data API: architecture
 
-This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1` and `streams-1` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
+This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1`, `rest-2` and `streams-1` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
 
 The contract is the public [Binance Spot documentation](https://github.com/binance/binance-spot-api-docs), read at commit `0bdd70b9b4dc52631819a1cb57be5949602e0770` (2026-12-23). That repository has no license, so liquiflow links to it and never copies its schemas, payloads or text.
 
@@ -762,7 +762,7 @@ A 24-hour volume that is too low looks correct, so an error is better.
 
 A client message is limited to 64 KiB, which is enough for 1,024 stream names. A longer one closes the connection with 1009. The minute to complete a message above 512 bytes ([section 3](#3-fan-out)) is a constant as well. The weights of the endpoints are in the [tables below](#rest).
 
-The request weight counts per minute of the gateway's clock, and `Retry-After` is the number of seconds until the next minute. A request that gets 429 adds nothing. A wrong request adds its weight like a correct one. A client has 10 seconds to read a REST reply, because the reply counts against `-request-memory` until then.
+The request weight counts per minute of the gateway's clock, and `Retry-After` is the number of seconds until the next minute. A request that gets 429 adds nothing. A wrong request adds its weight like a correct one. A client has 10 seconds to read a REST reply, because the reply counts against `-request-memory` until then. An answer that waits for ClickHouse gets 503 after 10 seconds, the time limit that Binance documents for a request.
 
 `-trusted-proxies` lists the networks whose `X-Forwarded-For` header is believed. Behind a load balancer it is required. Without it all clients share one IP and the 301st connection in 5 minutes is refused. An IPv6 client is counted by its /64 network.
 
@@ -1291,7 +1291,7 @@ package spot
 
 // Options has the request weight per client and minute, the trusted proxies and
 // the counter behind -request-memory.
-func New(m *market.State, o Options) *API
+func New(m *market.State, s *stats.Stats, o Options) *API
 
 // ServeHTTP answers /api/v3/*.
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request)
@@ -1388,9 +1388,20 @@ The documentation leaves some points open. liquiflow decides them as follows.
 | Empty parameter | -1105. A mandatory one that is missing gets -1102. |
 | `symbols` that is no JSON array of strings, or a name with other characters than a symbol can have | -1100. A well-formed name that does not exist gets -1121. The documentation also has -1135 for bad JSON, but [a report about the live API](https://caso2.com/python-binance-jp-api/) shows -1100 for such a list. |
 | `limit` of 0, with other characters than digits, or above 2^31 - 1 | -1130, -1100, -1018 |
-| `limit` above the maximum | The maximum counts. The documentation says so for `depth`, and `trades` does the same. |
+| `fromId`, `startTime` or `endTime` with other characters than digits, also a minus sign, or above 2^63 - 1 | -1100, -1018 |
+| Unit of `startTime` and `endTime` | Microseconds from 10^14 on, else milliseconds. As milliseconds, 10^14 is in the year 5138, as microseconds in 1973. |
+| `startTime` after `endTime` | An empty list |
+| `fromId` of `aggTrades` with `startTime` or `endTime` | -1128. The WebSocket API documentation forbids this combination, the REST documentation does not mention it. |
+| Wrong `timeZone` or `windowSize` | -1130. A wrong `interval` or `type` has codes of its own, -1120 and -1139. |
+| `ticker` or `ticker/tradingDay` without `symbol` and `symbols` | -1102. `ticker/24hr` then answers for all symbols, because the documentation has a weight for this request. |
+| More than 100 names in `symbols` of a ticker with statistics | -1130 |
+| `limit` above the maximum | The maximum counts. The documentation says so for `depth`, and the other paths do the same. |
 | Order of several symbols | That of `exchangeInfo`, also if the request names them in another order |
 | A symbol without a trade, or without one side of the book | Price and quantity `0.00000000` |
+| A window without a trade | What its trades would show is `0.00000000`, `firstId` and `lastId` are -1 and `count` is 0. `prevClosePrice` and the best prices of `ticker/24hr` do not depend on it. |
+| A kline without a trade | Its four prices are the last price before it, the rest is 0. Before the first trade of a symbol there is no kline. |
+| `3d` klines | They count from 1970-01-01, in the time zone of the request |
+| `uiKlines` | The documentation does not say how these klines are modified. They are equal to those of `klines`. |
 | `msg` | Our own text. Programs must look at `code`. |
 | `rateLimits` | Only `REQUEST_WEIGHT`, because no other documented limit exists here |
 | `orderTypes` and the flags of a symbol | What the simulated engine matches: limit and market orders, and none of the optional features |
