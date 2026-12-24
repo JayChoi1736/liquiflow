@@ -186,6 +186,12 @@ func TestSubscribersOfOneStream(t *testing.T) {
 	if r.subscriptions.Load() != 2 || r.activeStreams.Load() != 1 {
 		t.Errorf("%d subscriptions on %d streams", r.subscriptions.Load(), r.activeStreams.Load())
 	}
+	conns[1].Unsubscribe(s)
+	one := s.HasSubscribers()
+	conns[3].Unsubscribe(s)
+	if !one || s.HasSubscribers() {
+		t.Errorf("HasSubscribers is %t with one and %t with none", one, s.HasSubscribers())
+	}
 }
 
 func TestCloseGroups(t *testing.T) {

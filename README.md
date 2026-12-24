@@ -302,6 +302,11 @@ websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTic
 | `<symbol>@bookTicker` | when the best bid or ask changes |
 | `<symbol>@depth`, `<symbol>@depth@100ms` | the changes of the book, once per second or every 100 ms, if there are any |
 | `<symbol>@depth5`, `@depth10`, `@depth20`, each also with `@100ms` | the best levels, once per second or every 100 ms |
+| `<symbol>@kline_<interval>`, also with `@+08:00` at the end | the present bar, every second for `1s` and every 2 seconds for `1m` to `1M`. When a bar has ended, one message with `x` = true takes its place |
+| `<symbol>@miniTicker`, `<symbol>@ticker` | the statistics of the last 24 hours, once per second |
+| `<symbol>@ticker_1h`, `@ticker_4h`, `@ticker_1d` | the statistics of a rolling window, once per second |
+| `<symbol>@avgPrice` | the average price of the last 5 minutes, once per second |
+| `!miniTicker@arr`, `!ticker_1h@arr`, `!ticker_4h@arr`, `!ticker_1d@arr` | the same tickers of all symbols whose numbers have changed, once per second, if there are any |
 
 `SUBSCRIBE`, `UNSUBSCRIBE`, `LIST_SUBSCRIPTIONS`, `SET_PROPERTY` and `GET_PROPERTY` work as documented there. The following points are not in that documentation:
 
@@ -309,6 +314,7 @@ websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTic
 - **Close code 1012** means that the gateway cannot prove any more that its data is current, for example after a restart of the engine with `-connect`. New connections get HTTP 503 until it can. The [design](docs/spot-api-architecture.md#7-several-gateways) lists all close codes.
 - **A new connection or a new subscription** to a depth stream needs a new snapshot of the book.
 - **The streams in a URL** can start a moment after the connection is open. A `SUBSCRIBE` has taken effect when its reply arrives.
+- **Klines, tickers and average prices** need the trades of their whole window. While a gateway [gets the older trades](#spot-api-history), these streams send nothing. Afterwards, a kline stream first sends the bars that have ended meanwhile. Without `-kafka` or `-clickhouse`, the values count from the start of the gateway on, and nothing is sent before the first trade of the symbol.
 
 [`examples/local-book`](examples/local-book/main.go) keeps a local order book from `GET /api/v3/depth` and the depth stream by the documented procedure: `go run ./examples/local-book -symbol BTCUSDT`.
 

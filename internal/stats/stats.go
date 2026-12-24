@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -110,6 +111,7 @@ func (s *Stats) OnUpdate(u *market.Update) {
 func (s *Stats) OnTime(sym *market.Symbol, ts int64) {
 	sy := s.symbol(sym)
 	sy.mu.Lock()
+	s.follow(sym, sy) // first, because it can forget the time
 	sy.time = max(sy.time, ts)
 	sy.mu.Unlock()
 	if s.next != nil {
@@ -246,6 +248,50 @@ func (s *Stats) view(sym *market.Symbol, f func(sy *symbol, source string) error
 // Time returns the feed time of the symbol, with which every window ends.
 func (v *View) Time() int64 { return v.sy.time }
 
+// Moment is a feed time of a symbol and its newest trade at that time.
+type Moment struct{ time, last int64 }
+
+// Now returns the moment of the last OnTime or trade of sym, also while View
+// fails.
+func (s *Stats) Now(sym *market.Symbol) Moment {
+	sy := s.symbol(sym)
+	sy.mu.Lock()
+	defer sy.mu.Unlock()
+	return Moment{sy.time, sy.last.ID}
+}
+
+// DayAt returns what the trades in the window of Day added up to at m. It fails
+// if the memory begins later, or if m lies between two trades of one second.
+func (v *View) DayAt(m Moment) (Bar, error) {
+	bars, end := v.sy.seconds.bars, int64(never)
+	if i := sort.Search(len(bars), func(i int) bool { return bars[i].Last > m.last }); i < len(bars) {
+		if end = bars[i].T; bars[i].First <= m.last {
+			return Bar{}, market.ErrTrades
+		}
+	}
+	return v.sy.sum(floor(m.time-day, second), end)
+}
+
+// DayChanged reports whether a trade has entered or left the window of Day
+// since m. It needs a view for which Day succeeds.
+func (v *View) DayChanged(m Moment) bool { return v.changed(m, &v.sy.seconds, day) }
+
+// WindowChanged is DayChanged for the window of Window.
+func (v *View) WindowChanged(size time.Duration, m Moment) bool {
+	return v.changed(m, &v.sy.minutes, int64(size))
+}
+
+// changed looks for the trades that have left the window in the bars of ser. If
+// the memory begins after the window of m did, it does not know the first ones.
+func (v *View) changed(m Moment, ser *series, size int64) bool {
+	bars := ser.from(floor(m.time-size, ser.step))
+	return v.sy.last.ID != m.last || len(bars) > 0 && bars[0].T < floor(v.sy.time-size, ser.step)
+}
+
+// Restored reports whether the restore of older trades has ended. A value that
+// fails with market.ErrTrades after that needs trades that will never arrive.
+func (v *View) Restored() bool { return v.sy.restored }
+
 // Ticker is the statistics of a window. T is its start. Without trades, Count
 // and all prices are 0.
 type Ticker struct {
@@ -274,7 +320,7 @@ func (v *View) TradingDay(offset time.Duration) (Ticker, error) {
 }
 
 func (v *View) ticker(from, end int64) (Ticker, error) {
-	b, err := v.sy.sum(from)
+	b, err := v.sy.sum(from, never)
 	if err != nil {
 		return Ticker{}, err
 	}
@@ -288,27 +334,32 @@ func (v *View) ticker(from, end int64) (Ticker, error) {
 	return t, nil
 }
 
-// sum adds up the trades from the start of a second until now.
-func (sy *symbol) sum(from int64) (Bar, error) {
+// sum adds up the trades from the start of a second until end, which is the
+// start of another one or never.
+func (sy *symbol) sum(from, end int64) (Bar, error) {
 	b := Bar{T: from}
 	if sy.counts() != nil {
 		return b, market.ErrTrades
 	}
-	whole := floor(from+minute-1, minute)
-	if whole < sy.minutes.since || whole != from && from < sy.seconds.since {
-		return b, market.ErrTrades
-	}
-	if whole != from {
-		for _, sec := range sy.seconds.from(from) {
-			if sec.T >= whole {
+	whole := min(floor(from+minute-1, minute), end)
+	tail := max(whole, floor(end, minute))
+	for _, part := range []struct {
+		*series
+		start, end int64
+	}{{&sy.seconds, from, whole}, {&sy.minutes, whole, tail}, {&sy.seconds, tail, end}} {
+		if part.start == part.end {
+			continue
+		}
+		if part.start < part.since {
+			return b, market.ErrTrades
+		}
+		bars := part.from(part.start)
+		for i := range bars {
+			if bars[i].T >= part.end {
 				break
 			}
-			b.add(&sec)
+			b.add(&bars[i])
 		}
-	}
-	bars := sy.minutes.from(whole)
-	for i := range bars {
-		b.add(&bars[i])
 	}
 	return b, nil
 }
@@ -333,7 +384,7 @@ type Average struct {
 // a second. If nobody has traded in it, the average is the last price.
 func (v *View) AvgPrice(sym *market.Symbol) (Average, error) {
 	a := Average{Minutes: avgMinutes, Time: v.sy.last.Time}
-	b, err := v.sy.sum(floor(v.sy.time-avgMinutes*minute, second))
+	b, err := v.sy.sum(floor(v.sy.time-avgMinutes*minute, second), never)
 	switch {
 	case err != nil:
 		return Average{}, err

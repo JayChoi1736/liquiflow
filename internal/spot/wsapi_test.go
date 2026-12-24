@@ -580,10 +580,9 @@ func TestSBEAnswerThatDoesNotFit(t *testing.T) {
 func TestAPIShutdown(t *testing.T) {
 	start := func(t *testing.T) (*Streams, *apiGateway) {
 		s := &Streams{Registry: instant(nil)}
-		values, state := stats.New(s, market.Config{Source: market.SourceAny}, nil)
-		s.State = state
-		apply(t, state, twoSymbols...)
-		return s, serveAPI(t, New(state, values, Options{Registry: s.Registry}))
+		s.Stats, s.State = stats.New(s, market.Config{Source: market.SourceAny}, nil)
+		apply(t, s.State, twoSymbols...)
+		return s, serveAPI(t, New(s.State, s.Stats, Options{Registry: s.Registry}))
 	}
 	// The notice is sent after 50 ms, and the only connection ends 2 s later.
 	for query, want := range map[string]string{

@@ -21,6 +21,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/feed/feedtest"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/spot"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 func TestDecimal(t *testing.T) {
@@ -107,7 +108,7 @@ func TestFollow(t *testing.T) {
 func TestSameAsJSON(t *testing.T) {
 	slog.SetDefault(slog.New(slog.DiscardHandler))
 	streams := &spot.Streams{Registry: fanout.New(fanout.DefaultOptions())}
-	streams.State = market.NewState(streams, market.Config{Source: market.SourceAny})
+	streams.Stats, streams.State = stats.New(streams, market.Config{Source: market.SourceAny}, nil)
 	mux := http.NewServeMux()
 	streams.Handle(mux)
 	jsonServer, sbeServer := httptest.NewServer(mux), httptest.NewServer(streams.SBEHandler())
