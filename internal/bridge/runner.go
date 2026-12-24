@@ -1,0 +1,477 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+
+	"github.com/JayChoi1736/liquiflow/internal/feed"
+	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
+)
+
+// Runner copies the events of an engine into Kafka. It follows "Rules for the
+// bridge" in docs/spot-api-architecture.md: IDs and times in the log only
+// rise, and the log names its source only while the bridge knows every record
+// since the source began.
+//
+// The work is cut into sessions. A session has one connection to Kafka for
+// writing and one for questions. It begins with a check of the broker and a
+// new state from the log, and ends when a write fails, a connection is lost
+// or the log loses its source.
+type Runner struct {
+	Bridge                 *Bridge
+	Kafka                  []kgo.Opt // at least kgo.SeedBrokers
+	Topic, CheckpointTopic string
+	Engine                 feed.Remote // Run sets its hooks
+	CheckpointInterval     time.Duration
+
+	// Tests make these shorter, or change the answers of Kafka.
+	settle, askEvery, retryRefused time.Duration
+	ask                            func(kmsg.Requestor) kmsg.Requestor
+
+	check       *kafkalog.Check
+	checkpoints *kgo.Client // one for all sessions, so checkpoints stay in order
+	lost        string      // why the log must lose its source, until that is stored
+	setBack     string      // run that was set back; refused until it restarts
+}
+
+const (
+	maxSilence      = 10 // questions without an answer until a new session begins
+	shutdownTimeout = 10 * time.Second
+	// Kafka closes idle connections after 10 minutes. The bridge does it
+	// first, so that it does not find out when it needs one.
+	idleTimeout = 5 * time.Minute
+	// Kafka's own limit for the topic decides about larger checkpoints.
+	maxCheckpointBytes = 64 << 20
+)
+
+// Run blocks until ctx is cancelled. It then writes the disconnect marker and
+// a last checkpoint.
+func (r *Runner) Run(ctx context.Context) error {
+	for d, v := range map[*time.Duration]time.Duration{&r.settle: time.Second, &r.askEvery: time.Second, &r.retryRefused: time.Second} {
+		if *d == 0 {
+			*d = v
+		}
+	}
+	if r.ask == nil {
+		r.ask = func(k kmsg.Requestor) kmsg.Requestor { return k }
+	}
+	r.check = &kafkalog.Check{Topic: r.Topic, CheckpointTopic: r.CheckpointTopic}
+	var err error
+	r.checkpoints, err = kgo.NewClient(append(slices.Clone(r.Kafka),
+		kgo.DefaultProduceTopic(r.CheckpointTopic),
+		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
+		kgo.ProducerBatchMaxBytes(maxCheckpointBytes),
+	)...)
+	if err != nil {
+		return err
+	}
+	defer r.checkpoints.Close()
+
+	for backoff := 250 * time.Millisecond; ; backoff = min(backoff*2, 5*time.Second) {
+		started := time.Now()
+		err := r.session(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Since(started) > 10*time.Second {
+			backoff = 250 * time.Millisecond
+		}
+		slog.Warn("kafka session ended; starting again", "err", err, "in", backoff)
+		sleep(ctx, backoff)
+	}
+}
+
+func sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+var errConnection = errors.New("connection to Kafka lost")
+
+// session is one period in which the bridge knows what the log contains.
+type session struct {
+	*Runner
+	ctx    context.Context // ends with the session or with Run
+	end    context.CancelCauseFunc
+	client *kgo.Client
+	close  func() // the client, once
+	broken atomic.Bool
+
+	mu     sync.Mutex
+	proven chan struct{} // closed while Kafka gives complete answers
+}
+
+// fail ends the session. Records that Kafka has not acknowledged fail.
+func (s *session) fail(err error) {
+	if s.broken.Swap(true) {
+		return
+	}
+	s.end(err)
+	go s.close() // also ends a wait for room in the client's buffer
+}
+
+// loseSource ends the session. The next one ends the source of the log.
+func (s *session) loseSource(why error) {
+	s.mu.Lock()
+	s.lost = why.Error()
+	s.mu.Unlock()
+	s.fail(why)
+}
+
+// OnBrokerDisconnect is a hook of kgo. After a new connection the log must be
+// read again before anything is written, so the first lost connection ends the
+// session. Seed brokers have negative IDs and are only used at the start.
+func (s *session) OnBrokerDisconnect(b kgo.BrokerMetadata, _ net.Conn) {
+	if b.NodeID >= 0 {
+		s.fail(errConnection)
+	}
+}
+
+func (s *session) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if s.broken.Load() {
+		return nil, errConnection
+	}
+	d := net.Dialer{Timeout: 10 * time.Second}
+	return d.DialContext(ctx, network, addr)
+}
+
+func (r *Runner) session(parent context.Context) error {
+	s := &session{Runner: r, proven: make(chan struct{})}
+	s.ctx, s.end = context.WithCancelCause(parent)
+	defer s.end(nil)
+	if err := r.ensureTopics(s.ctx); err != nil {
+		return err
+	}
+	var err error
+	s.client, err = kgo.NewClient(append(slices.Clone(r.Kafka),
+		kgo.DefaultProduceTopic(r.Topic),
+		kgo.ProducerBatchCompression(kgo.ZstdCompression()),
+		kgo.ConnIdleTimeout(idleTimeout),
+		kgo.WithHooks(s),
+		kgo.Dialer(s.dial),
+	)...)
+	if err != nil {
+		return err
+	}
+	s.close = sync.OnceFunc(s.client.Close)
+	var tasks sync.WaitGroup
+	defer func() {
+		s.fail(errors.New("session ended"))
+		s.close()
+		tasks.Wait()
+		// Every record is acknowledged or failed before the log is read again.
+		for r.Bridge.Pending() > 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	defer context.AfterFunc(parent, func() {
+		time.AfterFunc(shutdownTimeout, func() { s.fail(parent.Err()) })
+	})()
+
+	b := r.Bridge
+	b.Producer = s.client
+	b.OnFailure(func() { s.fail(errors.New("a record is not in the log")) })
+	if err := s.start(); err != nil {
+		return err
+	}
+	tasks.Go(s.watch)
+	tasks.Go(s.writeCheckpoints)
+	for s.ctx.Err() == nil {
+		if err := s.record(); err != nil {
+			slog.Error("engine refused; nothing of it is recorded", "err", err, "retry_in", r.retryRefused)
+			sleep(s.ctx, r.retryRefused)
+		}
+	}
+	if !s.broken.Load() { // Run was cancelled
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := s.client.Flush(ctx); err != nil {
+			slog.Warn("flush on shutdown incomplete", "err", err)
+		} else if cp, ok := b.Checkpoint(); ok && b.recorded() {
+			if err := r.store(ctx, cp); err != nil {
+				slog.Warn("no checkpoint on shutdown", "err", err)
+			}
+		}
+	}
+	return context.Cause(s.ctx)
+}
+
+// ensureTopics uses a client of its own, because a connection that is not
+// used later would be closed as idle and end the session.
+func (r *Runner) ensureTopics(ctx context.Context) error {
+	cl, err := kgo.NewClient(r.Kafka...)
+	if err != nil {
+		return err
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return kafkalog.EnsureTopics(ctx, cl, r.Topic, r.CheckpointTopic)
+}
+
+// start checks the broker and rebuilds the state from the log.
+func (s *session) start() error {
+	s.check.Use(s.ask(s.client))
+	if _, _, _, err := s.check.Bounds(s.ctx); errors.Is(err, kafkalog.ErrNoAnswer) {
+		return err
+	}
+	// Both connections are open now. Any other one is a new connection.
+	if err := s.client.EnsureProduceConnectionIsOpen(s.ctx); err != nil {
+		return err
+	}
+	// Kafka may still store the last request of an earlier bridge or session.
+	sleep(s.ctx, s.settle)
+	b := s.Bridge
+	acked, missing := b.ackedEnd()
+	state, lost, err := kafkalog.Rebuild(s.ctx, s.Kafka, s.check, acked)
+	if err != nil {
+		return err
+	}
+	for _, why := range []string{missing, lost} {
+		if s.lost == "" {
+			s.lost = why
+		}
+	}
+	if s.lost != "" {
+		slog.Error("the log loses its source: the bridge cannot prove that it knows every record; the spot API needs a new deployment", "why", s.lost)
+		state.LoseSource()
+		if err := s.store(s.ctx, state.Checkpoint()); err != nil {
+			return fmt.Errorf("store that the log has no source: %w", err)
+		}
+		s.lost = ""
+	}
+	b.resume(state)
+	source, place := state.Source()
+	slog.Info("event log read", "offset", state.Offset(), "marks", state.Marks(), "source", source, "place", place)
+	return nil
+}
+
+// watch asks Kafka for the end of the log once per second.
+func (s *session) watch() {
+	silent := 0
+	for {
+		_, _, _, err := s.check.Bounds(s.ctx)
+		switch {
+		case s.ctx.Err() != nil:
+			return
+		case errors.Is(err, kafkalog.ErrNoAnswer):
+			if silent++; silent == 1 {
+				slog.Warn("no complete answer from Kafka; recording waits", "err", err)
+			}
+			s.setProven(false)
+			if silent == maxSilence {
+				s.fail(err)
+				return
+			}
+		case err != nil && s.Bridge.hasSource():
+			s.loseSource(err)
+			return
+		default:
+			silent = 0
+			s.setProven(true)
+		}
+		sleep(s.ctx, s.askEvery)
+	}
+}
+
+func (s *session) setProven(proven bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	select {
+	case <-s.proven:
+		if !proven {
+			s.proven = make(chan struct{})
+		}
+	default:
+		if proven {
+			close(s.proven)
+		}
+	}
+}
+
+// waitProven waits until the last answer of Kafka was a complete one. It
+// returns false if ctx ends first.
+func (s *session) waitProven(ctx context.Context) bool {
+	s.mu.Lock()
+	proven := s.proven
+	s.mu.Unlock()
+	select {
+	case <-proven:
+		return true
+	default:
+	}
+	select {
+	case <-proven:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// record connects to the engine and records its events, over reconnects,
+// until the session ends or the engine is refused (the returned error).
+func (s *session) record() error {
+	b := s.Bridge
+	ctx, stop := context.WithCancelCause(s.ctx)
+	defer stop(nil)
+	recording := false // the hello of this connection is in the log
+	engine := s.Engine
+	engine.OnConnect = func() {
+		recording = false
+		b.NewEpoch(b.logEpoch())
+	}
+	engine.OnDisconnect = func() {
+		if recording && s.waitProven(s.ctx) && !s.broken.Load() {
+			b.Disconnect()
+		}
+	}
+	_ = engine.Run(ctx, func(ev feed.Event) {
+		if !s.waitProven(ctx) || ctx.Err() != nil {
+			return
+		}
+		var err error
+		switch {
+		case ev.Type == feed.TypeHello:
+			recording = false
+			err = s.begin(ctx, ev)
+			recording = err == nil
+		case !recording:
+			err = refusedError{errors.New("the engine does not begin with a hello")}
+		case max(ev.UpdateID, ev.TradeID, ev.AggID) > feed.MaxID:
+			recording = false
+			err = refusedError{fmt.Errorf("%s event with an ID above %d", ev.Type, int64(feed.MaxID))}
+		default:
+			b.Emit(ev)
+		}
+		if err != nil {
+			if !errors.As(err, new(refusedError)) && s.ctx.Err() == nil {
+				s.fail(err)
+			}
+			stop(err)
+		}
+	})
+	if err := context.Cause(ctx); errors.As(err, new(refusedError)) {
+		return err
+	}
+	return nil
+}
+
+// begin checks the hello of a new engine connection and records it.
+func (s *session) begin(ctx context.Context, ev feed.Event) error {
+	b := s.Bridge
+	for b.Pending() > 0 { // the state must include the connection before
+		if sleep(ctx, time.Millisecond); ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+	}
+	_, _, _, err := s.check.Bounds(ctx)
+	for errors.Is(err, kafkalog.ErrNoAnswer) {
+		if sleep(ctx, 10*time.Millisecond); ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		_, _, _, err = s.check.Bounds(ctx)
+	}
+	if err != nil && b.hasSource() {
+		s.loseSource(err)
+		return err
+	}
+	provable := err == nil
+
+	h, err := feed.ParseHello(ev.Raw)
+	if err != nil {
+		return refusedError{err}
+	}
+	if h.Run != "" && h.Run == s.setBack {
+		return refusedError{kafkalog.ErrSetBack}
+	}
+	if err := b.check(h); err != nil {
+		return s.refuse(h, err)
+	}
+	source := b.source
+	if source == "" && h.Unused && provable && strings.HasPrefix(h.Source, "k") {
+		source = h.Source // nobody has received an ID of it, so nothing is missing
+	}
+	err = b.begin(ev, source, s.check.Place(), func(state *kafkalog.State, end int64) error {
+		bad, err := kafkalog.ReadTo(ctx, s.Kafka, s.Topic, state, end)
+		if err == nil && bad != "" {
+			err = errors.New(bad)
+		}
+		return err
+	})
+	if err != nil {
+		return s.refuse(h, err)
+	}
+	slog.Info("recording the engine", "epoch", b.Epoch(), "run", h.Run, "id_base", h.IDBase, "last_id", h.LastID, "source", source)
+	if source == "" {
+		slog.Warn("the log has no source; only /v1 can use it", "engine_source", h.Source, "unused", h.Unused, "kafka_check_passed", provable)
+	}
+	return nil
+}
+
+// refuse remembers a run that was set back.
+func (s *session) refuse(h feed.Hello, err error) error {
+	if errors.Is(err, kafkalog.ErrSetBack) {
+		s.setBack = h.Run
+	}
+	return err
+}
+
+// writeCheckpoints stores the state in intervals once a hello of this session
+// is in the log. Before that, the state may contain records that Kafka has
+// not on its disk.
+func (s *session) writeCheckpoints() {
+	for {
+		sleep(s.ctx, s.CheckpointInterval)
+		if s.ctx.Err() != nil {
+			return
+		}
+		cp, ok := s.Bridge.Checkpoint()
+		if !ok || !s.Bridge.recorded() {
+			continue
+		}
+		if err := s.store(s.ctx, cp); err != nil && s.ctx.Err() == nil {
+			slog.Warn("checkpoint write failed; retrying next interval", "err", err)
+		}
+	}
+}
+
+// store writes a checkpoint and waits until Kafka has it or ctx ends. In the
+// second case Kafka may still get it, before any later checkpoint.
+func (r *Runner) store(ctx context.Context, cp kafkalog.Checkpoint) error {
+	value, err := json.Marshal(cp)
+	if err != nil {
+		return err
+	}
+	stored := make(chan error, 1)
+	r.checkpoints.Produce(context.Background(), &kgo.Record{Key: kafkalog.Key(r.Topic), Value: value},
+		func(_ *kgo.Record, err error) { stored <- err })
+	select {
+	case err = <-stored:
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+	if errors.Is(err, kerr.MessageTooLarge) {
+		r.Bridge.tooLarge.Add(1)
+		slog.Error("checkpoint is larger than Kafka accepts; raise max.message.bytes of its topic before Kafka deletes the records after the last checkpoint",
+			"topic", r.CheckpointTopic, "bytes", len(value))
+	}
+	if err == nil {
+		r.Bridge.CheckpointWritten(cp.Offset)
+	}
+	return err
+}

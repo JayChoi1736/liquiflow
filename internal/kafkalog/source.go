@@ -60,9 +60,9 @@ func consumerLag(highWatermark, next int64) int64 {
 type position struct {
 	from   int64  // next offset to read
 	synced bool   // state is complete as of from-1
-	epoch  string // when synced: current epoch and seq
-	seq    uint64
-	lostAt int64 // when unsynced: a checkpoint must cover offsets below this
+	epoch  string // of the newest hello
+	seq    uint64 // when synced: current seq
+	lostAt int64  // when unsynced: a checkpoint must cover offsets below this
 }
 
 // kindDisconnect is the err_kind of a bridge disconnect marker.
@@ -96,22 +96,19 @@ func (s *Source) disconnect() {
 }
 
 // start finds where to begin: after the latest checkpoint if the log still
-// continues it, else at the log start, unsynced.
+// continues it, else at the log start, unsynced. A checkpoint without a
+// hello also counts, because nothing before it helps: the source reads on
+// from there and waits for the next hello.
 func (s *Source) start(ctx context.Context) (position, error) {
 	for attempt := 1; ; attempt++ {
-		start, _, err := bounds(ctx, s.Opts, s.Topic)
+		pos, ok, err := s.tryRestore(ctx, 0)
+		if err == nil && !ok {
+			feed.LogState(ctx, slog.LevelInfo, feed.ModeKafka, feed.StateUnready, "topic", s.Topic,
+				"err_kind", "no_checkpoint", "reason", "no usable checkpoint; reading the event log until a hello or checkpoint",
+				"offset", pos.from)
+		}
 		if err == nil {
-			var pos position
-			var ok bool
-			if pos, ok, err = s.tryRestore(ctx, start); err == nil {
-				if !ok {
-					feed.LogState(ctx, slog.LevelInfo, feed.ModeKafka, feed.StateUnready, "topic", s.Topic,
-						"err_kind", "no_checkpoint", "reason", "no usable checkpoint; reading the event log from its start until a hello or checkpoint",
-						"offset", start)
-					pos = position{from: start, lostAt: start}
-				}
-				return pos, nil
-			}
+			return pos, nil
 		}
 		if ctx.Err() != nil {
 			return position{}, ctx.Err()
@@ -128,26 +125,28 @@ func (s *Source) start(ctx context.Context) (position, error) {
 
 // tryRestore restores the latest checkpoint if it has a hello, the log
 // still holds the event after it, and it covers every offset below lostAt
-// (where sync was lost). ok is false if there is no such checkpoint.
+// (where sync was lost). ok is false if there is no such checkpoint; pos is
+// then where a source without state begins.
 func (s *Source) tryRestore(ctx context.Context, lostAt int64) (pos position, ok bool, err error) {
+	// The checkpoint first: what it covers is then below the end.
+	cp, found, err := LatestCheckpoint(ctx, s.Opts, s.CheckpointTopic, s.Topic)
+	if err != nil {
+		return position{}, false, err
+	}
 	start, end, err := bounds(ctx, s.Opts, s.Topic)
 	if err != nil {
 		return position{}, false, err
 	}
-	cp, found, err := LatestCheckpoint(ctx, s.Opts, s.CheckpointTopic, s.Topic)
-	if err != nil || !found {
-		return position{}, false, err
-	}
 	next := cp.Offset + 1
-	if next < start || next > end || next < lostAt {
-		return position{}, false, nil
+	if !found || next < start || next > end || next < lostAt {
+		return position{from: start, lostAt: start}, false, nil
 	}
 	events, err := cp.Parse()
 	if err != nil {
 		return position{}, false, err
 	}
 	if len(events) == 0 || events[0].Type != feed.TypeHello {
-		return position{}, false, nil // the bridge was disconnected
+		return position{from: next, epoch: cp.Epoch, lostAt: next}, false, nil // the bridge was disconnected
 	}
 	if s.OnRestore != nil {
 		s.OnRestore(cp.Epoch, cp.Seq, events)
@@ -212,12 +211,14 @@ func (s *Source) read(ctx context.Context, pos position, emit func(feed.Event)) 
 				lose(r.Offset, "offset_gap", "offsets skipped", "expected_offset", pos.from)
 			}
 			pos.from = r.Offset + 1
-			ev, err := feed.Parse(r.Value)
+			ev, err := ParseRecord(r)
 			if err != nil {
 				lose(r.Offset, "malformed", "malformed event", "err", err.Error())
 				return
 			}
 			switch {
+			case ev.Epoch < pos.epoch:
+				return // written late by an earlier bridge; counts for nobody
 			case ev.Type == feed.TypeDisconnect:
 				lose(r.Offset, kindDisconnect, "bridge disconnected from the engine")
 				return

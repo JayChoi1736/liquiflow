@@ -9,9 +9,9 @@
 //
 // Because a gateway reading from offset 0 would replay days of events to
 // rebuild its book cache, lfbridge also writes checkpoints to a compacted
-// topic: the cached state (hello, latest depth and bbo per symbol) as of an
-// events offset. A gateway restores the latest checkpoint and reads on from
-// the next offset.
+// topic: the state of a reader (hello, latest depth, bbo and full book per
+// symbol) as of an events offset. A gateway restores the latest checkpoint
+// and reads on from the next offset.
 package kafkalog
 
 import (
@@ -19,14 +19,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strconv"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
-
-	"github.com/JayChoi1736/liquiflow/internal/feed"
 )
 
 // Default topic names.
@@ -39,110 +36,12 @@ const (
 // total order, which the cursor (epoch, seq) depends on.
 const Partition int32 = 0
 
-// Checkpoint is the gateway cache as of an events offset.
-type Checkpoint struct {
-	Epoch string `json:"epoch"`
-	// Offset is the events offset of the last event applied, -1 for none.
-	Offset int64 `json:"offset"`
-	// Seq is the hub seq after that event (last live seq, or hello's).
-	Seq uint64 `json:"seq"`
-	// Events are hello, then depth and bbo per symbol, as stamped JSON.
-	// Empty while the bridge is disconnected from the engine.
-	Events []json.RawMessage `json:"events"`
-}
-
 // Key is the checkpoint record key for an events topic.
 func Key(topic string) []byte { return []byte(topic + "/" + strconv.Itoa(int(Partition))) }
 
-// State follows the event log and produces checkpoints. Apply must be
-// called in log order.
-type State struct {
-	epoch  string
-	offset int64
-	seq    uint64
-	hello  json.RawMessage
-	books  map[string]*[2]json.RawMessage // depth, bbo
-}
-
-// NewState returns an empty state (no event applied).
-func NewState() *State { return &State{offset: -1, books: map[string]*[2]json.RawMessage{}} }
-
-// Offset returns the offset of the last applied event, -1 if none.
-func (s *State) Offset() int64 { return s.offset }
-
-// Apply updates the state with ev, read at offset. ev.Raw must be the
-// stamped record value.
-func (s *State) Apply(ev feed.Event, offset int64) {
-	s.offset = offset
-	switch ev.Type {
-	case feed.TypeHello:
-		s.epoch, s.seq, s.hello = ev.Epoch, ev.Seq, ev.Raw
-		s.books = map[string]*[2]json.RawMessage{}
-		return
-	case feed.TypeDisconnect:
-		s.epoch, s.hello = ev.Epoch, nil
-		s.books = map[string]*[2]json.RawMessage{}
-		return
-	}
-	if s.hello == nil {
-		return
-	}
-	if !ev.Snapshot {
-		s.seq = ev.Seq
-	}
-	switch ev.Type {
-	case feed.TypeDepth, feed.TypeBBO:
-		b := s.books[ev.Sym]
-		if b == nil {
-			b = new([2]json.RawMessage)
-			s.books[ev.Sym] = b
-		}
-		if ev.Type == feed.TypeDepth {
-			b[0] = ev.Raw
-		} else {
-			b[1] = ev.Raw
-		}
-	}
-}
-
-// Checkpoint returns a copy of the current state.
-func (s *State) Checkpoint() Checkpoint {
-	cp := Checkpoint{Epoch: s.epoch, Offset: s.offset, Seq: s.seq, Events: []json.RawMessage{}}
-	if s.hello == nil {
-		return cp
-	}
-	cp.Events = append(cp.Events, s.hello)
-	syms := make([]string, 0, len(s.books))
-	for sym := range s.books {
-		syms = append(syms, sym)
-	}
-	sort.Strings(syms)
-	for _, sym := range syms {
-		for _, raw := range s.books[sym] {
-			if raw != nil {
-				cp.Events = append(cp.Events, raw)
-			}
-		}
-	}
-	return cp
-}
-
-// Parse decodes the checkpoint's events.
-func (cp Checkpoint) Parse() ([]feed.Event, error) {
-	out := make([]feed.Event, 0, len(cp.Events))
-	for _, raw := range cp.Events {
-		ev, err := feed.Parse(raw)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ev)
-	}
-	return out, nil
-}
-
 // EnsureTopics creates the events topic (one partition) and the compacted
-// checkpoint topic if they do not exist, with the broker's default
-// replication factor, and checks that the events topic has one partition.
+// checkpoint topic if they do not exist, each with one replica (see Check),
+// and checks that the events topic has one partition.
 func EnsureTopics(ctx context.Context, cl *kgo.Client, events, checkpoints string) error {
 	adm := kadm.NewClient(cl)
 	compact := "compact"
@@ -150,7 +49,7 @@ func EnsureTopics(ctx context.Context, cl *kgo.Client, events, checkpoints strin
 		name string
 		cfg  map[string]*string
 	}{{events, nil}, {checkpoints, map[string]*string{"cleanup.policy": &compact}}} {
-		if _, err := adm.CreateTopic(ctx, 1, -1, t.cfg, t.name); err != nil && !errors.Is(err, kerr.TopicAlreadyExists) {
+		if _, err := adm.CreateTopic(ctx, 1, 1, t.cfg, t.name); err != nil && !errors.Is(err, kerr.TopicAlreadyExists) {
 			return fmt.Errorf("create topic %s: %w", t.name, err)
 		}
 	}

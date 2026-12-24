@@ -20,7 +20,7 @@ import (
 )
 
 // Filter selects events. Empty sets match everything. hello events always
-// pass the filter.
+// pass the filter, book events never do.
 type Filter struct {
 	Symbols map[string]bool
 	Types   map[string]bool
@@ -30,6 +30,11 @@ type Filter struct {
 func (f Filter) Match(ev *feed.Event) bool { return f.match(ev) }
 
 func (f Filter) match(ev *feed.Event) bool {
+	// The full book reuses a seq and is only for readers of the feed; the
+	// snapshot of a client has depth and bbo.
+	if ev.Type == feed.TypeBook {
+		return false
+	}
 	// hello is always delivered: it marks an engine (re)start, after which
 	// seq starts over and clients must reset their state.
 	if ev.Type == feed.TypeHello {
@@ -120,7 +125,7 @@ type Hub struct {
 
 // Default replay journal bounds.
 const (
-	DefaultJournalEvents = 4096
+	DefaultJournalEvents = 8192
 	DefaultJournalBytes  = 16 << 20
 )
 

@@ -1,0 +1,100 @@
+package kafkalog
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/JayChoi1736/liquiflow/internal/feed"
+)
+
+// Rebuild returns the state after the last record of the log, from the latest
+// checkpoint and the records after it. If the log has a source, lost says why
+// these records do not prove that nothing of the source is missing; it is ""
+// if they do. acked is the offset after the last record that Kafka has ever
+// acknowledged to this program.
+func Rebuild(ctx context.Context, opts []kgo.Opt, c *Check, acked int64) (s *State, lost string, err error) {
+	// The checkpoint first: what it covers is then below the end.
+	cp, found, err := LatestCheckpoint(ctx, opts, c.CheckpointTopic, c.Topic)
+	if err != nil {
+		return nil, "", fmt.Errorf("read the latest checkpoint: %w", err)
+	}
+	start, end, _, err := c.Bounds(ctx)
+	switch {
+	case errors.Is(err, ErrPlace):
+		lost = err.Error()
+	case err != nil:
+		return nil, "", err
+	case end < acked:
+		lost = fmt.Sprintf("the log ends at %d, but Kafka has acknowledged records up to %d", end, acked)
+	}
+
+	s = NewState()
+	from := start
+	switch {
+	case !found && start == 0:
+	case !found:
+		lost = fmt.Sprintf("there is no checkpoint and the log begins at %d", start)
+	case cp.Offset < end && start <= cp.Offset+1:
+		if s, err = RestoreState(cp); err != nil {
+			return nil, "", fmt.Errorf("checkpoint at offset %d: %w", cp.Offset, err)
+		}
+		from = cp.Offset + 1
+	default:
+		lost = fmt.Sprintf("the checkpoint is at %d, but the log has the offsets %d to %d", cp.Offset, start, end-1)
+		s.marks, s.newestEpoch = cp.Marks, cp.Epoch
+		s.sourced = cp.Source != ""
+	}
+	unread, err := readTo(ctx, opts, c.Topic, from, end, s, !found)
+	if err != nil {
+		return nil, "", err
+	}
+	if lost == "" {
+		lost = unread
+	}
+	_, place := s.Source()
+	if lost == "" && place != c.Place() {
+		lost = fmt.Sprintf("the log was recorded at %+v and is now at %+v", place, c.Place())
+	}
+	if !s.sourced {
+		lost = "" // nothing to lose
+	}
+	return s, lost, nil
+}
+
+// ReadTo applies the records from the next offset of s up to end.
+func ReadTo(ctx context.Context, opts []kgo.Opt, topic string, s *State, end int64) (lost string, err error) {
+	return readTo(ctx, opts, topic, s.Offset()+1, end, s, false)
+}
+
+// readTo applies the records in [from, end) to s. lost names a record that
+// is not what the bridge writes. If first is set, the first one must be hello.
+func readTo(ctx context.Context, opts []kgo.Opt, topic string, from, end int64, s *State, first bool) (lost string, err error) {
+	if from >= end {
+		s.offset = max(s.offset, end-1)
+		return "", nil
+	}
+	r, err := newReader(opts, topic, from)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	for offset := from; offset < end; offset++ {
+		ev, err := r.Next(ctx)
+		var bad *malformedError
+		switch {
+		case errors.As(err, &bad):
+			lost = err.Error()
+			s.Skip(offset)
+			continue
+		case err != nil:
+			return "", fmt.Errorf("read the log at offset %d: %w", offset, err)
+		case first && offset == from && ev.Type != feed.TypeHello:
+			lost = "the log does not begin with a hello"
+		}
+		s.Apply(ev, offset)
+	}
+	return lost, nil
+}
