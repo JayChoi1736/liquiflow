@@ -69,6 +69,9 @@ type ending struct {
 	deadline   time.Duration // when the socket is closed at the latest
 }
 
+// Session returns ConnOptions.Session.
+func (c *Conn) Session() any { return c.opts.Session }
+
 // Subscribe adds the streams or, for those that the connection has, changes
 // the variant. It takes effect before it returns: every later Publish reaches
 // the connection. After an error nothing has changed.

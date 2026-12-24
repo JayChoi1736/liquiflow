@@ -58,7 +58,9 @@ func main() {
 		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")
 		restWeight    = flag.Int("rest-weight-limit", spot.DefaultWeightLimit, "request weight that a client IP may use per minute in the spot API; 0 for no limit")
 		proxies       = flag.String("trusted-proxies", "", "comma-separated networks of the load balancers whose X-Forwarded-For header is believed, e.g. 10.0.0.0/8")
+		limits        wsConfig
 	)
+	limits.flags(flag.CommandLine)
 	flag.Parse()
 
 	var lvl slog.Level
@@ -86,6 +88,10 @@ func main() {
 		slog.Error("-max-data-age must not be negative")
 		os.Exit(2)
 	}
+	if err := limits.check(); err != nil {
+		slog.Error("bad limits", "err", err)
+		os.Exit(2)
+	}
 	if *restWeight < 0 {
 		slog.Error("-rest-weight-limit must not be negative")
 		os.Exit(2)
@@ -95,8 +101,13 @@ func main() {
 		slog.Error("bad -trusted-proxies", "err", err)
 		os.Exit(2)
 	}
+	limits.TrustedProxies = trusted
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// ctx ends the feed. After a signal, the streams still get data until
+	// their connections are closed.
+	ctx, end := context.WithCancel(context.Background())
+	defer end()
+	stopping, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	if *journalEvents < 0 || *journalMB < 0 || *journalMB > int(^uint(0)>>1)/(1<<20) {
@@ -105,9 +116,7 @@ func main() {
 	}
 	h := hub.NewWithJournal(*queue, *journalEvents, *journalMB<<20)
 
-	limits := fanout.DefaultOptions()
-	limits.TrustedProxies = trusted
-	srv := &server.Server{Hub: h, Fanout: fanout.New(limits)}
+	srv := &server.Server{Hub: h, Fanout: fanout.New(limits.Options)}
 	var past stats.History
 	if *clickhouse != "" {
 		ch := &history.ClickHouse{
@@ -138,9 +147,11 @@ func main() {
 	// has proven it.
 	publish, disconnected := h.Publish, h.Reset
 	if *source != "" {
-		values, state := stats.New(nil, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
+		srv.Streams = &spot.Streams{Registry: srv.Fanout, MaxMessages: limits.maxMessages}
+		values, state := stats.New(srv.Streams, market.Config{Source: *source, Kafka: src != nil, MaxAge: *maxDataAge}, past)
+		srv.Streams.State = state
 		srv.Market, srv.Stats = state, values
-		srv.Spot = spot.New(state, values, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted})
+		srv.Spot = spot.New(state, values, spot.Options{WeightLimit: *restWeight, TrustedProxies: trusted, Memory: limits.RequestMemory})
 		go state.Watch(ctx)
 		go values.Run(ctx)
 		if src != nil {
@@ -185,7 +196,17 @@ func main() {
 	}()
 
 	go func() {
-		<-ctx.Done()
+		<-stopping.Done()
+		stop() // another signal ends the program at once
+		if srv.Streams != nil {
+			delay := drainDelay
+			if limits.drain == 0 {
+				delay = 0
+			}
+			slog.Info("shutting down; another signal ends the gateway at once", "wait", delay, "drain", limits.drain)
+			srv.Streams.Drain(ctx, delay, limits.drain)
+		}
+		end()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(shutdownCtx)

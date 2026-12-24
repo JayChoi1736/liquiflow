@@ -70,6 +70,9 @@ type ConnOptions struct {
 	// MaxMessages is the number of messages that the client may send per
 	// second. Text, ping and pong count. 0 means no limit.
 	MaxMessages int
+	// Session is what the caller wants to know about the connection later, for
+	// example in the notice of Drain. Conn.Session returns it.
+	Session any
 }
 
 // Registry holds the streams and the connections of a gateway.
@@ -112,6 +115,9 @@ func New(o Options) *Registry {
 	}
 	return r
 }
+
+// Options returns the limits that the registry was made with.
+func (r *Registry) Options() Options { return r.opts }
 
 // Stream returns the stream with this name and creates it if needed. mode
 // counts only then. Streams are never removed, so the caller checks names from
@@ -250,9 +256,10 @@ func (r *Registry) StopAccepting() {
 
 // Drain refuses new connections, sends each open one the frame that notice
 // returns for it, and closes them with 1001 at even intervals over the window.
-// It returns when all are closed. When ctx ends, it closes the rest at once and
-// returns. notice can be nil, or return nil for a connection that gets none.
-func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration) {
+// left is the time until the gateway closes this connection. Drain returns when
+// all are closed. When ctx ends, it closes the rest at once and returns. notice
+// can be nil, or return nil for a connection that gets none.
+func (r *Registry) Drain(ctx context.Context, notice func(c *Conn, left time.Duration) *Frame, window time.Duration) {
 	r.StopAccepting()
 	r.mu.Lock()
 	conns := make([]*Conn, 0, len(r.conns))
@@ -262,18 +269,21 @@ func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window 
 	r.mu.Unlock()
 	defer r.CloseAll(ws.StatusGoingAway, shutdownReason)
 
+	start := now()
+	end := func(i int) time.Duration { // of the connection i
+		return start + window*time.Duration(i+1)/time.Duration(len(conns))
+	}
 	if notice != nil {
-		for _, c := range conns {
-			if f := notice(c); f != nil {
+		for i, c := range conns {
+			if f := notice(c, end(i)-now()); f != nil {
 				c.enqueue(&Frame{data: f.data, at: now()})
 			}
 		}
 	}
-	start := now()
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for i, c := range conns {
-		timer.Reset(start + window*time.Duration(i+1)/time.Duration(len(conns)) - now())
+		timer.Reset(end(i) - now())
 		select {
 		case <-timer.C:
 			c.Close(ws.StatusGoingAway, shutdownReason)

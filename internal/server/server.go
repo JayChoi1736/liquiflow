@@ -54,12 +54,14 @@ type Server struct {
 	// KafkaLag reports the event log consumer lag in records (ok false
 	// while unknown); nil when the gateway does not read from Kafka.
 	KafkaLag func() (records int64, ok bool)
-	// Fanout holds the WebSocket connections of the spot API, which has no
-	// streams yet. /metrics shows its counters unless it is nil.
+	// Fanout holds the WebSocket connections of the spot API. /metrics shows
+	// its counters unless it is nil.
 	Fanout *fanout.Registry
 	// Market is the state behind the spot API; nil when the gateway was
 	// started without -source. /readyz shows whether it may be served.
 	Market *market.State
+	// Streams serves /ws and /stream from Market; nil leaves them out.
+	Streams *spot.Streams
 	// Stats restores the trades and bars from before the start. /readyz waits
 	// for it for a minute. nil leaves that out.
 	Stats *stats.Stats
@@ -87,6 +89,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)
 	mux.HandleFunc("GET /v1/stats/{symbol}", s.handleStats)
+	if s.Streams != nil {
+		s.Streams.Handle(mux)
+	}
 
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("GET /", http.FileServerFS(static))
@@ -197,6 +202,9 @@ func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 	}
 	if err == nil && s.Stats != nil {
 		err = s.Stats.Err()
+	}
+	if s.Streams != nil && s.Streams.Draining() {
+		err = errors.New("the gateway is shutting down")
 	}
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": err.Error()})

@@ -1,6 +1,6 @@
 # Spot market data API: architecture
 
-This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only the REST paths of the [work items](#work-items) `rest-1` and `rest-2` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
+This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1`, `rest-2` and `streams-1` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
 
 The contract is the public [Binance Spot documentation](https://github.com/binance/binance-spot-api-docs), read at commit `0bdd70b9b4dc52631819a1cb57be5949602e0770` (2026-12-23). That repository has no license, so liquiflow links to it and never copies its schemas, payloads or text.
 
@@ -299,7 +299,7 @@ When the bridge refuses an engine, it writes nothing more, not even a disconnect
 
 ### Rule for a client
 
-A new connection needs a new snapshot. This is step 3 of the documented order book procedure, and every close code in [section 7](#7-several-gateways) repeats it. The same holds after a new `SUBSCRIBE` to a depth stream. A client that keeps its old book across connections is outside the procedure and outside the guarantee. The same applies to a value that a client kept from `@bookTicker` or another latest-value stream. These streams send the next change and not the current value, so the client asks REST for the current value after it has subscribed.
+A new connection needs a new snapshot. This is step 3 of the documented order book procedure, and every close code in [section 7](#7-several-gateways) repeats it. The same holds after a new `SUBSCRIBE` to a depth stream. A client that keeps its old book across connections is outside the procedure and outside the guarantee. The same applies to a value that a client kept from `@bookTicker` or another latest-value stream. These streams send the next change and not the current value, so the client asks REST for the current value after it has subscribed. The partial depth streams are the exception. They send the best levels in every window, as Binance documents it, also if nothing has changed.
 
 ### Without Kafka
 
@@ -604,7 +604,7 @@ The model has one symbol, bars of one second and no longer windows, and it does 
 | Writes | A connection writes at once if its last write is at least 20 ms old. Otherwise it waits until those 20 ms have passed or 64 entries are queued. It sends what is queued with `writev` (`net.Buffers`), at most 64 entries per call. The flag is `-ws-flush-interval`. |
 | Queue | It starts empty and grows on demand to 1,024 entries of 16 bytes. Entries that are being written count as well. |
 | Age limit | A frame that the kernel has not accepted completely 5 seconds after its publication closes the connection with 1013 `slow consumer`. The writer sets the write deadline from the oldest frame it holds. The flag is `-ws-max-queue-age`. |
-| Bytes for one client | Replies and pongs, and client messages above 512 bytes, count against one limit for the whole gateway, `-request-memory`. A request that finds no room gets 503. A connection that sends a long message is not read until there is room. Then the client has one minute to complete the message. While the connection waits for room, its pongs are not read either, so it closes with 1008 after more than a minute without room. |
+| Bytes for one client | Replies and pongs, and client messages above 512 bytes, count against one limit for the whole gateway, `-request-memory`. A request that finds no room gets 503. A reply to a control message of a stream connection that finds none closes the connection with 1013, because the client would not know its subscriptions. A connection that sends a long message is not read until there is room. Then the client has one minute to complete the message. While the connection waits for room, its pongs are not read either, so it closes with 1008 after more than a minute without room. |
 | Slow client, ordered streams | On overflow of the queue or at the age limit, the connection closes with 1013. The unsent frames are dropped, and a frame that was cut off is completed before the close frame. The client gets an unbroken beginning and then the code. |
 | Slow client, latest-value streams | When the current socket write has been blocked for longer than the flush interval, or the queue is full, a new frame replaces the unsent ones of its stream, in the queue position of the oldest. A full queue without a frame of that stream closes the connection as above. A client that keeps up gets every frame. A client that reads slowly stays connected. One that accepts nothing for 5 seconds is closed by the age limit. |
 | Close and removal | A publisher that finds a full queue only marks the connection as ended and wakes its writer. The writer then leaves the streams, without holding the lock of its queue. After that, `Subscribe` finds a mark under the lock of the subscriptions and returns an error. `Accept` checks the draining state under the registry lock. A connection has 1 second from the start of its end to take what is queued, to take the close frame and to answer it. Then the gateway closes the socket. It resets the connection (`SO_LINGER` 0) unless both sides have sent a close frame. Otherwise the kernel would keep the unsent data of a dead client after the close. A connection counts against `-ws-max-connections` until then. |
@@ -757,7 +757,7 @@ A 24-hour volume that is too low looks correct, so an error is better.
 | `-ws-max-connections` | 11,000 per gateway (not from Binance) | HTTP 503 |
 | `-ws-accept-rate` | 2,000 upgrades per second and gateway (not from Binance) | HTTP 503 with `Retry-After` |
 | `-ws-max-queue-age` | 5 seconds (not from Binance) | Close 1013 |
-| `-request-memory` | 256 MiB for all clients together (not from Binance) | Status 503 |
+| `-request-memory` | 256 MiB for all clients together (not from Binance). The value of the flag is in MiB. | Status 503 |
 | `-trusted-proxies` | none (not from Binance) | The peer address is the client IP. |
 
 A client message is limited to 64 KiB, which is enough for 1,024 stream names. A longer one closes the connection with 1009. The minute to complete a message above 512 bytes ([section 3](#3-fan-out)) is a constant as well. The weights of the endpoints are in the [tables below](#rest).
@@ -787,14 +787,14 @@ sequenceDiagram
   O->>G: SIGTERM
   G->>L: /readyz answers 503
   Note over G: 5 s, new upgrades get 503
-  G->>C: serverShutdown, T = planned end
+  G->>C: serverShutdown, T = end of this connection
   Note over G,C: 30 s, connections close evenly with 1001
   C->>L: reconnect
   L->>C: gateway B, same IDs
   G->>O: exit
 ```
 
-The flag `-drain` sets the 30 seconds. The process manager must allow 40 seconds before it kills the gateway. A second SIGTERM ends it at once.
+The flag `-drain` sets the 30 seconds. With 0, the gateway leaves out the wait of 5 seconds and closes all connections at once. The process manager must allow 40 seconds before it kills the gateway. A second SIGTERM ends it at once.
 
 **Reconnect storms.** A planned stop of 10,000 clients causes 333 reconnects per second. After a crash all clients return at once, and two limits protect the other gateways. `-ws-accept-rate` spreads the upgrades, and `-ws-max-connections` refuses what does not fit in memory. The depth snapshots cost little, because each is a copy of a small book. With N gateways, plan for (N - 1) × 10,000 clients so that the loss of one leaves room.
 
@@ -811,7 +811,7 @@ The flag `-drain` sets the 30 seconds. The process manager must allow 40 seconds
 | 1008 | Too many messages, no pong, or a message that was not completed in time | Correct the client, reconnect and take a new snapshot |
 | 1009 | Message too long | Correct the client, reconnect and take a new snapshot |
 | 1012 | The gateway's state restarted or is stale, or nothing proves that it is current | Reconnect and take a new snapshot |
-| 1013 | The client was too slow | Reconnect and take a new snapshot |
+| 1013 | The client was too slow, or the gateway had no memory for a reply | Reconnect and take a new snapshot |
 
 A client that does not read may see a broken connection instead of the code. It never sees a silent gap.
 
@@ -976,7 +976,7 @@ The first two rows are a little too high, because these writes would not need a 
 | Input | Used here | Measured by |
 |---|---|---|
 | Write cost on Linux with a real network interface | loopback on macOS × 3 | a later test on separate machines |
-| Time to apply and encode (A), about 700 encodings per second and variant, 3,500 if all variants are in use. Only the encoding of SBE events is [measured](#sbe-streams). | budget 5 ms | `streams-1` |
+| Time to apply and encode (A), about 700 encodings per second and variant, 3,500 if all variants are in use. Only the encoding of SBE events is [measured](#sbe-streams). `BenchmarkFrame` in `internal/spot` encodes the messages of `streams-1`. It has not been used for a measurement. | budget 5 ms | `capacity` |
 | Timers, scheduler and collector pauses (R) | budget 50 ms | `capacity` for one process, a later test under load |
 | Sizes of kline, ticker and partial depth frames in JSON | assumed, only for the budget of shared frames | `streams-2` |
 | Stack of a busy connection | budget 16 KiB | `capacity` |
@@ -1118,7 +1118,7 @@ type Listener interface {
 	// OnTime reports that the feed time of the symbol has entered a new second
 	// (gateway rule 11). It waits while a trade of the symbol is not published.
 	OnTime(sym *Symbol, ts int64)
-	OnRemoved(*Symbol) // gateway rule 9: close the streams of this symbol
+	OnRemoved(*Symbol) // gateway rule 9: close the streams of this symbol, which Symbols already lacks
 	OnRestart()        // missed events, or refusal (rule 7): close all streams with 1012
 }
 
@@ -1236,6 +1236,7 @@ func (s *Stream) Close(code ws.StatusCode, reason string)
 type ConnOptions struct {
 	OnText      func(*Conn, []byte) // on the reader goroutine, must not keep the bytes
 	MaxMessages int                 // per second, 0 for /ws-api/v3
+	Session     any                 // of the caller; Conn.Session returns it, for example to the notice of Drain
 }
 
 // Accept checks the connection limits, upgrades the request and starts the
@@ -1265,7 +1266,7 @@ func (r *Registry) StopAccepting()
 
 // Drain sends each connection its own form of serverShutdown and closes them
 // evenly over the window. Without a notice it only closes them.
-func (r *Registry) Drain(ctx context.Context, notice func(*Conn) *Frame, window time.Duration)
+func (r *Registry) Drain(ctx context.Context, notice func(c *Conn, left time.Duration) *Frame, window time.Duration)
 
 func (r *Registry) Metrics() []metrics.Metric
 
@@ -1431,6 +1432,21 @@ The documentation leaves some points open. liquiflow decides them as follows.
 | User data streams | excluded | | There are no accounts. |
 
 Binance documents replacement of outdated values only for the SBE stream `@bestBidAsk`. liquiflow also does it for the JSON streams marked "latest". Only a client that is behind notices it.
+
+The replies to control messages have the documented form. Binance shows the `id` only in the error for an unknown property, so the other documented errors do not have it. The documentation leaves the following cases open.
+
+| Case | Behavior |
+|---|---|
+| `SUBSCRIBE` with a stream that does not exist or is not supported, also with a symbol in capitals | `{"code":2,"msg":"Invalid request: unknown stream …","id":…}`. No stream of the request is added. In a URL, HTTP 400 |
+| `SUBSCRIBE` with more streams than `-ws-max-streams` allows | Error with code 2 and the `id`. No stream of the request is added. In a URL, HTTP 400 |
+| `SUBSCRIBE` while the gateway cannot prove within 1 second that its data is current | Error with code -1001 and the `id`. If the gateway refuses at once ([rule 7](#rules-for-a-gateway)), the connection is closed instead |
+| `UNSUBSCRIBE` with a stream that the connection does not have | `"result":null`, because the result is the one that the client wants |
+| Several streams in `/ws/<stream>`, separated by slashes | The connection gets all of them, as after `SUBSCRIBE` |
+| Start of the streams in a URL | A moment after the 101 response. Events in between are not sent. The reply to `SUBSCRIBE` comes after the start. |
+| `id` with hyphens or underscores | Accepted, because a UUID with 36 characters has hyphens |
+| `id` with JSON escapes, such as `"\u00411"` | The same as `"A1"`. The reply has the ID without escapes. |
+| Other values of `timeUnit` | HTTP 400 |
+| `Origin` header | Ignored. The data is public, and there are no cookies. |
 
 ### SBE streams
 
