@@ -411,7 +411,7 @@ func TestNothingIsLeftAfterClose(t *testing.T) {
 		"drain": func(t *testing.T, r *Registry, _ []*client) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			r.Drain(ctx, func(*Conn) *Frame { return NewFrame(false, []byte("bye")) }, 200*time.Millisecond)
+			r.Drain(ctx, func(*Conn, time.Duration) *Frame { return NewFrame(false, []byte("bye")) }, 200*time.Millisecond)
 			if ctx.Err() != nil || r.openConns() != 0 {
 				t.Errorf("Drain left %d connections", r.openConns())
 			}

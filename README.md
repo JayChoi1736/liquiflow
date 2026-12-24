@@ -154,6 +154,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
 | `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
 | `GET /api/v3/…` | the [spot market data API](#spot-market-data-api), with `-source` |
+| `GET /ws`, `GET /ws/{stream}`, `GET /stream?streams=…` | its [WebSocket streams](#websocket-streams), with `-source` |
 
 **Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
 
@@ -165,7 +166,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 
 Both counters start at 0 when the gateway process starts and are kept only in memory: they reset on every gateway restart and are per gateway. A new engine `hello` while already ready (for example a new epoch in the Kafka log without a disconnect marker) changes neither. Reading them: `engine_ready:false` with both counters 0 means the feed has never been ready since start; `feed_disconnects` equal to `feed_reconnects` with `engine_ready:true` means every outage so far recovered; `feed_disconnects` growing between two reads means repeated outages. `-stdin` never disconnects, so its counters stay 0.
 
-**Spot API readiness.** With `-source`, the gateway also keeps the full book, the recent trades and the bars of the last 32 days of each symbol for the [spot market data API](#spot-market-data-api). `/readyz` answers `{"ready":true}` with HTTP 200 while this state is complete and current, else 503 with an `error`, for example when the log has another source, when Kafka cannot prove the end of its log, or when the data is older than `-max-data-age`. The [design](docs/spot-api-architecture.md#rules-for-a-gateway) has all reasons. `/v1` and `/healthz` do not depend on it, so a load balancer for `/v1` keeps using `/healthz`.
+**Spot API readiness.** With `-source`, the gateway also keeps the full book, the recent trades and the bars of the last 32 days of each symbol for the [spot market data API](#spot-market-data-api). `/readyz` answers `{"ready":true}` with HTTP 200 while this state is complete and current, else 503 with an `error`, for example when the log has another source, when Kafka cannot prove the end of its log, when the data is older than `-max-data-age`, or when the gateway shuts down. The [design](docs/spot-api-architecture.md#rules-for-a-gateway) has all reasons. `/v1` and `/healthz` do not depend on it, so a load balancer for `/v1` keeps using `/healthz`.
 
 <a id="spot-api-history"></a>**Spot API values from before the start.** With `-kafka` and `-clickhouse`, a gateway that starts gets the older trades and bars from ClickHouse. Until they have arrived, `/readyz` answers 503, but for a minute at most, so that a broken ClickHouse does not keep every gateway out of service. Klines, tickers, average prices and older trades are refused for as long as the gateway cannot prove that they are complete, for example because ClickHouse is away, lacks a trade or is not configured. A gateway never returns a value that is too low. The live book, the recent trades and the values that its own trades cover are not affected.
 
@@ -241,6 +242,31 @@ curl -g 'localhost:8080/api/v3/ticker/price?symbols=["BTCUSDT","ETHUSDT"]'
 
 The [design](docs/spot-api-architecture.md#rest) lists what is planned and how liquiflow decides the points that the documentation leaves open.
 
+### WebSocket streams
+
+The gateway also serves a part of the documented [WebSocket streams](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md).
+
+```sh
+websocat 'ws://localhost:8080/ws/btcusdt@trade'
+websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTicker&timeUnit=MICROSECOND'
+```
+
+| Stream | Sent |
+|---|---|
+| `<symbol>@trade`, `<symbol>@aggTrade` | for each trade, and for all trades of one taker order at one price |
+| `<symbol>@bookTicker` | when the best bid or ask changes |
+| `<symbol>@depth`, `<symbol>@depth@100ms` | the changes of the book, once per second or every 100 ms, if there are any |
+| `<symbol>@depth5`, `@depth10`, `@depth20`, each also with `@100ms` | the best levels, once per second or every 100 ms |
+
+`SUBSCRIBE`, `UNSUBSCRIBE`, `LIST_SUBSCRIPTIONS`, `SET_PROPERTY` and `GET_PROPERTY` work as documented there. The following points are not in that documentation:
+
+- **A stream that does not exist** is an error. The gateway answers `SUBSCRIBE` with `{"code":2,"msg":"Invalid request: unknown stream …","id":…}` and adds none of the streams of the request. In a URL, it answers with HTTP 400.
+- **Close code 1012** means that the gateway cannot prove any more that its data is current, for example after a restart of the engine with `-connect`. New connections get HTTP 503 until it can. The [design](docs/spot-api-architecture.md#7-several-gateways) lists all close codes.
+- **A new connection or a new subscription** to a depth stream needs a new snapshot of the book.
+- **The streams in a URL** can start a moment after the connection is open. A `SUBSCRIBE` has taken effect when its reply arrives.
+
+[`examples/local-book`](examples/local-book/main.go) keeps a local order book from `GET /api/v3/depth` and the depth stream by the documented procedure: `go run ./examples/local-book -symbol BTCUSDT`.
+
 ## Configuration
 
 | Engine (`liquiflow-engine`) | Default | |
@@ -270,6 +296,14 @@ The [design](docs/spot-api-architecture.md#rest) lists what is planned and how l
 | `-max-data-age D` | `5s` | the spot API answers 503 when its data is older than this; `0` for no limit |
 | `-rest-weight-limit N` | 6000 | request weight that a client IP may use per minute in the spot API; `0` for no limit |
 | `-trusted-proxies LIST` | — | networks of the load balancers whose `X-Forwarded-For` header is believed, e.g. `10.0.0.0/8,fd00::/8` |
+| `-ws-max-streams`, `-ws-max-messages` | 1024, 5 | spot API: streams per connection, and messages per second that a client may send (ping and pong count). `0` turns a limit off, here and below |
+| `-ws-max-connections`, `-ws-accept-rate` | 11000, 2000 | spot API: open connections, and new ones per second, for all clients together |
+| `-ws-connect-limit` | 300 | spot API: new connections per client IP in 5 minutes |
+| `-ws-max-lifetime`, `-ws-ping-interval`, `-ws-pong-timeout` | `24h`, `20s`, `60s` | spot API: longest life of a connection, time between two pings, and time to answer one |
+| `-ws-max-queue-age` | `5s` | spot API: a connection that has not taken a message for this time is closed with code 1013 |
+| `-ws-flush-interval` | `20ms` | spot API: shortest time between two writes to one connection. Messages in between share a write |
+| `-request-memory MB` | 256 | MiB for long requests and for replies of all clients of the spot API together |
+| `-drain D` | `30s` | after SIGTERM, wait 5 s, tell the clients of the spot API and close their WebSocket connections evenly over this time. `0` closes them at once |
 
 | Bridge (`lfbridge`) | Default | |
 |---|---|---|
@@ -296,7 +330,7 @@ The [design](docs/spot-api-architecture.md#rest) lists what is planned and how l
 | `liquiflow_market_ready` | gateway, `-source` only | gauge | 0 or 1 | 1 while the state for the spot API is proven, complete and fresh, as in `/readyz`. |
 | `liquiflow_market_data_age_milliseconds` | gateway, `-source` only | gauge | milliseconds | How old that state can be. With `-kafka`, it is measured once per second against the end of the log. Absent until the state has been current once. |
 | `liquiflow_market_last_update_id` | gateway, `-source` only | gauge | ID | `u` of the full book. The label `symbol` is the name of the spot API, for example `BTCUSDT`. |
-| `liquiflow_ws_connections` | gateway | gauge | connections | Open WebSocket connections of the spot API. The clients of `/v1/ws` are not included. The spot API has no streams yet, so all `liquiflow_ws_*` values stay 0. |
+| `liquiflow_ws_connections` | gateway | gauge | connections | Open WebSocket connections of the spot API. The clients of `/v1/ws` are not included. |
 | `liquiflow_ws_blocked_connections` | gateway | gauge | connections | Connections whose current write has waited for the client for more than 20 ms (the flush interval). |
 | `liquiflow_ws_streams` | gateway | gauge | streams | Streams with at least one subscriber. |
 | `liquiflow_ws_subscriptions` | gateway | gauge | subscriptions | Subscriptions of all connections together. |
@@ -462,8 +496,8 @@ cmd/lfbench/       throughput/latency probe for the event stream
 cmd/lfbridge/      engine events -> Kafka event log, checkpoints
 internal/          feed (ingest, reconnect), hub (/v1 fan-out), server (HTTP),
                    market (books and trades for the spot API), stats (its
-                   klines, tickers and older trades), spot (its REST paths),
-                   fanout (its WebSocket connections), budget,
+                   klines, tickers and older trades), spot (its REST paths and
+                   streams), fanout (its WebSocket connections), budget,
                    bridge (Kafka producer), kafkalog (log reader, checkpoints,
                    archive replay), history (ClickHouse queries)
 deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)
@@ -481,7 +515,7 @@ make isolation-test # Unix-socket slow-consumer isolation (engine + lfbench)
 
 To measure the Go heap that an idle WebSocket connection costs and estimate a connection budget, see [docs/idle-connection-heap.md](docs/idle-connection-heap.md).
 
-The design of the spot market data API (REST, WebSocket and SBE) is in [docs/spot-api-architecture.md](docs/spot-api-architecture.md). Only the paths in [Spot market data API](#spot-market-data-api) exist so far.
+The design of the spot market data API (REST, WebSocket and SBE) is in [docs/spot-api-architecture.md](docs/spot-api-architecture.md). Only the paths and streams in [Spot market data API](#spot-market-data-api) exist so far.
 
 `make isolation-test` launches a real engine on a private Unix socket (`--seed 42 --rate 20000 --max-backlog-mb 1`) and runs `lfbench -isolation` with two simultaneous engine clients: one reads continuously, the other waits 4 seconds before reading. The test requires the paused connection to reach EOF, the engine log to say `slow consumer (backlog limit exceeded)`, and the fast connection to receive contiguous live sequence numbers **before and after** the slow disconnect. It exits nonzero on a timeout, sequence gap, premature fast disconnect, or missing backlog-limit log. It checks engine-socket isolation, not the gateway's independent `-queue` limit; the kernel send-buffer size and host load can affect how quickly the slow peer reaches its limit. Override `RATE`, `BACKLOG_MB`, `HOLD`, `TIMEOUT`, `ENGINE_BIN`, `LFBENCH_BIN`, or `TMPDIR` for a local environment. For example: `RATE=20000 BACKLOG_MB=1 HOLD=4s TIMEOUT=25s make isolation-test`.
 

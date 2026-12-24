@@ -51,6 +51,7 @@ services:
     depends_on: &gateway-deps
       kafka:
         condition: service_healthy
+    stop_grace_period: &gateway-stop 40s   # -drain needs 35 s
     restart: unless-stopped
 
   # A second gateway on the same log, to try cross-gateway resume:
@@ -63,6 +64,7 @@ services:
     ports:
       - "127.0.0.1:${HTTP_PORT_B:-8081}:8080"
     depends_on: *gateway-deps
+    stop_grace_period: *gateway-stop
     restart: unless-stopped
 
   # Copies every engine event into Kafka (topic md.events), stamped with an

@@ -352,11 +352,12 @@ func (s *State) symbol(sym string) *symbol {
 func (s *State) describe(source string, described []Symbol) {
 	v := &view{source: source, states: map[*Symbol]*symbol{}}
 	listed := map[string]*symbol{}
+	var removed []*Symbol
 	for i := range described {
 		desc := &described[i]
 		sy := s.symbol(desc.Feed)
 		if sy.desc != nil && *sy.desc != *desc {
-			s.listener.OnRemoved(sy.desc)
+			removed = append(removed, sy.desc)
 			sy = &symbol{}
 		}
 		if sy.desc == nil {
@@ -368,11 +369,14 @@ func (s *State) describe(source string, described []Symbol) {
 	}
 	for sym, sy := range s.symbols {
 		if listed[sym] == nil && sy.desc != nil {
-			s.listener.OnRemoved(sy.desc)
+			removed = append(removed, sy.desc)
 		}
 	}
 	s.symbols = listed
 	s.view.Store(v)
+	for _, desc := range removed {
+		s.listener.OnRemoved(desc)
+	}
 }
 
 // advance moves the feed time to ts, before the event with this ts applies.
