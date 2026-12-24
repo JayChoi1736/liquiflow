@@ -32,12 +32,20 @@ CREATE TABLE IF NOT EXISTS md.trades
     qty       UInt64,
     aggressor LowCardinality(String),
     taker     UInt64,
-    maker     UInt64
+    maker     UInt64,
+    -- For the spot API. An engine without IDs leaves tid at 0.
+    tid       UInt64,  -- trade ID; it rises with ts
+    aid       UInt64,  -- aggregate trade ID
+    prev      UInt64,  -- tid of the trade of this symbol before it, 0 for none
+    source    LowCardinality(String),  -- of the log, empty for none
+    INDEX tid_range tid TYPE minmax GRANULARITY 1,
+    INDEX aid_range aid TYPE minmax GRANULARITY 1
 )
 ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMMDD(ts)
 ORDER BY (sym, ts, epoch, seq);
 
+-- upgrade-trade-ids.sql has the same query for a volume from before the IDs.
 CREATE MATERIALIZED VIEW IF NOT EXISTS md.trades_mv TO md.trades AS
 SELECT
     JSONExtractString(raw, 'epoch')                        AS epoch,
@@ -48,9 +56,75 @@ SELECT
     JSONExtractUInt(raw, 'qty')                            AS qty,
     JSONExtractString(raw, 'aggressor')                    AS aggressor,
     JSONExtractUInt(raw, 'taker')                          AS taker,
-    JSONExtractUInt(raw, 'maker')                          AS maker
+    JSONExtractUInt(raw, 'maker')                          AS maker,
+    JSONExtractUInt(raw, 'tid')                            AS tid,
+    JSONExtractUInt(raw, 'aid')                            AS aid,
+    toUInt64OrZero(_headers.value[indexOf(_headers.name, 'prev')]) AS prev,
+    _headers.value[indexOf(_headers.name, 'source')]       AS source
 FROM md.events_queue
 WHERE JSONExtractString(raw, 'type') = 'trade';
+
+-- One row per minute in which a symbol has traded, for the klines of the spot
+-- API. A minute is here only if none of its trades is missing in md.trades:
+-- each one names the trade before it, and the next one names it. The newest
+-- minute has no next trade yet. Read the table with FINAL, because each run
+-- writes some minutes again.
+CREATE TABLE IF NOT EXISTS md.klines_1m
+(
+    source     LowCardinality(String),
+    sym        LowCardinality(String),
+    t          DateTime('UTC'),
+    prev       UInt64,  -- the trade before first_tid, 0 for none
+    first_tid  UInt64,
+    last_tid   UInt64,
+    open       Int64,   -- integer ticks
+    high       Int64,
+    low        Int64,
+    close      Int64,
+    volume     UInt64,
+    buy_volume UInt64,  -- of the trades whose taker has bought
+    quote      UInt128, -- ticks x quantity units
+    buy_quote  UInt128,
+    trades     UInt64
+)
+ENGINE = ReplacingMergeTree
+PARTITION BY toYYYYMM(t)
+ORDER BY (source, sym, t);
+
+-- Each run covers the time from 10 minutes before the newest bar to the newest
+-- trade. The first one can read a long log, so the frame is small, and ClickHouse
+-- sorts on the disk if it must.
+CREATE MATERIALIZED VIEW IF NOT EXISTS md.klines_1m_mv
+REFRESH EVERY 1 HOUR APPEND TO md.klines_1m AS
+SELECT
+    source,
+    sym,
+    minute          AS t,
+    min(before)     AS prev,
+    min(tid)        AS first_tid,
+    max(tid)        AS last_tid,
+    argMin(px, tid) AS open,
+    max(px)         AS high,
+    min(px)         AS low,
+    argMax(px, tid) AS close,
+    sum(qty)        AS volume,
+    sumIf(qty, aggressor = 'buy')                   AS buy_volume,
+    sum(toUInt128(px) * qty)                        AS quote,
+    sumIf(toUInt128(px) * qty, aggressor = 'buy') AS buy_quote,
+    count()         AS trades
+FROM
+(
+    SELECT
+        source, sym, toStartOfMinute(ts) AS minute, tid, px, qty, aggressor, prev AS before,
+        prev = lagInFrame(tid, 1, 0) OVER w  AS names,
+        tid = leadInFrame(prev, 1, 0) OVER w AS named
+    FROM md.trades FINAL
+    WHERE tid > 0
+      AND ts >= (SELECT toDateTime64(max(t), 9, 'UTC') - INTERVAL 10 MINUTE FROM md.klines_1m)
+    WINDOW w AS (PARTITION BY source, sym ORDER BY tid ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+)
+GROUP BY source, sym, minute
+HAVING min(names) = 1 AND min(named) = 1;
 
 -- Best bid/offer changes. A side is NULL when that side of the book is empty.
 -- snapshot = 1 rows are the state replayed on each bridge (re)connection.

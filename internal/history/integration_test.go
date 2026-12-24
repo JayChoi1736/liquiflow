@@ -47,7 +47,7 @@ func TestIntegrationDedupAndCandles(t *testing.T) {
 			t.Fatalf("%.40s: %s", sql, resp.Status)
 		}
 	}
-	exec("INSERT INTO md.trades VALUES " + strings.Join(rows, ","))
+	exec("INSERT INTO md.trades (epoch, seq, ts, sym, px, qty, aggressor, taker, maker) VALUES " + strings.Join(rows, ","))
 	t.Cleanup(func() { exec(fmt.Sprintf("DELETE FROM md.trades WHERE sym = '%s'", sym)) })
 
 	ctx := context.Background()
@@ -115,11 +115,11 @@ func TestIntegrationStats(t *testing.T) {
 			t.Fatalf("%.40s: %s", sql, resp.Status)
 		}
 	}
-	exec("INSERT INTO md.trades VALUES " + strings.Join(rows, ","))
+	exec("INSERT INTO md.trades (epoch, seq, ts, sym, px, qty, aggressor, taker, maker) VALUES " + strings.Join(rows, ","))
 	t.Cleanup(func() { exec(fmt.Sprintf("DELETE FROM md.trades WHERE sym IN ('%s', '%s')", sym, other)) })
 	// Seq 4 delivered again. A separate INSERT makes a separate part, so only
 	// FINAL (not dedup inside one insert block) removes it.
-	exec("INSERT INTO md.trades VALUES " + row(sym, 4, to.Add(-time.Nanosecond), 9, 3))
+	exec("INSERT INTO md.trades (epoch, seq, ts, sym, px, qty, aggressor, taker, maker) VALUES " + row(sym, 4, to.Add(-time.Nanosecond), 9, 3))
 
 	ctx := context.Background()
 	check := func(name string, from, to time.Time, trades uint64, volume, value string, vwap *float64) {
