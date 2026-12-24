@@ -16,6 +16,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
+	"slices"
+	"strings"
 )
 
 //go:embed inputs.json
@@ -79,15 +82,41 @@ func parseInputs(data []byte) (*Inputs, error) {
 	if err := json.Unmarshal(data, in); err != nil {
 		return nil, fmt.Errorf("inputs: %w", err)
 	}
-	if len(in.Loads) == 0 {
-		return nil, errors.New("inputs: no loads")
+	bad := notPositive(reflect.ValueOf(*in), "")
+	for i, l := range in.Loads {
+		bad = append(bad, notPositive(reflect.ValueOf(l), fmt.Sprintf("loads[%d].", i))...)
 	}
-	for _, l := range in.Loads {
-		if len(l.Ready) == 0 || l.Share <= 0 {
-			return nil, fmt.Errorf("inputs: load %q has no messages or no share", l.Name)
+	if bad != nil {
+		return nil, fmt.Errorf("inputs: missing or not positive: %s", strings.Join(bad, ", "))
+	}
+	if len(in.Loads) == 0 || in.Loads[0].Name != scenarios[0].name {
+		return nil, fmt.Errorf("inputs: the first load must be %q", scenarios[0].name)
+	}
+	for i, l := range in.Loads {
+		n := len(l.Ready)
+		if float64(n) < l.BusiestMessages || !(l.Ready[0] >= 0) || !slices.IsSorted(l.Ready) || l.Ready[n-1] > 1 {
+			return nil, fmt.Errorf("inputs: loads[%d].ready_ms must have busiest_messages or more times from 0 to 1000 in ascending order", i)
+		}
+		if l.Share > 1 {
+			return nil, fmt.Errorf("inputs: loads[%d].share is more than 1", i)
 		}
 	}
 	return in, nil
+}
+
+// notPositive returns the names of the numbers in a struct that are not
+// positive. One that the file does not have is 0, which would lower the result.
+func notPositive(v reflect.Value, prefix string) (names []string) {
+	for field, f := range v.Fields() {
+		name := prefix + field.Tag.Get("json")
+		switch {
+		case f.Kind() == reflect.Struct:
+			names = append(names, notPositive(f, name+".")...)
+		case f.Kind() == reflect.Float64 && !(f.Float() > 0):
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 func writeInputs(events, benches string, out io.Writer) error {

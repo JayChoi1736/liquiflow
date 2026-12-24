@@ -2,7 +2,7 @@
 
 **By calculation, one gateway with 12 cores and 4 GiB of memory serves the reference load with 10,000 clients. Nobody has run this many clients.** The largest number of connections in any measurement here is 50. [What the calculation does not prove](#what-the-calculation-does-not-prove) lists the gaps, and [Test it with real clients](#test-it-with-real-clients) has the commands that would close them.
 
-`cmd/lfcapacity` does the calculation. It exits with 1 if the reference load misses a target.
+`cmd/lfcapacity` does the calculation. It exits with 1 if the reference load misses a target. If a file for `-inputs` lacks a measured value, it names the value and exits with 1 without a result.
 
 ```sh
 go run ./cmd/lfcapacity                      # the inputs, the result and the other loads
