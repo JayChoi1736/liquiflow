@@ -154,6 +154,16 @@ func TestControlReplies(t *testing.T) {
 			{`{"method":"UNSUBSCRIBE","params":["nothing"],"id":"0f0d3c52-2bb9-4e0b-8c43-27a3c3ee1a0b"}`, `{"result":null,"id":"0f0d3c52-2bb9-4e0b-8c43-27a3c3ee1a0b"}`},
 			{`{"method":"LIST_SUBSCRIPTIONS","params":[],"id":41}`, `{"result":["ethusdt@aggTrade"],"id":41}`},
 
+			// Escapes in a string do not change its value. The limit is on the value.
+			{`{"method":"GET_PROPERTY","params":["combined"],"id":"\u00411"}`, fmt.Sprintf(`{"result":%t,"id":"A1"}`, path == "/stream")},
+			{`{"method":"GET_PROPERTY","params":["Combined"],"id":"\u0078\u002D1"}`, `{"code":0,"msg":"Unknown property","id":"x-1"}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":"` + strings.Repeat(`\u0061`, 36) + `"}`, `{"result":["ethusdt@aggTrade"],"id":"` + long + `"}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":"` + strings.Repeat(`\u0061`, 37) + `"}`, `{"code":2,"msg":"Invalid request: request ID must be an unsigned integer"}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":"a\u0020b"}`, `{"code":2,"msg":"Invalid request: request ID must be an unsigned integer"}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":"a\n"}`, `{"code":2,"msg":"Invalid request: request ID must be an unsigned integer"}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":"\ud800"}`, `{"code":2,"msg":"Invalid request: request ID must be an unsigned integer"}`},
+			{`{"method":"LIST_SUBSCRIPTIONS","id":""}`, `{"code":2,"msg":"Invalid request: request ID must be an unsigned integer"}`},
+
 			// The rows of the documented table of errors, in its order.
 			{`{"method":"SET_PROPERTY","params":["combine",true],"id":5}`, `{"code":0,"msg":"Unknown property","id":5}`},
 			{`{"method":"GET_PROPERTY","params":["Combined"],"id":"x"}`, `{"code":0,"msg":"Unknown property","id":"x"}`},

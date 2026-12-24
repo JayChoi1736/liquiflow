@@ -103,7 +103,7 @@ func parseControl(msg []byte) (req controlRequest, e *controlError) {
 	if t, _ := d.Token(); t != json.Delim('{') {
 		return req, invalidRequest("expected an object at %s", position(msg, d.InputOffset()))
 	}
-	var method, params json.RawMessage
+	var method, params, id json.RawMessage
 	methodEnd := int64(0)
 	for d.More() {
 		key, _ := d.Token()
@@ -115,7 +115,7 @@ func parseControl(msg []byte) (req controlRequest, e *controlError) {
 		case "params":
 			params = value
 		case "id":
-			req.id = value
+			id = value
 		}
 	}
 	_, _ = d.Token()
@@ -129,7 +129,8 @@ func parseControl(msg []byte) (req controlRequest, e *controlError) {
 		}
 		return req, invalidRequest("unknown variant `%.100s`, expected one of %s at %s", name, methodNames, position(msg, methodEnd))
 	}
-	if !validID(req.id) {
+	var ok bool
+	if req.id, ok = parseID(id); !ok {
 		return req, invalidRequest("request ID must be an unsigned integer")
 	}
 	if params != nil && json.Unmarshal(params, &req.params) != nil {
@@ -148,13 +149,20 @@ func position(msg []byte, n int64) string {
 }
 
 // idText also allows the hyphen, because a UUID with 36 characters has some.
-var idText = regexp.MustCompile(`^"[0-9A-Za-z_-]{1,36}"$`)
+var idText = regexp.MustCompile(`^[0-9A-Za-z_-]{1,36}$`)
 
-// validID accepts a signed integer of 64 bits, a short string and null. A
-// missing ID is not valid.
-func validID(id json.RawMessage) bool {
-	_, err := strconv.ParseInt(string(id), 10, 64)
-	return err == nil || string(id) == "null" || idText.Match(id)
+// parseID accepts a signed integer of 64 bits, a short string and null. A
+// missing ID is not valid. It returns the ID for the reply, without the escapes
+// that a string may have.
+func parseID(id json.RawMessage) (json.RawMessage, bool) {
+	if _, err := strconv.ParseInt(string(id), 10, 64); err == nil || string(id) == "null" {
+		return id, true
+	}
+	var text string
+	if json.Unmarshal(id, &text) != nil || !idText.MatchString(text) {
+		return nil, false
+	}
+	return json.RawMessage(`"` + text + `"`), true
 }
 
 // names returns the params as sorted names of streams.

@@ -1433,6 +1433,7 @@ The replies to control messages have the documented form. Binance shows the `id`
 | Several streams in `/ws/<stream>`, separated by slashes | The connection gets all of them, as after `SUBSCRIBE` |
 | Start of the streams in a URL | A moment after the 101 response. Events in between are not sent. The reply to `SUBSCRIBE` comes after the start. |
 | `id` with hyphens or underscores | Accepted, because a UUID with 36 characters has hyphens |
+| `id` with JSON escapes, such as `"\u00411"` | The same as `"A1"`. The reply has the ID without escapes. |
 | Other values of `timeUnit` | HTTP 400 |
 | `Origin` header | Ignored. The data is public, and there are no cookies. |
 
