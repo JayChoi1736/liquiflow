@@ -25,6 +25,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/feed/feedtest"
 	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/spot"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 func TestMain(m *testing.M) {
@@ -95,11 +96,11 @@ func newExchange(t *testing.T, kafka bool, gateways int) *exchange {
 	x := &exchange{T: t, books: map[int64]string{}}
 	for range gateways {
 		g := &gateway{streams: &spot.Streams{Registry: fanout.New(fanout.DefaultOptions()), MaxMessages: 5}}
-		g.state = market.NewState(g.streams, market.Config{Source: market.SourceAny, Kafka: kafka})
-		g.streams.State = g.state
+		values, state := stats.New(g.streams, market.Config{Source: market.SourceAny, Kafka: kafka}, nil)
+		g.state, g.streams.State = state, state
 		mux := http.NewServeMux()
 		g.streams.Handle(mux)
-		mux.Handle(spot.Prefix, spot.New(g.state, spot.Options{}))
+		mux.Handle(spot.Prefix, spot.New(state, values, spot.Options{}))
 		g.Server = httptest.NewServer(mux)
 		t.Cleanup(g.Close)
 		x.gateways = append(x.gateways, g)

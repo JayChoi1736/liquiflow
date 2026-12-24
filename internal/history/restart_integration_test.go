@@ -356,4 +356,5 @@ func TestIntegrationRestart(t *testing.T) {
 		}
 	}
 	t.Logf("%d answers are equal, after %d trades in %s", len(names), len(e.trades), time.Duration(e.Now-e.trades[0].Time))
+	restarted.agreesWithV1(t, ch, e)
 }
