@@ -204,6 +204,12 @@ var golden = []struct {
 	` + bidsBytes + `
 		1000 0100                          # asks
 	` + asksBytes + btcusdt},
+	{"depth snapshot, 300 levels", sbe.DepthSnapshotStreamEvent{Asks: make([]sbe.Level, 300)}, `
+		1200 1227 0100 0000
+		0000000000000000 0000000000000000 00 00
+		1000 0000
+		1000 2c01
+	` + strings.Repeat(`00`, 300*16) + `00`},
 	{"depth diff", sbe.DepthDiffStreamEvent{
 		EventTime: 0x01, FirstBookUpdateID: 0x02, LastBookUpdateID: 0x03, Exponents: exp28,
 		Bids: bids, Asks: asks, Symbol: "BTCUSDT",
@@ -280,19 +286,17 @@ var golden = []struct {
 		}},
 		Symbols: []sbe.SymbolInfo{
 			{
-				Status:                          sbe.StatusTrading,
-				BaseAssetPrecision:              8,
-				QuoteAssetPrecision:             7,
-				BaseCommissionPrecision:         6,
-				QuoteCommissionPrecision:        5,
-				OrderTypes:                      sbe.OrderTypeLimit | sbe.OrderTypeLimitMaker,
-				OCOAllowed:                      true,
-				QuoteOrderQtyMarketAllowed:      true,
-				CancelReplaceAllowed:            true,
-				IsSpotTradingAllowed:            true,
-				DefaultSelfTradePreventionMode:  sbe.SelfTradePreventionNone,
-				AllowedSelfTradePreventionModes: sbe.AllowSelfTradePreventionNone,
-				PegInstructionsAllowed:          sbe.Some(false),
+				Status:                     sbe.StatusTrading,
+				BaseAssetPrecision:         8,
+				QuoteAssetPrecision:        7,
+				BaseCommissionPrecision:    6,
+				QuoteCommissionPrecision:   5,
+				OrderTypes:                 sbe.OrderTypeLimit | sbe.OrderTypeLimitMaker,
+				OCOAllowed:                 true,
+				QuoteOrderQtyMarketAllowed: true,
+				CancelReplaceAllowed:       true,
+				IsSpotTradingAllowed:       true,
+				PegInstructionsAllowed:     sbe.Some(false),
 				Filters: []sbe.Filter{
 					sbe.PriceFilter{PriceExponent: -2, MinPrice: 1, MaxPrice: 2, TickSize: 3},
 					sbe.LotSizeFilter{QtyExponent: -8, MinQty: 4, MaxQty: 5, StepSize: 6},
@@ -304,7 +308,7 @@ var golden = []struct {
 				PermissionSets: [][]string{{"SPOT", "X"}, {}},
 				Symbol:         "BTCUSDT", BaseAsset: "BTC", QuoteAsset: "USDT",
 			},
-			{Status: sbe.StatusCancelOnly, DefaultSelfTradePreventionMode: sbe.SelfTradePreventionNone},
+			{Status: sbe.StatusCancelOnly},
 		},
 	}, `
 		0000 6700 0300 0500                # block 0, template 103
@@ -330,7 +334,7 @@ var golden = []struct {
 		03 425443 04 55534454              # baseAsset, quoteAsset
 		04 00 00 00 00 0000                # second symbol
 		00 00 00 00 00 00 00 00 00
-		01 00 ff                           # pegInstructionsAllowed null
+		01 01 ff                           # pegInstructionsAllowed null
 		0000 00000000                      # filters
 		0000 00000000                      # permissionSets
 		00 00 00
@@ -348,18 +352,24 @@ var golden = []struct {
 		0000000000000000 00 00
 		1000 00000000
 		1000 00000000`},
+	{"depth, 300 levels", sbe.DepthResponse{Bids: make([]sbe.Level, 300)}, `
+		0a00 c800 0300 0500
+		0000000000000000 00 00
+		1000 2c010000
+	` + strings.Repeat(`00`, 300*16) + `
+		1000 00000000`},
 	{"trades", sbe.TradesResponse{Exponents: exp28, Trades: []sbe.Trade{
 		{ID: 1, Price: 2, Qty: 3, QuoteQty: 4, Time: 5, IsBuyerMaker: true},
-		{ID: 6, IsBestMatch: true},
+		{ID: 6},
 	}}, `
 		0200 c900 0300 0500 fe f8          # block 2, template 201
 		2a00 02000000                      # trades: block 42
 		0100000000000000 0200000000000000 0300000000000000
-		0400000000000000 0500000000000000 01 00
+		0400000000000000 0500000000000000 01 01  # quoteQty, time, isBuyerMaker, isBestMatch
 		0600000000000000 0000000000000000 0000000000000000
 		0000000000000000 0000000000000000 00 01`},
 	{"aggregate trades", sbe.AggTradesResponse{Exponents: exp28, AggTrades: []sbe.AggTrade{{
-		AggTradeID: 1, Price: 2, Qty: 3, FirstTradeID: 4, LastTradeID: 5, Time: 6, IsBestMatch: true,
+		AggTradeID: 1, Price: 2, Qty: 3, FirstTradeID: 4, LastTradeID: 5, Time: 6,
 	}}}, `
 		0200 ca00 0300 0500 fe f8          # block 2, template 202
 		3200 01000000                      # aggTrades: block 50
@@ -390,6 +400,11 @@ var golden = []struct {
 	{"average price, nulls", sbe.AveragePriceResponse{Mins: 5}, `
 		1900 cc00 0300 0500
 		0500000000000000 00` + null64 + null64},
+	{"average price, zeros", sbe.AveragePriceResponse{
+		Price: sbe.Some(int64(0)), CloseTime: sbe.Some(sbe.Micros(0)),
+	}, `
+		1900 cc00 0300 0500
+		0000000000000000 00 0000000000000000 0000000000000000`},
 
 	// Block 0 and a group of tickers, or the ticker as the block.
 	{"24h", sbe.Ticker24hSymbolFullResponse(ticker24h), `b600 cd00 0300 0500` + ticker24hBytes},

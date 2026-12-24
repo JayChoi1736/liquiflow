@@ -63,8 +63,6 @@ var constants = []constant{
 	{"orderTypes", "TakeProfit", sbe.OrderTypeTakeProfit},
 	{"orderTypes", "TakeProfitLimit", sbe.OrderTypeTakeProfitLimit},
 	{"orderTypes", "LimitMaker", sbe.OrderTypeLimitMaker},
-	{"selfTradePreventionMode", "None", sbe.SelfTradePreventionNone},
-	{"allowedSelfTradePreventionModes", "None", sbe.AllowSelfTradePreventionNone},
 }
 
 // TestWriteSamples writes the input of scripts/sbe_check.py to $SBE_SAMPLES: the
@@ -127,13 +125,15 @@ func (f filler) oneOf(types []sbe.Message) reflect.Value {
 
 func (f filler) flip() bool { return f.r.IntN(2) == 0 }
 
-// between returns one of the limits in one of three calls.
+// between returns low, high or 0 in half of the calls.
 func (f filler) between(low, high int64) int64 {
 	switch f.r.IntN(6) {
 	case 0:
 		return low
 	case 1:
 		return high
+	case 2:
+		return 0
 	}
 	n := f.r.Int64N(high)
 	if low < 0 && f.flip() {
@@ -153,6 +153,8 @@ func (f filler) fill(v reflect.Value, name string) {
 			n = sbe.Int128{Hi: math.MinInt64, Lo: 1}
 		case 1:
 			n = sbe.Int128{Hi: math.MaxInt64, Lo: math.MaxUint64}
+		case 2:
+			n = sbe.Int128{}
 		}
 		v.Set(reflect.ValueOf(n))
 		return
@@ -162,7 +164,7 @@ func (f filler) fill(v reflect.Value, name string) {
 	case reflect.TypeFor[sbe.Filter]():
 		v.Set(f.oneOf(filters))
 		return
-	case reflect.TypeFor[sbe.OrderTypes](), reflect.TypeFor[sbe.SelfTradePreventionModes]():
+	case reflect.TypeFor[sbe.OrderTypes]():
 		var set uint64
 		for _, member := range constantsOf(v.Type()) {
 			if f.flip() {
@@ -191,6 +193,8 @@ func (f filler) fill(v reflect.Value, name string) {
 			v.SetFloat(-math.MaxFloat32)
 		case 1:
 			v.SetFloat(math.MaxFloat32)
+		case 2:
+			v.SetFloat(0)
 		default:
 			v.SetFloat(f.r.NormFloat64() * 100)
 		}
@@ -207,6 +211,9 @@ func (f filler) fill(v reflect.Value, name string) {
 		v.SetString(s)
 	case reflect.Slice:
 		n := f.r.IntN(4)
+		if name == "Bids" && f.r.IntN(10) == 0 {
+			n = 300 // more than one byte of the count
+		}
 		v.Set(reflect.MakeSlice(v.Type(), n, n))
 		for i := range n {
 			f.fill(v.Index(i), "")

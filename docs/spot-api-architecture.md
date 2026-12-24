@@ -1211,7 +1211,7 @@ type Result interface {
 }
 ```
 
-The `stats` and `sbe` work items define the API of their packages. `internal/stats` lets its caller read the values and publish them in one step under the mutex of the symbol (gateway rule 6). The encoders of `internal/sbe` append to the caller's buffer and allocate only if it is too small. They return an error if a string or a group is longer than its length field allows, for example a request `id` of more than 254 bytes.
+The `stats` and `sbe` work items define the API of their packages. `internal/stats` lets its caller read the values and publish them in one step under the mutex of the symbol (gateway rule 6). The encoders of `internal/sbe` append to the caller's buffer and allocate only if it is too small. They return an error if a string or a group is longer than its length field allows. In an SBE session, the WebSocket API therefore refuses a request with an `id` of more than 254 bytes, and its error response has an empty `id`.
 
 These conventions apply to all work items.
 
@@ -1316,7 +1316,7 @@ The size of an event follows from the schema. Here n is the number of trades, or
 | `DepthDiffStreamEvent` | 43 + 16n + s | 146 for 6 levels |
 | `DepthSnapshotStreamEvent` | 35 + 16n + s | 682 for 40 levels |
 
-- One side of a depth event holds at most 65,534 levels. The encoder returns an error for more, which only a merge after a hole can need. The listener then closes the stream with 1012, because one update ID cannot be split over two events.
+- One side of a depth event holds at most 65,534 levels. The encoder returns an error for more. The listener then closes the stream with 1012, because one update ID cannot be split over two events.
 - Encoding one of these examples took 0.03 to 0.33 µs and no allocation. These are 10 runs of 0.2 seconds each of `go test -run '^$' -bench StreamEvents ./internal/sbe` on an Apple M1 Max, at a load average of about 15.
 - `scripts/sbe_conformance.sh` downloads the official schema files and compares every field of the messages that `internal/sbe` encodes.
 

@@ -4,8 +4,7 @@
 //
 // Message, group and field names are those of the schemas, so that
 // scripts/sbe_conformance.sh can compare every field with the official files.
-// Groups and data that liquiflow never fills have no Go field: the encoder
-// writes them empty.
+// Fields that have the same value in every message of liquiflow have no Go field.
 //
 // A decimal is an integer mantissa, and the exponent is a separate field of the
 // message: price 2501 with PriceExponent -2 is 25.01.
@@ -34,7 +33,8 @@ type Message interface {
 	AppendSBE(dst []byte) ([]byte, error)
 }
 
-// Micros is a time in microseconds since the Unix epoch, UTC.
+// Micros is a time in microseconds since the Unix epoch, UTC. The engine counts
+// in nanoseconds.
 type Micros int64
 
 // Opt is an optional field. The zero value is null.
@@ -63,7 +63,8 @@ type Int128 struct {
 func NewInt128(v int64) Int128 { return Int128{Hi: v >> 63, Lo: uint64(v)} }
 
 // Exponents are the exponents of all prices and quantities of a message, or of a
-// ticker. Amounts in the quote asset use the exponent of the price.
+// ticker. Amounts in the quote asset use the exponent of the price. The zero value
+// stands for whole numbers.
 type Exponents struct {
 	PriceExponent int8
 	QtyExponent   int8

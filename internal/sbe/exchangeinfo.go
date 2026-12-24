@@ -8,27 +8,25 @@ type ExchangeInfoResponse struct {
 
 // SymbolInfo describes one symbol.
 type SymbolInfo struct {
-	Status                          SymbolStatus
-	BaseAssetPrecision              uint8
-	QuoteAssetPrecision             uint8
-	BaseCommissionPrecision         uint8
-	QuoteCommissionPrecision        uint8
-	OrderTypes                      OrderTypes
-	IcebergAllowed                  bool
-	OCOAllowed                      bool
-	OTOAllowed                      bool
-	QuoteOrderQtyMarketAllowed      bool
-	AllowTrailingStop               bool
-	CancelReplaceAllowed            bool
-	AmendAllowed                    bool
-	IsSpotTradingAllowed            bool
-	IsMarginTradingAllowed          bool
-	DefaultSelfTradePreventionMode  SelfTradePreventionMode
-	AllowedSelfTradePreventionModes SelfTradePreventionModes
-	PegInstructionsAllowed          Opt[bool]
-	Filters                         []Filter
-	PermissionSets                  [][]string
-	Symbol, BaseAsset, QuoteAsset   string
+	Status                        SymbolStatus
+	BaseAssetPrecision            uint8
+	QuoteAssetPrecision           uint8
+	BaseCommissionPrecision       uint8
+	QuoteCommissionPrecision      uint8
+	OrderTypes                    OrderTypes
+	IcebergAllowed                bool
+	OCOAllowed                    bool
+	OTOAllowed                    bool
+	QuoteOrderQtyMarketAllowed    bool
+	AllowTrailingStop             bool
+	CancelReplaceAllowed          bool
+	AmendAllowed                  bool
+	IsSpotTradingAllowed          bool
+	IsMarginTradingAllowed        bool
+	PegInstructionsAllowed        Opt[bool]
+	Filters                       []Filter
+	PermissionSets                [][]string
+	Symbol, BaseAsset, QuoteAsset string
 }
 
 // SymbolStatus is the enum symbolStatus.
@@ -55,20 +53,6 @@ const (
 	OrderTypeTakeProfit
 	OrderTypeTakeProfitLimit
 	OrderTypeLimitMaker
-)
-
-// SelfTradePreventionMode is the enum selfTradePreventionMode. liquiflow has no
-// self-trade prevention, so only NONE has a name here.
-type SelfTradePreventionMode uint8
-
-// SelfTradePreventionModes is the set allowedSelfTradePreventionModes. NONE has
-// another number in it than in the enum.
-type SelfTradePreventionModes uint8
-
-// NONE as the default mode and as a member of the allowed modes.
-const (
-	SelfTradePreventionNone      SelfTradePreventionMode  = 1
-	AllowSelfTradePreventionNone SelfTradePreventionModes = 1 << 0
 )
 
 // AppendSBE implements Message.
@@ -103,8 +87,8 @@ func (w *writer) symbolInfo(s *SymbolInfo) {
 	w.bool(s.AmendAllowed)
 	w.bool(s.IsSpotTradingAllowed)
 	w.bool(s.IsMarginTradingAllowed)
-	w.u8(uint8(s.DefaultSelfTradePreventionMode))
-	w.u8(uint8(s.AllowedSelfTradePreventionModes))
+	w.u8(1)      // defaultSelfTradePreventionMode: the value NONE
+	w.u8(1 << 0) // allowedSelfTradePreventionModes: the bit NONE
 	w.optBool(s.PegInstructionsAllowed)
 
 	w.group(0, len(s.Filters))

@@ -23,11 +23,15 @@ SCOPE = {
 }
 FILTERS = {"PriceFilter", "LotSizeFilter", "NotionalFilter"}
 NOT_A_RESULT = FILTERS | {"WebSocketResponse", "ServerShutdownEvent"}
-# liquiflow has no values for these, and its Go types have no field for them.
-ALWAYS_EMPTY = {
-    "ErrorResponse.data",
-    "ExchangeInfoResponse.exchangeFilters",
-    "ExchangeInfoResponse.sors",
+# These have no Go field, because liquiflow always sends the same value.
+FIXED = {
+    "ErrorResponse.data": None,
+    "ExchangeInfoResponse.exchangeFilters": [],
+    "ExchangeInfoResponse.sors": [],
+    "ExchangeInfoResponse.symbols.defaultSelfTradePreventionMode": 1,  # NONE
+    "ExchangeInfoResponse.symbols.allowedSelfTradePreventionModes": 1 << 0,  # NONE
+    "TradesResponse.trades.isBestMatch": 1,  # True
+    "AggTradesResponse.aggTrades.isBestMatch": 1,  # True
 }
 
 FLOAT_MAX = struct.unpack("<f", b"\xff\xff\x7f\x7f")[0]
@@ -134,7 +138,8 @@ class Schema:
         if kind == "set" and v & ~sum(1 << int(x.text) for x in self.types[type_name]):
             raise Mismatch(f"{path}: {v} has a bit that is not in {type_name}")
         self.seen[path].add(v if kind == "enum" else "value")
-        self.seen[path].update(name for name, limit in (("lowest", low), ("highest", high)) if v == limit)
+        labels = {"lowest": low, "highest": high, "zero": 0}
+        self.seen[path].update(label for label, special in labels.items() if v == special)
         return v
 
     def header(self, reader, type_name):
@@ -213,8 +218,8 @@ class Schema:
     def special_values(self, member, path):
         """Returns what the samples must have shown of a field, a group or data."""
         type_name = member.get("type")
-        if path in ALWAYS_EMPTY:
-            return {"empty"}
+        if path in FIXED:
+            return set()
         if tag(member) == "group":
             return {"empty", "entries"}
         if tag(member) == "data":
@@ -228,7 +233,7 @@ class Schema:
             return need | {0, 1}
         if self.kind(type_name) in ("enum", "set"):
             return need
-        return need | {"lowest", "highest"}
+        return need | {"lowest", "highest", "zero"}
 
     def missing(self, element, path):
         for member in element:
@@ -237,7 +242,7 @@ class Schema:
                 continue
             for label in sorted(self.special_values(member, p) - self.seen[p], key=str):
                 yield f"{p}: no sample with {label}"
-            if tag(member) == "group" and p not in ALWAYS_EMPTY:
+            if tag(member) == "group" and p not in FIXED:
                 yield from self.missing(member, p)
 
 
@@ -253,9 +258,8 @@ def differences(want, got, path=""):
         want = {name.lower(): value for name, value in want.items()}
         for name, value in got.items():
             p = f"{path}.{name}"
-            if p in ALWAYS_EMPTY:
-                if value:
-                    yield f"{p}: {value!r:.200}, want nothing"
+            if p in FIXED:
+                yield from differences(FIXED[p], value, p)
             elif name.lower() not in want:
                 yield f"{p}: the Go type has no such field"
             else:
@@ -263,8 +267,8 @@ def differences(want, got, path=""):
         for name in want:
             yield f"{path}.{name}: the schema has no such field"
     elif isinstance(want, list) and isinstance(got, list) and len(want) == len(got):
-        for i, (w, g) in enumerate(zip(want, got)):
-            yield from differences(w, g, f"{path}[{i}]")
+        for w, g in zip(want, got):
+            yield from differences(w, g, path)
     elif want != got:
         yield f"{path}: {got!r:.200}, want {want!r:.200}"
 

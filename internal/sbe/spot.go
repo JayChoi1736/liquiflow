@@ -7,8 +7,8 @@ type WebSocketResponse struct {
 	SBESchemaIDVersionDeprecated bool
 	Status                       uint16
 	RateLimits                   []RateLimitUsage
-	ID                           string // the request ID as a string, "" for null
-	Result                       Message
+	ID                           string  // the request ID as a string, "" for null
+	Result                       Message // required, an ErrorResponse for a failed request
 }
 
 // RateLimit is a limit in ExchangeInfoResponse.
@@ -140,6 +140,9 @@ func (m DepthResponse) AppendSBE(dst []byte) ([]byte, error) {
 	return w.end()
 }
 
+// The engine matches at the best price of the book only.
+const isBestMatch = true
+
 // TradesResponse answers trades and historicalTrades.
 type TradesResponse struct {
 	Exponents
@@ -154,7 +157,6 @@ type Trade struct {
 	QuoteQty     int64
 	Time         Micros
 	IsBuyerMaker bool
-	IsBestMatch  bool
 }
 
 // AppendSBE implements Message.
@@ -170,7 +172,7 @@ func (m TradesResponse) AppendSBE(dst []byte) ([]byte, error) {
 		w.i64(t.QuoteQty)
 		w.time(t.Time)
 		w.bool(t.IsBuyerMaker)
-		w.bool(t.IsBestMatch)
+		w.bool(isBestMatch)
 	}
 	return w.end()
 }
@@ -190,7 +192,6 @@ type AggTrade struct {
 	LastTradeID  int64
 	Time         Micros
 	IsBuyerMaker bool
-	IsBestMatch  bool
 }
 
 // AppendSBE implements Message.
@@ -207,7 +208,7 @@ func (m AggTradesResponse) AppendSBE(dst []byte) ([]byte, error) {
 		w.i64(t.LastTradeID)
 		w.time(t.Time)
 		w.bool(t.IsBuyerMaker)
-		w.bool(t.IsBestMatch)
+		w.bool(isBestMatch)
 	}
 	return w.end()
 }
