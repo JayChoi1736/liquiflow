@@ -62,11 +62,21 @@ func (r *Reader) Next(ctx context.Context) (feed.Event, error) {
 		return feed.Event{}, fmt.Errorf("%w: expected offset %d, got %d", ErrNotRetained, r.next, rec.Offset)
 	}
 	r.next++
-	ev, err := feed.Parse(rec.Value)
+	ev, err := ParseRecord(rec)
 	if err != nil {
-		return feed.Event{}, fmt.Errorf("event log offset %d: %v", rec.Offset, err.Error())
+		return feed.Event{}, &malformedError{rec.Offset, err}
 	}
 	return ev, nil
+}
+
+// malformedError reports a record that is not an event.
+type malformedError struct {
+	offset int64
+	err    error
+}
+
+func (e *malformedError) Error() string {
+	return fmt.Sprintf("event log offset %d: %v", e.offset, e.err)
 }
 
 // Close releases the reader.

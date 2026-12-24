@@ -65,7 +65,7 @@ void market_ioc_buy_partial_fill() {
   assert(out.count(kTrade) == 1);
   assert(out.count("\"type\":\"trade\",\"sym\":\"TEST\",\"px\":100,"
                    "\"qty\":3,\"aggressor\":\"buy\",\"taker\":3,"
-                   "\"maker\":2}") == 1);
+                   "\"maker\":2,\"tid\":1,\"aid\":1}") == 1);
   assert(out.count("\"event\":\"cancel\",\"oid\":3,\"side\":\"buy\","
                    "\"px\":0,\"qty\":5,\"open\":2}") == 1);
 

@@ -88,7 +88,7 @@ func (s *Server) heartbeat() time.Duration {
 }
 
 // eventTypes are the values accepted by ?types=.
-var eventTypes = []string{feed.TypeHello, feed.TypeOrder, feed.TypeTrade, feed.TypeBBO, feed.TypeDepth}
+var eventTypes = []string{feed.TypeHello, feed.TypeOrder, feed.TypeTrade, feed.TypeBBO, feed.TypeDepth, feed.TypeLevel, feed.TypeHeartbeat}
 
 // parseFilter reads ?symbols=A,B&types=trade,bbo. An omitted or empty
 // parameter matches everything; repeated parameters, empty list items and
