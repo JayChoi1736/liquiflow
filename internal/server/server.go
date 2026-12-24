@@ -23,6 +23,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
+	"github.com/JayChoi1736/liquiflow/internal/market"
 	"github.com/JayChoi1736/liquiflow/internal/metrics"
 )
 
@@ -54,6 +55,9 @@ type Server struct {
 	// Fanout holds the WebSocket connections of the spot API, which has no
 	// endpoints yet. /metrics shows its counters unless it is nil.
 	Fanout *fanout.Registry
+	// Market is the state behind the spot API; nil when the gateway was
+	// started without -source. /readyz shows whether it may be served.
+	Market *market.State
 
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
@@ -64,6 +68,7 @@ type Server struct {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.Handle("GET /metrics", metrics.Handler(s.metrics))
 	mux.HandleFunc("GET /v1/symbols", s.handleSymbols)
 	mux.HandleFunc("GET /v1/snapshot/{symbol}", s.handleSnapshot)
@@ -164,6 +169,21 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		code = http.StatusServiceUnavailable
 	}
 	writeJSON(w, code, st)
+}
+
+// handleReady tells a load balancer whether this gateway may serve the spot
+// API. /healthz is about /v1.
+func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	err := errors.New("the gateway was started without -source")
+	if s.Market != nil {
+		err = s.Market.Err()
+	}
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ready": true})
 }
 
 func (s *Server) handleSymbols(w http.ResponseWriter, _ *http.Request) {

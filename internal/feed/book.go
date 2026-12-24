@@ -25,13 +25,15 @@ func NewBook(idBase int64) *Book {
 	return &Book{U: idBase, TradeID: idBase, AggID: idBase, Bids: map[int64]int64{}, Asks: map[int64]int64{}}
 }
 
-type levels struct {
+// Levels are the price levels of a book or level event as [price, quantity].
+type Levels struct {
 	Bids [][2]int64 `json:"bids"`
 	Asks [][2]int64 `json:"asks"`
 }
 
-func parseLevels(ev Event, typ string) (levels, error) {
-	var l levels
+// ParseLevels returns the levels of ev, which must have the type typ.
+func ParseLevels(ev Event, typ string) (Levels, error) {
+	var l Levels
 	if ev.Type != typ {
 		return l, fmt.Errorf("%s event, want %s", ev.Type, typ)
 	}
@@ -43,7 +45,7 @@ func parseLevels(ev Event, typ string) (levels, error) {
 
 // ParseBook returns the book of a book event.
 func ParseBook(ev Event) (*Book, error) {
-	l, err := parseLevels(ev, TypeBook)
+	l, err := ParseLevels(ev, TypeBook)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +64,7 @@ func (b *Book) Apply(ev Event) error {
 	if ev.UpdateID != b.U+1 {
 		return ErrUpdateGap
 	}
-	l, err := parseLevels(ev, TypeLevel)
+	l, err := ParseLevels(ev, TypeLevel)
 	if err != nil {
 		return err
 	}

@@ -148,6 +148,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
 | `GET /v1/symbols` | symbols announced by the engine |
 | `GET /healthz` | stats and feed readiness (below); returns 503 while the feed is not ready |
+| `GET /readyz` | whether the gateway may serve the planned spot market data API (below); 503 with the reason while it may not |
 | `GET /metrics` | archive replay slots and Kafka consumer lag in Prometheus text format ([metrics](#metrics)) |
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
@@ -162,6 +163,8 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `feed_reconnects` | Times `engine_ready` went from `false` back to `true` after the first ready. The first ready is not a reconnect, and failed connection attempts are not counted (see the logs for those). |
 
 Both counters start at 0 when the gateway process starts and are kept only in memory: they reset on every gateway restart and are per gateway. A new engine `hello` while already ready (for example a new epoch in the Kafka log without a disconnect marker) changes neither. Reading them: `engine_ready:false` with both counters 0 means the feed has never been ready since start; `feed_disconnects` equal to `feed_reconnects` with `engine_ready:true` means every outage so far recovered; `feed_disconnects` growing between two reads means repeated outages. `-stdin` never disconnects, so its counters stay 0.
+
+**Spot API readiness.** With `-source`, the gateway also keeps the full book and the recent trades of each symbol for the planned spot market data API. No endpoint serves them yet. `/readyz` answers `{"ready":true}` with HTTP 200 while this state is complete and current, else 503 with an `error`, for example when the log has another source, when Kafka cannot prove the end of its log, or when the data is older than `-max-data-age`. The [design](docs/spot-api-architecture.md#rules-for-a-gateway) has all reasons. `/v1` and `/healthz` do not depend on it, so a load balancer for `/v1` keeps using `/healthz`.
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
@@ -223,6 +226,8 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (81
 | `-clickhouse-user` | `default` | ClickHouse user |
 | `-kafka LIST` | — | read the `lfbridge` event log from these brokers instead of an engine; serve old replay cursors from it |
 | `-kafka-topic`, `-kafka-checkpoint-topic` | `md.events`, `md.checkpoints` | event log and checkpoint topics |
+| `-source S` | — (off) | build the state for the planned spot market data API, only from this source: the one that `--id-file-create` has printed. `any` accepts every engine and log, for local trials |
+| `-max-data-age D` | `5s` | the spot API answers 503 when its data is older than this; `0` for no limit |
 
 | Bridge (`lfbridge`) | Default | |
 |---|---|---|
@@ -246,6 +251,9 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (81
 | `liquiflow_archive_replay_slots_available` | gateway | gauge | slots | Free slots. `in_use + available` is always 32, the per-gateway limit. Both come from one read, so a scrape never shows another sum. |
 | `liquiflow_archive_replay_slot_rejections_total` | gateway | counter | requests | Replays answered **503** because all 32 slots were in use. |
 | `liquiflow_kafka_consumer_lag_records` | gateway, `-kafka` only | gauge | records | Events-partition high watermark minus the next offset the gateway will read, both from the latest fetch; never negative. Absent until the first fetch reports a watermark. It counts records whether or not the gateway is synced; while the log is idle it keeps the last value (0 once caught up). |
+| `liquiflow_market_ready` | gateway, `-source` only | gauge | 0 or 1 | 1 while the state for the spot API is proven, complete and fresh, as in `/readyz`. |
+| `liquiflow_market_data_age_milliseconds` | gateway, `-source` only | gauge | milliseconds | How old that state can be. With `-kafka`, it is measured once per second against the end of the log. Absent until the state has been current once. |
+| `liquiflow_market_last_update_id` | gateway, `-source` only | gauge | ID | `u` of the full book. The label `symbol` is the name of the spot API, for example `BTCUSDT`. |
 | `liquiflow_ws_connections` | gateway | gauge | connections | Open WebSocket connections of the spot API. The clients of `/v1/ws` are not included. The spot API has no endpoints yet, so all `liquiflow_ws_*` values stay 0. |
 | `liquiflow_ws_blocked_connections` | gateway | gauge | connections | Connections whose current write has waited for the client for more than 20 ms (the flush interval). |
 | `liquiflow_ws_streams` | gateway | gauge | streams | Streams with at least one subscriber. |
@@ -411,7 +419,8 @@ cmd/liquiflow/     gateway
 cmd/lfbench/       throughput/latency probe for the event stream
 cmd/lfbridge/      engine events -> Kafka event log, checkpoints
 internal/          feed (ingest, reconnect), hub (/v1 fan-out), server (HTTP),
-                   fanout (WebSocket connections of the spot API), budget,
+                   market (books and trades for the spot API), fanout (its
+                   WebSocket connections), budget,
                    bridge (Kafka producer), kafkalog (log reader, checkpoints,
                    archive replay), history (ClickHouse queries)
 deploy/clickhouse/ history schema (Kafka table engine -> ReplacingMergeTree)

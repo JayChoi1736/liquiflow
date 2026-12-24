@@ -49,7 +49,8 @@ flowchart LR
 ```mermaid
 flowchart LR
   F["feed goroutine"] --> H["internal/hub<br/>/v1"]
-  F --> M["internal/market<br/>book, trades, best bid/ask"]
+  F -->|"without Kafka"| M["internal/market<br/>book, trades, best bid/ask"]
+  L["market.Log<br/>own connection to Kafka"] -->|"with Kafka"| M
   M --> S["internal/stats<br/>klines, tickers"]
   M --> P["internal/spot<br/>encodes once per stream and format"]
   S --> P
@@ -63,6 +64,8 @@ flowchart LR
 ## 1. Data flow
 
 **Decision.** The path stays engine, `lfbridge`, Kafka, gateways. The engine assigns every ID and publishes every change of a price level. A gateway only copies IDs. This version supports one Kafka broker ([section 2](#one-kafka-broker)). `-connect`, `-stdin` and a spawned engine keep working and use the same events, without recorded history. In these modes one engine feeds one gateway, and the new endpoints need an engine whose ID file names the source of this address ([section 2](#without-kafka)).
+
+With `-kafka`, a gateway reads the log twice, over separate connections. The reader of `/v1` goes on when Kafka does not answer or the log has no source. The reader of the new endpoints applies nothing before the check of the broker has passed ([section 2](#one-kafka-broker)), and it starts again with each new connection. One reader could not follow both rules. The price is that each event is decoded twice, about 1,860 per second at 500 actions per second.
 
 The engine adds the following to its NDJSON.
 
@@ -275,7 +278,7 @@ When the bridge refuses an engine, it writes nothing more, not even a disconnect
 1. **Start of an engine.** A `hello` without `"snapshot":true` means that every book is empty at `id_base`. It takes the place of the `book` events that rule 3 waits for.
 2. **No way back.** A gateway uses only events of the source in its flag `-source`. It takes the source from the record header, or in `-connect` mode from `hello`. With Kafka it also compares the place in each `hello` and checkpoint with the one that Kafka shows ([One Kafka broker](#one-kafka-broker)). Without the flag it uses no event. For each `hello` it also repeats the bridge's check of the IDs, but not of `ts`. It compares with the `run` and the highest ID of the events that it has used and of the checkpoint that it has restored. A refused `hello` and a new connection change neither. If a check fails, or if a record has another source or none, the gateway uses no event from there on and refuses at once (rule 7). A record of an older epoch does not count here, because rule 3 ignores it. It must not wait for the age limit. A log can lose its source because Kafka has lost records, and a gateway that has just started then knows less than a client has seen. Only a `hello` that passes all checks ends this state. This concerns only the new endpoints. `/v1` does not look at the source. It still ignores a checkpoint that names another topic than Kafka shows, and then reads the log from its beginning.
 3. **Merge.** When the log itself has a hole, all gateways miss the same events. A hole is a disconnect marker, a missing `seq`, a new epoch, or a `level` whose `u` is not one higher than the book's. The last case matters because snapshot events reuse a `seq`, so a lost `book` leaves no gap in `seq`. A record whose epoch is older than that of the newest `hello` is ignored and is no hole. A running gateway waits in the hole for the next `hello` and restores no checkpoint. After the `hello` it uses no `level` of a symbol until the symbol's `book` has arrived. Trades are complete without a book, so rule 8 applies to them in a hole as well. The hole ends the open depth batch. The gateway then compares its old book with the new `book` event and publishes the difference at once as a batch of its own, with `U` = `u` of the old book + 1 and `u` = the new `u`. If no ID was used in between, there is nothing to send. Clients continue without a resync.
-4. **Restart.** When only this gateway missed events, it closes every stream connection of the new endpoints with code 1012 and starts from the new state. This happens when it restores a later checkpoint or skips offsets, and when its connection to the engine ends in `-connect` mode. Another gateway may have shown a client a state from inside the hole, so a merge would not be safe. A gateway that keeps running also notices when Kafka has lost records that it has applied. The end that Kafka reports must never be lower than the position that the gateway had when it sent the question, or than an end that had passed the check by then. The position at the arrival of the answer proves nothing, because newer records can arrive before the answer. After each new connection to Kafka, the gateway also reads the last record again that it has applied. A comparison of the ends is not enough, because the log can have grown to the old length again. If the end is lower, or if this offset has no record or another one, the gateway refuses at once until it is restarted, whatever the next `hello` says. Only a log that begins exactly at the next offset is no loss, because Kafka deletes old records from the beginning of the log. On its start, a gateway reads the latest checkpoint first and asks for the start and the end of the log after that. If the offset of the checkpoint is not below the end, or if it names another place, the gateway does not use it and waits for the next `hello`. If the log begins later than at the next offset, records are missing in between, and the gateway starts as without a checkpoint ([section 4](#4-derived-data)).
+4. **Restart.** When only this gateway missed events, it closes every stream connection of the new endpoints with code 1012 and starts from the new state. This happens when it restores a later checkpoint or skips offsets, and when its connection to the engine ends in `-connect` mode. Another gateway may have shown a client a state from inside the hole, so a merge would not be safe. A gateway that keeps running also notices when Kafka has lost records that it has applied. The end that Kafka reports must never be lower than the position that the gateway had when it sent the question, or than an end that had passed the check by then. The position at the arrival of the answer proves nothing, because newer records can arrive before the answer. After each new connection to Kafka, the gateway also reads the last record again that it has applied. A comparison of the ends is not enough, because the log can have grown to the old length again. If the end is lower, or if this offset has no record or another one, the gateway refuses at once until it is restarted, whatever the next `hello` says. Only a log that begins exactly at the next offset is no loss, because Kafka deletes old records from the beginning of the log. On its start, a gateway reads the latest checkpoint first and asks for the start and the end of the log after that. If the offset of the checkpoint is not below the end, if it names another place, or if the log begins later than at the next offset, the gateway does not use the checkpoint and answers 503. It looks for a new checkpoint once per second, because only the bridge can write one that fits, and does so within one checkpoint interval after it has started to record. The gateway does not read such a log from its beginning instead. It would then not know the highest ID and the last trade of the records that are missing. It waits in the same way if more than 100,000 records follow the checkpoint, or if the log has more than that and no checkpoint, because it holds all of them in memory until the check of the broker has passed. At 1,860 events per second this is the log of 54 seconds, and the bridge writes a checkpoint every 10 seconds. A running gateway that is further behind than that starts again as well. Without any checkpoint, it reads the log from its beginning and starts at the first `hello` ([section 4](#4-derived-data)). When a running gateway starts again in this way, it checks each `hello` from that record on. The highest ID that it had must then be back when it has reached the end. If it is not, Kafka has lost records.
 5. **Common batches.** A depth batch ends at the first event in the log whose engine `ts` lies in another window than the `ts` before it. The window number is `ts` divided by the length of the window (10 ms, 50 ms, 100 ms or 1 second), rounded down. The gateway's own timer has no part in it, so all gateways cut at the same record. In a quiet market the heartbeat ends the last batch, at most 100 ms late. A gateway that restored its state takes the window of the first record it reads as the open one. It begins to serve when the next 1-second window starts, because its first batch is incomplete.
 6. **Read to the end first.** Before a gateway answers a request for market data, accepts a stream connection or confirms a `SUBSCRIBE`, it asks Kafka for the end of the log. It sends this question after the request has arrived, checks the broker with it ([One Kafka broker](#one-kafka-broker)), and waits until it has applied every record below the answer. The leader epoch of the last one completes the check. While the connection lasts, the broker is still the process that the gateway has checked, and with `flush.messages` = 1 that process shows no record before its sync. The gateway can therefore send live events between two questions. It would not see a change of the setting between two readings, so this relies on the [condition](#conditions). If the check does not pass, the end is not proven, and the gateway refuses at once. All gateways read from the same broker, and under the conditions its log never loses a record that a gateway has sent. What a client has seen is therefore below the end, so this gateway now has it too. A record counts as applied when everything it causes has been queued for all subscribers. Queries show a trade only after that, and timed streams (klines, tickers, average price) take their values and publish them in one step under the mutex that the feed uses. One question serves all requests that arrived before it was sent, and a new one starts at most every 5 ms. A request that waits longer than 1 second gets 503, a `SUBSCRIBE` gets an error reply.
 7. **Freshness and refusal.** A gateway stops answering in two ways.
@@ -283,7 +286,7 @@ When the bridge refuses an engine, it writes nothing more, not even a disconnect
     - *Age limit.* An outage of the bridge or the engine alone does not make the state of the gateway wrong. It is still the newest one that any client has seen, so the gateway answers for a while. At least once per second, it asks for the end of the log and checks the broker. If the end has grown since the previous question and the gateway has applied everything below it, its data was current at the time of the previous question. The time since then is the data age. In `-connect` mode the data age is the time since the last event was read. While the gateway waits for a `hello` or for the `book` of any symbol, the data age keeps growing, whatever else the log contains. When it passes `-max-data-age` (5 seconds), the gateway closes every stream connection of the new endpoints with 1012 and answers their requests and upgrades with 503.
     - *Notes.* Only the gateway's own monotonic clock is used, so no clocks need to be synchronized. `/metrics` shows the age. It is the distance to the end of the log. The distance between the engine and the log is a metric of the bridge and is the same for all gateways. 0 turns the age limit off, for example for a finite `-stdin` input, but not the refusal at once.
 8. **Trades.** A gateway publishes the trades of an action, and one aggregate per `aid`, when the action ends. The end is the next `level` of the symbol, a disconnect marker or a `hello`. A missing `seq` does not end it. The gateway also uses the trades and the ends of actions that the log contains between a missing `seq` and the next `hello`. ClickHouse stores the same trades, so an aggregate in memory equals the rows with its `aid`, and a restored gateway has the same trades as one that never stopped. ClickHouse stores a trade before its action has ended, so rule 10 limits what a query takes from it.
-9. **Removed symbols.** When a new `hello` no longer lists a symbol, the gateway closes the connections that subscribe to it with 1012. Freshness is measured for the whole feed and would not notice.
+9. **Removed symbols.** When a new `hello` no longer lists a symbol, the gateway closes the connections that subscribe to it with 1012. Freshness is measured for the whole feed and would not notice. The same happens when the `hello` gives a symbol other steps or minimums. It is then a new symbol, and requests for its depth and best prices get 503 until its `book` has arrived.
 10. **Complete trades or an error.** Rule 6 brings the gateway to the end of the log. It does not bring back the trades from before the gateway's start, because a checkpoint does not contain them. Two IDs per symbol therefore limit each answer about trades. P is the newest trade that the gateway has published. L is the ID after which the gateway has received every recorded trade itself. Normally this is the newest finished trade from before its start. P equals L until the gateway publishes a trade of its own.
     - *Upper limit.* The gateway reads P after the wait of rule 6. The answer contains or counts every recorded trade with a `tid` in the requested range up to P, and none above P. A row in ClickHouse above P belongs to an action that has not ended for this gateway, and its aggregate may still grow.
     - *Lower limit.* The memory holds every recorded trade from its oldest one to P. It gives up the trades of a whole aggregate at a time, so it never holds a part of one. ClickHouse supplies only trades that are older than the memory, and only as an unbroken chain. Each trade names the recorded trade before it (`prev`, [section 4](#4-derived-data)). The chain begins with the trade that the oldest one in the memory names, and it goes back to the first trade before the range. If a link is broken, ClickHouse is behind, has never read this part of the log, or Kafka did not store the trade. Trades would then be missing without a sign.
@@ -1089,15 +1092,20 @@ type AggTrade struct {
 
 type BBO struct{ Bid, Ask Level } // a zero Level is an empty side
 
-// Update is the effect of one order action, or a merge after a hole.
+// AppendDecimal appends v × 10^-dec with exactly 8 decimals.
+func AppendDecimal(dst []byte, v int64, dec int) []byte
+
+// Update is the effect of one order action, or a merge after a hole. FirstID and
+// LastID are the update IDs (U and u) that it covers. FirstID is 0 if the book has
+// not changed. A merge can have IDs and no levels.
 type Update struct {
-	Sym        *Symbol
-	LastID     int64 // update ID (u) after this update
-	Time       int64
-	Trades     []Trade
-	AggTrades  []AggTrade
-	Bids, Asks []Level // changed levels, new totals, 0 removes
-	BBO        *BBO    // nil if unchanged
+	Sym             *Symbol
+	FirstID, LastID int64
+	Time            int64
+	Trades          []Trade
+	AggTrades       []AggTrade
+	Bids, Asks      []Level // changed levels, new totals, 0 removes
+	BBO             *BBO    // nil if unchanged
 }
 
 type Listener interface {
@@ -1109,55 +1117,69 @@ type Listener interface {
 	// (gateway rule 11). It waits while a trade of the symbol is not published.
 	OnTime(sym *Symbol, ts int64)
 	OnRemoved(*Symbol) // gateway rule 9: close the streams of this symbol
-	OnRestart()        // missed events, or refusal at once (rule 7): close all streams with 1012
+	OnRestart()        // missed events, or refusal (rule 7): close all streams with 1012
 }
 
 // Config describes where the events come from. Without Kafka, Trades refuses every
 // range by time. History says that trades from before the start can be restored: the
-// gateway reads from Kafka and ClickHouse is configured.
+// gateway reads from Kafka and ClickHouse is configured. MaxAge is -max-data-age.
 type Config struct {
 	Source         string // the flag -source
 	Kafka, History bool
+	MaxAge         time.Duration
 }
 
 func NewState(l Listener, c Config) *State
-func (s *State) Apply(ev feed.Event)
-func (s *State) Restore(cp kafkalog.Checkpoint, events []feed.Event)
-func (s *State) Disconnected()
+func (s *State) Apply(ev feed.Event) // without Kafka
+func (s *State) Disconnected()       // without Kafka
+func (s *State) Watch(ctx context.Context) // enforces the age limit
+
+// NewLog returns the reader of the log for s. Run applies the events of the log and
+// ends when only a restart of the gateway can help.
+func NewLog(s *State, opts []kgo.Opt, topic, checkpoints string) *Log
+func (l *Log) Run(ctx context.Context) error
 
 // Err is nil while the end of the log is proven, the data is complete and fresh
-// and the first complete window has begun.
+// and the first complete window has begun. Every query returns it.
 func (s *State) Err() error
 
 // Sync returns when every record is applied that was in the log when Sync was
 // called. The caller calls it after a request has arrived and before it answers
 // or subscribes (gateway rule 6). It returns an error at once if the end is not
-// proven, and OnRestart has then closed the streams. Without Kafka it returns at once.
+// proven, and OnRestart has then closed the streams. Without Kafka it waits only for
+// the event that is being applied.
 func (s *State) Sync(ctx context.Context) error
 
+func (s *State) Symbols() []*Symbol
 func (s *State) Depth(sym *Symbol, limit int) (u int64, bids, asks []Level, err error)
+func (s *State) BBO(sym *Symbol) (u int64, best BBO, err error)
+
+// LastTrade returns the trade with the last price. ok is false if the source has
+// no trade yet.
+func (s *State) LastTrade(sym *Symbol) (t Trade, ok bool, err error)
 
 // Range selects trades by count, by ID or by time. A field that the client did
 // not send is -1, because 0 is a valid fromId and a valid startTime.
 type Range struct {
-	Limit             int
-	FromID, FromAggID int64
-	Start, End        int64 // engine ts; End is the last nanosecond of the client's endTime
+	Limit      int
+	FromID     int64 // of a trade for Trades, of an aggregate for AggTrades
+	Start, End int64 // engine ts; End is the last nanosecond of the client's endTime
 }
 
 // Page is the part of an answer that is in memory, copied in one step. If Older
-// is not 0, the range also needs trades up to this ID. Only ClickHouse has them,
-// and its rows must form a chain from this trade to before the range (section 4).
-type Page struct {
-	Trades    []Trade
-	AggTrades []AggTrade // whole aggregates only
-	Older     int64
-	Source    string // for the query to ClickHouse; not always Config.Source, see "any"
+// is not 0, the range also needs trades up to this trade ID. Only ClickHouse has
+// them, and its rows must form a chain from this trade to before the range
+// (section 4).
+type Page[T Trade | AggTrade] struct {
+	Items  []T // whole aggregates only
+	Older  int64
+	Source string // for the query to ClickHouse; not always Config.Source, see "any"
 }
 
-// Trades applies gateway rule 10. It returns an error if the answer cannot be
-// complete, even with the help of ClickHouse.
-func (s *State) Trades(sym *Symbol, r Range) (Page, error)
+// Trades and AggTrades apply gateway rule 10. They return ErrTrades if the answer
+// cannot be complete, even with the help of ClickHouse.
+func (s *State) Trades(sym *Symbol, r Range) (Page[Trade], error)
+func (s *State) AggTrades(sym *Symbol, r Range) (Page[AggTrade], error)
 
 // Wanted returns L, the trade that ClickHouse must hold before the restore of the
 // symbol can continue, and the first own trade, 0 if there is none yet. If ClickHouse

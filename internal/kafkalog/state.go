@@ -186,11 +186,9 @@ func (s *State) NewestTrades() map[string]int64 {
 // ErrSetBack refuses an engine process that has used higher IDs before.
 var ErrSetBack = errors.New("the engine process was set back to an earlier moment")
 
-// Check returns why the log must not record the run that h announces, nil if
-// it may. The IDs and the time of a log only rise, and its symbols keep their
-// units.
-func (s *State) Check(h feed.Hello) error {
-	m := s.marks
+// CheckIDs returns why the IDs of the run that h announces do not continue m,
+// nil if they do.
+func (m Marks) CheckIDs(h feed.Hello) error {
 	switch {
 	case h.IDBase > feed.MaxID || h.LastID > feed.MaxID:
 		return fmt.Errorf("ID above %d", int64(feed.MaxID))
@@ -202,8 +200,19 @@ func (s *State) Check(h feed.Hello) error {
 		// If the log no longer says which run its IDs are from, they can be
 		// from this one. Such a log has no source.
 		return fmt.Errorf("id_base %d is not higher than max_id %d", h.IDBase, m.MaxID)
-	case h.Time < m.MaxTime:
-		return fmt.Errorf("ts %d is lower than max_ts %d", h.Time, m.MaxTime)
+	}
+	return nil
+}
+
+// Check returns why the log must not record the run that h announces, nil if
+// it may. The IDs and the time of a log only rise, and its symbols keep their
+// units.
+func (s *State) Check(h feed.Hello) error {
+	if err := s.marks.CheckIDs(h); err != nil {
+		return err
+	}
+	if h.Time < s.marks.MaxTime {
+		return fmt.Errorf("ts %d is lower than max_ts %d", h.Time, s.marks.MaxTime)
 	}
 	if s.source == "" {
 		return nil
