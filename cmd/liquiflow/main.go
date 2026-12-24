@@ -40,6 +40,7 @@ import (
 func main() {
 	var (
 		addr          = flag.String("addr", ":8080", "HTTP listen address")
+		sbeAddr       = flag.String("sbe-addr", "", "listen address of the SBE streams of the spot API, e.g. :8090; needs -source (empty turns them off)")
 		engine        = flag.String("engine", "./engine/build/liquiflow-engine", "path to the liquiflow-engine binary")
 		connect       = flag.String("connect", "", "connect to an engine started with --listen (host:port or unix:/path) instead of spawning one")
 		tokenFile     = flag.String("engine-token-file", "", "file with the token for a TCP -connect (the engine's --auth-token-file format; first token is used, re-read on every reconnect)")
@@ -82,6 +83,10 @@ func main() {
 	}
 	if err := checkSource(*source, *kafka != "", *stdin); err != nil {
 		slog.Error("bad -source", "err", err)
+		os.Exit(2)
+	}
+	if *sbeAddr != "" && *source == "" {
+		slog.Error("-sbe-addr needs -source")
 		os.Exit(2)
 	}
 	if *maxDataAge < 0 {
@@ -166,10 +171,13 @@ func main() {
 			disconnected = func() { state.Disconnected(); h.Reset() }
 		}
 	}
-	httpSrv := &http.Server{
-		Addr:              *addr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
+	newServer := func(addr string, h http.Handler) *http.Server {
+		return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 5 * time.Second}
+	}
+	httpSrv := newServer(*addr, srv.Handler())
+	var sbeSrv *http.Server
+	if *sbeAddr != "" {
+		sbeSrv = newServer(*sbeAddr, srv.Streams.SBEHandler())
 	}
 
 	feedDone := make(chan error, 1)
@@ -209,14 +217,23 @@ func main() {
 		end()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		if sbeSrv != nil {
+			_ = sbeSrv.Shutdown(shutdownCtx)
+		}
 		_ = httpSrv.Shutdown(shutdownCtx)
 	}()
 
-	slog.Info("listening", "addr", *addr)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		slog.Error("http server", "err", err)
-		os.Exit(1)
+	listen := func(s *http.Server) {
+		slog.Info("listening", "addr", s.Addr)
+		if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("http server", "err", err)
+			os.Exit(1)
+		}
 	}
+	if sbeSrv != nil {
+		go listen(sbeSrv)
+	}
+	listen(httpSrv)
 	if err := <-feedDone; err != nil && !errors.Is(err, context.Canceled) {
 		slog.Error("feed", "err", err)
 	}

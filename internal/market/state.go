@@ -58,6 +58,8 @@ type State struct {
 	marks    kafkalog.Marks
 	place    feed.Place // of the log
 	time     int64      // feed time: the newest ts, 0 before the first event
+	arrived  time.Time  // when the event with this ts was applied
+	windows  []window   // for each of Windows
 	ready    bool       // every book has been complete since the last restart
 	warm     bool       // the first complete window of a second has begun
 	refused  error      // the newest hello or record is not of this address
@@ -69,6 +71,11 @@ type State struct {
 	view    atomic.Pointer[view]
 	problem atomic.Pointer[error] // nil if there is none
 	fresh   atomic.Int64          // when the data was current, since born; 0 for never
+}
+
+type window struct {
+	open    int64 // its number: the feed time divided by the length
+	changed bool  // a book has changed since the last OnBatchEnd
 }
 
 // view is what queries need to find a symbol. It is replaced, not changed.
@@ -108,7 +115,7 @@ func NewState(l Listener, c Config) *State {
 	if l == nil {
 		l = noListener{}
 	}
-	s := &State{cfg: c, listener: l, born: time.Now(), symbols: map[string]*symbol{}}
+	s := &State{cfg: c, listener: l, born: time.Now(), symbols: map[string]*symbol{}, windows: make([]window, len(Windows))}
 	s.view.Store(&view{})
 	s.settle()
 	return s
@@ -134,20 +141,43 @@ func (s *State) Disconnected() {
 	s.restart()
 }
 
-// Watch enforces the age limit until ctx ends.
+// Watch enforces the age limit and ends the short windows that no event ends,
+// until ctx ends.
 func (s *State) Watch(ctx context.Context) {
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case <-timer.C:
 			s.feed.Lock()
 			s.settle()
+			timer.Reset(s.endShortWindows())
 			s.feed.Unlock()
 		}
 	}
+}
+
+// endShortWindows ends the windows that are over by the clock of this process,
+// and returns the time until the next one is.
+func (s *State) endShortWindows() time.Duration {
+	if !s.serving {
+		return Windows[0]
+	}
+	now := s.time + int64(time.Since(s.arrived)-maxDelay)
+	for i, w := range Windows {
+		if n := now / int64(w); w < heartbeatGap && n > s.windows[i].open {
+			s.endWindow(i, n)
+		}
+	}
+	return Windows[0] - time.Duration(now)%Windows[0]
+}
+
+// endWindow ends an open window. next is the number of the one that follows.
+func (s *State) endWindow(i int, next int64) {
+	s.windows[i] = window{open: max(s.windows[i].open, next)}
+	s.listener.OnBatchEnd(Windows[i])
 }
 
 // Restore starts again from a checkpoint of this log. The caller has checked
@@ -318,8 +348,17 @@ func (s *State) hole() {
 }
 
 func (s *State) endBatches() {
-	for _, w := range Windows {
-		s.listener.OnBatchEnd(w)
+	for i, w := range s.windows {
+		s.endWindow(i, w.open)
+	}
+}
+
+func (s *State) update(up *Update) {
+	s.listener.OnUpdate(up)
+	if up.FirstID != 0 {
+		for i := range s.windows {
+			s.windows[i].changed = true
+		}
 	}
 }
 
@@ -385,15 +424,26 @@ func (s *State) advance(ts int64) {
 	if ts <= before {
 		return
 	}
-	s.time = ts
+	s.arrived = time.Now()
 	if before == 0 {
+		s.time = ts
+		for i, w := range Windows {
+			s.windows[i] = window{open: ts / int64(w)}
+		}
 		return // this event is in a window that has already begun
 	}
-	for _, w := range Windows {
-		if before/int64(w) != ts/int64(w) {
-			s.listener.OnBatchEnd(w)
+	for i, w := range Windows {
+		n := ts / int64(w)
+		if before/int64(w) == n {
+			continue
+		}
+		// If the timer has ended the window before, only what has arrived
+		// late is left.
+		if n > s.windows[i].open || s.windows[i].changed {
+			s.endWindow(i, n)
 		}
 	}
+	s.time = ts
 	if before/int64(time.Second) == ts/int64(time.Second) {
 		return
 	}
@@ -466,7 +516,7 @@ func (s *State) replaceBook(sy *symbol, b book, trade, agg, ts int64) {
 	if !merge || b.u == old.u {
 		return
 	}
-	s.listener.OnUpdate(&Update{
+	s.update(&Update{
 		Sym: sy.desc, FirstID: old.u + 1, LastID: b.u, Time: ts,
 		Bids: changes(old.bids, b.bids, compareBids), Asks: changes(old.asks, b.asks, compareAsks),
 		BBO: newBest(old.best(), b.best()),
@@ -521,7 +571,7 @@ func (s *State) endAction(sy *symbol, up Update) {
 	}
 	if sy.desc != nil && (up.FirstID != 0 || len(up.Trades) > 0) {
 		up.Sym, up.LastID = sy.desc, sy.book.u
-		s.listener.OnUpdate(&up)
+		s.update(&up)
 	}
 	if len(sy.open) > 0 {
 		sy.mu.Lock()
@@ -637,6 +687,11 @@ func (s *State) Sync(ctx context.Context) error {
 
 // Symbols returns the symbols of the newest hello, in its order.
 func (s *State) Symbols() []*Symbol { return slices.Clone(s.view.Load().symbols) }
+
+// Time returns the feed time: the ts of the newest applied event of any kind.
+// Only a Listener may call it, and only while it is called. In OnBatchEnd the
+// newest event is the last one before the end of the window.
+func (s *State) Time() int64 { return s.time }
 
 // read calls f with the state of sym, which stays unchanged meanwhile.
 func (s *State) read(sym *Symbol, f func(*symbol) error) error {

@@ -42,12 +42,13 @@ services:
     image: liquiflow-gateway
     # LIQUIFLOW_SOURCE is the source that engine-setup prints. Without it the
     # gateway accepts every log, which is for local trials.
-    command: &gateway-command ["-addr", ":8080", "-kafka", "kafka:9092", "-source", "${LIQUIFLOW_SOURCE:-any}",
+    command: &gateway-command ["-addr", ":8080", "-sbe-addr", ":8090", "-kafka", "kafka:9092", "-source", "${LIQUIFLOW_SOURCE:-any}",
               "-clickhouse", "http://clickhouse:8123", "-clickhouse-user", "liquiflow"]
     environment: &gateway-env
       LIQUIFLOW_CLICKHOUSE_PASSWORD: *clickhouse-password
     ports:
       - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+      - "127.0.0.1:${SBE_PORT:-8090}:8090"   # SBE streams
     depends_on: &gateway-deps
       kafka:
         condition: service_healthy
@@ -63,6 +64,7 @@ services:
     environment: *gateway-env
     ports:
       - "127.0.0.1:${HTTP_PORT_B:-8081}:8080"
+      - "127.0.0.1:${SBE_PORT_B:-8091}:8090"
     depends_on: *gateway-deps
     stop_grace_period: *gateway-stop
     restart: unless-stopped

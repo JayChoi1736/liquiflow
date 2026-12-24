@@ -567,6 +567,104 @@ func TestAgeLimit(t *testing.T) {
 	})
 }
 
+// ends notes when each window ends, in milliseconds since the start of the
+// test, and the last update ID that the window has.
+type ends struct {
+	noListener
+	start time.Time
+	u     int64
+	got   map[time.Duration][]string
+}
+
+func (e *ends) OnUpdate(u *Update) { e.u = u.LastID }
+
+func (e *ends) OnBatchEnd(w time.Duration) {
+	e.got[w] = append(e.got[w], fmt.Sprintf("%d:%d", time.Since(e.start).Milliseconds(), e.u))
+}
+
+// The windows of 10 ms and 50 ms end on time without an event. The others end
+// only with an event, which is the same one on every gateway.
+func TestShortWindowsEndWithoutAnEvent(t *testing.T) {
+	level := func(seq, ms, u int) string {
+		return fmt.Sprintf(`{"seq":%d,"ts":%d,"type":"level","sym":"BTC-USD","u":%d,"bids":[[9999,%d]],"asks":[]}`, seq, 2_000_000_000+ms*1_000_000, u, u)
+	}
+	heartbeat := func(seq, ms int) string {
+		return fmt.Sprintf(`{"seq":%d,"ts":%d,"type":"heartbeat"}`, seq, 2_000_000_000+ms*1_000_000)
+	}
+	type arrival struct {
+		ms   int
+		line string
+	}
+	for _, tt := range []struct {
+		name          string
+		events        []arrival
+		ten, fifty    string // when these windows end, and with which update
+		hundred, full string
+	}{
+		{
+			"no event", nil,
+			"[15:0 25:0 35:0 45:0 55:0 65:0 75:0 85:0 95:0 105:0 115:0 125:0 135:0 145:0 155:0]", "[55:0 105:0 155:0]", "[]", "[]",
+		},
+		{
+			"one change, then heartbeats", []arrival{{12, level(3, 12, 101)}, {112, heartbeat(4, 112)}},
+			"[12:0 25:101 35:101 45:101 55:101 65:101 75:101 85:101 95:101 105:101 112:101 125:101 135:101 145:101 155:101]", "[55:101 105:101 155:101]", "[112:101]", "[]",
+		},
+		{
+			// An event of a window that the timer has ended goes into the next
+			// batch, which ends at the same event as on every other gateway.
+			"late events", []arrival{{58, level(3, 48, 101)}, {60, level(4, 51, 102)}, {62, heartbeat(5, 61)}, {63, level(6, 64, 103)}},
+			"[15:0 25:0 35:0 45:0 55:0 60:101 62:102 74:103 84:103 94:103 104:103 114:103 124:103 134:103 144:103 154:103]", "[55:0 60:101 104:103 154:103]", "[]", "[]",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := &ends{got: map[time.Duration][]string{}}
+				s := direct(t, l, Config{})
+				l.start, l.got = time.Now(), map[time.Duration][]string{}
+				go s.Watch(t.Context())
+				for _, a := range tt.events {
+					time.Sleep(time.Until(l.start.Add(time.Duration(a.ms) * time.Millisecond)))
+					apply(t, s, a.line)
+				}
+				time.Sleep(time.Until(l.start.Add(159 * time.Millisecond)))
+				synctest.Wait()
+				for i, want := range []string{tt.ten, tt.fifty, tt.hundred, tt.full} {
+					if got := fmt.Sprint(l.got[Windows[i]]); got != want {
+						t.Errorf("windows of %v\n got %s\nwant %s", Windows[i], got, want)
+					}
+				}
+			})
+		})
+	}
+}
+
+// Nothing ends on time before the state can answer, or after its data is too
+// old.
+func TestTimerStopsWithTheData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &ends{got: map[time.Duration][]string{}}
+		starting := NewState(l, Config{Source: SourceAny})
+		apply(t, starting, hello("c5f0c91d27ab3e84"))
+		clear(l.got)
+		go starting.Watch(t.Context())
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		if len(l.got) != 0 {
+			t.Fatalf("before the first full second: %v", l.got)
+		}
+		s := direct(t, l, Config{MaxAge: time.Second})
+		go s.Watch(t.Context())
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+		n := len(l.got[Windows[0]])
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if n < 90 || len(l.got[Windows[0]]) != n || s.Err() == nil {
+			t.Fatalf("%d windows in 1.1 s, then %d, %v", n, len(l.got[Windows[0]]), s.Err())
+		}
+	})
+}
+
 // run records n actions of e and lets it have the time of 10 ms before each.
 func (r *recorder) run(e *feedtest.Engine, n int) {
 	for range n {

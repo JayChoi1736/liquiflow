@@ -100,7 +100,7 @@ func timeUnit(name, value string) (microseconds bool, err error) {
 // sbeExponents make each mantissa the digits of the number in JSON.
 var sbeExponents = sbe.Exponents{PriceExponent: -market.Decimals, QtyExponent: -market.Decimals}
 
-var errTooLarge = errors.New("a number does not fit into its SBE field")
+var errTooLarge = errors.New("a price or quantity needs more than 64 bits")
 
 // fixed converts numbers to mantissas with the exponent -8. It keeps the error
 // of a number that does not fit, so that a message reads like its fields.

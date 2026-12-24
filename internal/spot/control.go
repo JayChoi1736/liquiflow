@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -20,11 +21,24 @@ import (
 // session is what a stream connection has set.
 type session struct {
 	streams *Streams
-	variant atomic.Uint32 // fanout.Variant of all its streams
+	sbe     bool          // its streams are SBE streams
+	variant atomic.Uint32 // fanout.Variant that the client has chosen
 	mu      sync.Mutex    // held while a request is handled
 }
 
 func (ses *session) current() fanout.Variant { return fanout.Variant(ses.variant.Load()) }
+
+// dataVariant is the variant of its streams. An SBE stream has only one: its
+// messages name their symbol and their type and have times in microseconds.
+func (ses *session) dataVariant() fanout.Variant {
+	if ses.sbe {
+		return 0
+	}
+	return ses.current()
+}
+
+// publicName is the name of a stream for clients.
+func publicName(st *fanout.Stream) string { return strings.TrimPrefix(st.Name(), sbePrefix) }
 
 // controlRequest is a message of the client. The raw fields are nil if the
 // client did not send them.
@@ -191,13 +205,13 @@ func (ses *session) subscribe(c *fanout.Conn, req controlRequest) (string, *cont
 	if err := s.State.Sync(context.Background()); err != nil {
 		return "", unavailable(err, req.id)
 	}
-	targets, err := s.find(names)
+	targets, err := s.find(names, ses.sbe)
 	if err != nil {
 		e := invalidRequest("%v", err)
 		e.ID = req.id
 		return "", e
 	}
-	switch err := s.subscribe(c, ses.current(), targets); {
+	switch err := s.subscribe(c, ses.dataVariant(), targets); {
 	case errors.Is(err, fanout.ErrTooManyStreams):
 		return "", tooManyStreams(s.Registry.Options().MaxStreams, req.id)
 	case err != nil:
@@ -212,7 +226,7 @@ func (ses *session) unsubscribe(c *fanout.Conn, req controlRequest) (string, *co
 		return "", e
 	}
 	streams := slices.DeleteFunc(c.Streams(), func(st *fanout.Stream) bool {
-		_, named := slices.BinarySearch(names, st.Name())
+		_, named := slices.BinarySearch(names, publicName(st))
 		return !named
 	})
 	c.Unsubscribe(streams...)
@@ -225,7 +239,7 @@ func (ses *session) list(c *fanout.Conn, req controlRequest) (string, *controlEr
 	}
 	names := []string{}
 	for _, st := range c.Streams() {
-		names = append(names, st.Name())
+		names = append(names, publicName(st))
 	}
 	result, _ := json.Marshal(names) // strings cannot fail
 	return string(result), nil
@@ -244,7 +258,7 @@ func (ses *session) setProperty(c *fanout.Conn, req controlRequest) (string, *co
 		return "", &controlError{Code: 1, Msg: "Invalid value type: expected Boolean"}
 	}
 	ses.variant.Store(uint32(v))
-	_ = c.Subscribe(v, c.Streams()...) // adds none, so it fails only if the connection has ended
+	_ = c.Subscribe(ses.dataVariant(), c.Streams()...) // adds none, so it fails only if the connection has ended
 	return "null", nil
 }
 
