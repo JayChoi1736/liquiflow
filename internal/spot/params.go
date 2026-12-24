@@ -2,11 +2,14 @@ package spot
 
 import (
 	"encoding/json"
-	"errors"
+	"math"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
+	"time"
+
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 // params reads the parameters of one request. Every value is text, and a list
@@ -73,29 +76,102 @@ func (p *params) enum(name string, code int, allowed ...string) string {
 	return v
 }
 
-// limit returns the parameter limit, or byDefault if it was not sent. A value
-// above highest counts as highest.
-func (p *params) limit(byDefault, highest int) int {
-	v := p.values["limit"]
+// number returns a parameter that consists of digits, or byDefault if it was
+// not sent.
+func (p *params) number(name string, bits int, byDefault int64) int64 {
+	v := p.values[name]
 	if v == "" {
 		return byDefault
 	}
 	for _, c := range v {
 		if c < '0' || c > '9' {
-			p.fail(badRequest(codeIllegalChars, "The parameter limit must consist of digits."))
+			p.fail(badRequest(codeIllegalChars, "The parameter %s must consist of digits.", name))
 			return byDefault
 		}
 	}
-	n, err := strconv.ParseInt(v, 10, 32)
-	switch {
-	case errors.Is(err, strconv.ErrRange):
-		p.fail(badRequest(codeOverflow, "The parameter limit does not fit into 32 bits."))
-	case n == 0:
-		p.fail(badRequest(codeBadParam, "The parameter limit must be at least 1."))
-	default:
-		return min(int(n), highest)
+	n, err := strconv.ParseInt(v, 10, bits)
+	if err != nil {
+		p.fail(badRequest(codeOverflow, "The parameter %s does not fit into %d bits.", name, bits))
+		return byDefault
 	}
-	return byDefault
+	return n
+}
+
+// limit returns the parameter limit, or byDefault if it was not sent. A value
+// above highest counts as highest.
+func (p *params) limit(byDefault, highest int) int {
+	n := p.number("limit", 32, int64(byDefault))
+	if n == 0 {
+		p.fail(badRequest(codeBadParam, "The parameter limit must be at least 1."))
+	}
+	return min(int(n), highest)
+}
+
+const (
+	// Times from this number on are in microseconds. As milliseconds, it is a
+	// time in the year 5138, as microseconds one in 1973.
+	fromMicroseconds = 100_000_000_000_000
+	// latest is in the year 2116. A bar and a time zone fit behind it.
+	latest = math.MaxInt64 / 2
+)
+
+// instant returns the first and the last nanosecond of the millisecond or
+// microsecond in a parameter, or -1 if it was not sent.
+func (p *params) instant(name string) (first, last int64) {
+	n := p.number(name, 64, -1)
+	if n < 0 {
+		return -1, -1
+	}
+	unit := int64(time.Millisecond)
+	if n >= fromMicroseconds {
+		unit = int64(time.Microsecond)
+	}
+	first = min(n, latest/unit) * unit
+	return first, first + unit - 1
+}
+
+// period returns the first and the last nanosecond that startTime and endTime
+// include. A time that was not sent is -1.
+func (p *params) period() (start, end int64) {
+	start, _ = p.instant("startTime")
+	_, end = p.instant("endTime")
+	return start, end
+}
+
+// interval reads the mandatory parameter interval.
+func (p *params) interval() stats.Interval {
+	name := p.values["interval"]
+	if name == "" {
+		p.fail(badRequest(codeMandatoryParam, "This path needs the parameter interval."))
+	}
+	i, ok := stats.ParseInterval(name)
+	if !ok {
+		p.fail(badRequest(codeBadInterval, "The parameter interval has an unknown value."))
+	}
+	return i
+}
+
+// timeZone returns the offset from UTC in the parameter timeZone.
+func (p *params) timeZone() time.Duration {
+	if !p.has("timeZone") {
+		return 0
+	}
+	offset, err := stats.ParseOffset(p.values["timeZone"])
+	if err != nil {
+		p.fail(badRequest(codeBadParam, "The parameter timeZone must be hours, or hours and minutes, from -12:00 to +14:00."))
+	}
+	return offset
+}
+
+func (p *params) windowSize() time.Duration {
+	if !p.has("windowSize") {
+		return 24 * time.Hour
+	}
+	size, ok := stats.ParseWindow(p.values["windowSize"])
+	if !ok {
+		p.fail(badRequest(codeBadParam, "The parameter windowSize must be 1m to 59m, 1h to 23h or 1d to 7d."))
+	}
+	return size
 }
 
 // list returns the strings in a JSON array.
@@ -156,6 +232,15 @@ func (p *params) symbols() selection {
 		}
 	}
 	return sel
+}
+
+// tickers reads the parameters that all statistics of price changes have.
+func (p *params) tickers() (sel selection, mini bool) {
+	sel = p.symbols()
+	if len(sel.names) > 100 {
+		p.fail(badRequest(codeBadParam, "The list in symbols has more than 100 names."))
+	}
+	return sel, p.enum("type", codeBadTickerType, "FULL", "MINI") == "MINI"
 }
 
 // Every symbol of liquiflow has this status.

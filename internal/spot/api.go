@@ -9,17 +9,25 @@ package spot
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/JayChoi1736/liquiflow/internal/budget"
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 // DefaultWeightLimit is the documented request weight of a client per minute.
 const DefaultWeightLimit = 6000
+
+// answerTimeout is the documented time limit of a request. An answer about
+// older trades can need several queries to ClickHouse.
+const answerTimeout = 10 * time.Second
 
 // Options are the limits of the API.
 type Options struct {
@@ -31,13 +39,15 @@ type Options struct {
 // API answers requests from the state of one gateway.
 type API struct {
 	market  *market.State
+	stats   *stats.Stats
 	opts    Options
 	weights weights
+	warned  atomic.Int64 // the minute of the last warning about ClickHouse
 }
 
-// New returns the API for the state m.
-func New(m *market.State, o Options) *API {
-	return &API{market: m, opts: o, weights: weights{limit: o.WeightLimit}}
+// New returns the API for the state m and the values s that follow it.
+func New(m *market.State, s *stats.Stats, o Options) *API {
+	return &API{market: m, stats: s, opts: o, weights: weights{limit: o.WeightLimit}}
 }
 
 // Result is a successful answer.
@@ -63,7 +73,19 @@ func (a *API) plan(m method, values map[string]string) (int, answer, error) {
 	if p.err != nil {
 		return weight, nil, p.err
 	}
-	return weight, answer, nil
+	return weight, func(ctx context.Context) (Result, error) {
+		ctx, cancel := context.WithTimeout(ctx, answerTimeout)
+		defer cancel()
+		result, err := answer(ctx)
+		// The client only gets a 503. Trades that are missing without a
+		// further reason are normal on a gateway without ClickHouse.
+		if errors.Is(err, market.ErrTrades) && err != market.ErrTrades && !errors.Is(err, context.Canceled) {
+			if minute := time.Now().Unix() / 60; a.warned.Swap(minute) != minute {
+				slog.Warn("ClickHouse did not supply older trades for the spot API", "err", err)
+			}
+		}
+		return result, err
+	}, nil
 }
 
 // find returns the symbols that sel names, in the order of the engine. Every
@@ -92,7 +114,7 @@ func (a *API) find(ctx context.Context, sel selection) ([]*market.Symbol, error)
 
 // each answers with one object for each symbol. They are in an array unless the
 // request has named its symbol with the parameter symbol.
-func (a *API) each(sel selection, get func(*market.Symbol) (Result, error)) answer {
+func (a *API) each(sel selection, get func(context.Context, *market.Symbol) (Result, error)) answer {
 	return func(ctx context.Context) (Result, error) {
 		symbols, err := a.find(ctx, sel)
 		if err != nil {
@@ -100,7 +122,7 @@ func (a *API) each(sel selection, get func(*market.Symbol) (Result, error)) answ
 		}
 		results := make(array, len(symbols))
 		for i, sym := range symbols {
-			if results[i], err = get(sym); err != nil {
+			if results[i], err = get(ctx, sym); err != nil {
 				return nil, err
 			}
 		}

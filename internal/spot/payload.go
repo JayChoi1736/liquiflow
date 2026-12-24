@@ -1,7 +1,6 @@
 package spot
 
 import (
-	"fmt"
 	"strconv"
 	"time"
 
@@ -163,15 +162,6 @@ func (y *symbolStreams) appendWindow(dst []byte, t *stats.Ticker, unit time.Dura
 	dst = appendInt(dst, `,"F":`, first)
 	dst = appendInt(dst, `,"L":`, last)
 	return append(appendInt(dst, `,"n":`, t.Count), '}')
-}
-
-// appendPercent appends v, which is in thousandths of a percent, in percent with
-// 3 decimals.
-func appendPercent(dst []byte, v int64) []byte {
-	if v < 0 {
-		dst, v = append(dst, '-'), -v
-	}
-	return fmt.Appendf(dst, "%d.%03d", v/1000, v%1000)
 }
 
 func (y *symbolStreams) appendPx(dst []byte, before string, px int64) []byte {

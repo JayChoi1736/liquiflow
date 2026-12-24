@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -62,7 +63,14 @@ func (c *client) drain() (out []message) {
 	}
 }
 
-func (g *gateway) symbol() *market.Symbol { return g.streams.State.Symbols()[0] }
+// rest reads the answer of a REST path into v.
+func (g *gateway) rest(path string, v any) {
+	g.Helper()
+	w := get(New(g.streams.State, g.streams.Stats, Options{}), Prefix+path)
+	if err := json.Unmarshal(w.Body.Bytes(), v); w.Code != 200 || err != nil {
+		g.Fatalf("%s: %d %s, %v", path, w.Code, w.Body, err)
+	}
+}
 
 // atOnce lets a connection write each message without a wait.
 func atOnce(o *fanout.Options) { o.FlushInterval = 0 }
@@ -216,9 +224,9 @@ type klineMessage struct {
 }
 
 // A kline stream sends one closing message for each bar, in order, and between
-// them only the present bar. All values are those that a query gets at the same
-// moment.
-func TestKlinesEqualQueries(t *testing.T) {
+// them only the present bar. All values are those that REST answers with at the
+// same moment.
+func TestKlinesEqualREST(t *testing.T) {
 	for _, tt := range []struct {
 		from, to stats.Interval
 		gap      time.Duration // at most maxClosings bars of from
@@ -234,10 +242,9 @@ func TestKlinesEqualQueries(t *testing.T) {
 			g.event(0, "heartbeat", "")
 			g.trade(time.Millisecond, "BTC-USD", 6500000, 10, "buy")
 			g.event(time.Second, "heartbeat", "")
-			y := g.streams.of(g.symbol())
+			streams := []*klineStream{}
 			next := map[string]int64{} // when the present bar begins
-			var streams []*klineStream
-			for _, k := range y.klines {
+			for _, k := range g.streams.of(g.streams.State.Symbols()[0]).klines {
 				if k.interval >= tt.from && k.interval <= tt.to {
 					streams = append(streams, k)
 					next[k.Name()] = k.interval.Start(second+int64(time.Second), k.offset)
@@ -269,12 +276,17 @@ func TestKlinesEqualQueries(t *testing.T) {
 						next[m.Stream] = k.interval.Next(start, k.offset)
 						closed[m.Stream]++
 					}
-					bars, err := g.streams.Stats.Klines(t.Context(), g.symbol(), stats.KlineRange{Interval: k.interval, Offset: k.offset, Start: start, End: -1, Limit: 1})
-					if err != nil || len(bars) != 1 {
-						t.Fatalf("%d bars, %v", len(bars), err)
+					var bars [][]json.RawMessage
+					g.rest(fmt.Sprintf("klines?symbol=BTCUSDT&interval=%s&timeZone=%d&startTime=%d&limit=1", k.interval, k.offset/time.Hour, got.K.Start), &bars)
+					if len(bars) != 1 {
+						t.Fatalf("REST has %d bars", len(bars))
 					}
-					if want := y.appendKline(nil, now, k.interval, &bars[0], time.Millisecond); string(want) != string(m.Data) {
-						t.Fatalf("%s\n got %s\nwant %s", m.Stream, m.Data, want)
+					var fields struct{ K map[string]json.RawMessage }
+					_ = json.Unmarshal(m.Data, &fields)
+					for i, name := range []string{"t", "o", "h", "l", "c", "v", "T", "q", "n", "V", "Q", "B"} { // in the order of REST
+						if string(fields.K[name]) != string(bars[0][i]) {
+							t.Fatalf("%s: %s of %s is not that of REST, %s", m.Stream, name, m.Data, bars[0])
+						}
 					}
 				}
 				for range rng.IntN(3) {
@@ -404,35 +416,22 @@ func TestArraysHaveChanges(t *testing.T) {
 	step(24*time.Hour+time.Minute, "ticker_1d BTCUSDT", "ticker_1d ETHUSDT")
 }
 
-// recorded is ClickHouse with these trades. It fails until it is up.
-type recorded struct {
-	up     atomic.Bool
-	trades []market.Trade
+// lateHistory is ClickHouse with the trades of recorded. It fails until it is
+// up, and each of its bars has one trade.
+type lateHistory struct {
+	recorded
+	up atomic.Bool
 }
 
-func (r *recorded) selected(q stats.Recorded, from, to int64) (out []market.Trade, err error) {
-	if !r.up.Load() {
+func (h *lateHistory) Trades(ctx context.Context, q stats.TradeQuery) ([]market.Trade, error) {
+	if !h.up.Load() {
 		return nil, errors.New("down")
 	}
-	for _, t := range r.trades {
-		if t.ID <= q.MaxID && t.Time >= from && t.Time < to {
-			out = append(out, t)
-		}
-	}
-	return out, nil
+	return h.recorded.Trades(ctx, q)
 }
 
-func (r *recorded) Trades(_ context.Context, q stats.TradeQuery) ([]market.Trade, error) {
-	out, err := r.selected(q.Recorded, q.From, q.To)
-	out = slices.DeleteFunc(out, func(t market.Trade) bool { return t.ID < q.MinID || t.AggID < q.MinAggID })
-	if q.Newest {
-		slices.Reverse(out)
-	}
-	return out[:min(q.Limit, len(out))], err
-}
-
-func (r *recorded) Runs(_ context.Context, q stats.RunQuery) (out []stats.Run, err error) {
-	trades, err := r.selected(q.Recorded, q.From, q.To)
+func (h *lateHistory) Runs(ctx context.Context, q stats.RunQuery) (out []stats.Run, err error) {
+	trades, err := h.Trades(ctx, stats.TradeQuery{Recorded: q.Recorded, From: q.From, To: q.To, Limit: len(h.trades)})
 	if q.Stored {
 		return nil, err
 	}
@@ -466,7 +465,7 @@ func TestStreamsDuringRestore(t *testing.T) {
 		{"gap", []market.Trade{own}, []string{later}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			g, h := newGateway(t, true, nil), &recorded{trades: tt.trades}
+			g, h := newGateway(t, true, nil), &lateHistory{recorded: recorded{trades: tt.trades}}
 			g.streams.Stats, g.streams.State = stats.New(g.streams, market.Config{Source: market.SourceAny, Kafka: true}, h)
 			only, _, _ := strings.Cut(instruments, `,{"sym":"ETH`)
 			g.begin(-time.Millisecond, only+"]", btcBook)
@@ -518,43 +517,53 @@ func TestStreamsDuringRestore(t *testing.T) {
 	}
 }
 
-// Every ticker and the average price have the values of a query at the same
-// moment.
-func TestTickersEqualQueries(t *testing.T) {
+// Every ticker and the average price have the values that REST answers with at
+// the same moment.
+func TestTickersEqualREST(t *testing.T) {
 	g := newGateway(t, true, atOnce)
 	g.streams.MaxMessages = 0
 	g.begin(-time.Millisecond, instruments, btcBook, ethBook)
 	g.event(0, "heartbeat", "")
-	c := g.dial("/stream?streams=btcusdt@miniTicker/btcusdt@ticker/btcusdt@ticker_1h/btcusdt@ticker_4h/btcusdt@ticker_1d/btcusdt@avgPrice")
-	y := g.streams.of(g.symbol())
+	mini := map[string]string{"c": "lastPrice", "o": "openPrice", "h": "highPrice", "l": "lowPrice", "v": "volume", "q": "quoteVolume"}
+	window := map[string]string{
+		"p": "priceChange", "P": "priceChangePercent", "w": "weightedAvgPrice",
+		"O": "openTime", "C": "closeTime", "F": "firstId", "L": "lastId", "n": "count",
+	}
+	maps.Copy(window, mini)
+	day := map[string]string{"x": "prevClosePrice", "Q": "lastQty", "b": "bidPrice", "B": "bidQty", "a": "askPrice", "A": "askQty"}
+	maps.Copy(day, window)
+	streams := map[string]struct {
+		path   string
+		fields map[string]string // name in the stream and name in REST
+	}{
+		"btcusdt@miniTicker": {"ticker/24hr?type=MINI&symbol=BTCUSDT", mini},
+		"btcusdt@ticker":     {"ticker/24hr?symbol=BTCUSDT", day},
+		"btcusdt@ticker_1h":  {"ticker?windowSize=1h&symbol=BTCUSDT", window},
+		"btcusdt@ticker_4h":  {"ticker?windowSize=4h&symbol=BTCUSDT", window},
+		"btcusdt@ticker_1d":  {"ticker?windowSize=1d&symbol=BTCUSDT", window},
+		"btcusdt@avgPrice":   {"avgPrice?symbol=BTCUSDT", map[string]string{"w": "price", "T": "closeTime"}},
+	}
+	c := g.dial("/stream?streams=" + strings.Join(slices.Collect(maps.Keys(streams)), "/"))
 	rng := rand.New(rand.NewPCG(3, 4))
 	at, px := time.Duration(0), 6500000
 	g.trade(at, "BTC-USD", px, 10, "buy")
 	for range 300 {
 		at += time.Second + time.Duration(rng.Int64N(int64([]time.Duration{time.Second, time.Minute, time.Hour, 9 * time.Hour}[rng.IntN(4)])))
 		g.event(at, "heartbeat", "")
-		now, want := second+int64(at), map[string]string{}
-		_, best, _ := g.streams.State.BBO(y.sym)
-		if err := g.streams.Stats.View(y.sym, func(v *stats.View) {
-			day, _ := v.Day()
-			want["btcusdt@miniTicker"] = string(y.appendMiniTicker(nil, now, &day, time.Millisecond))
-			want["btcusdt@ticker"] = string(y.appendTicker(nil, now, &day, &best, time.Millisecond))
-			for _, w := range rollingWindows {
-				t, _ := v.Window(w.size)
-				want["btcusdt@ticker_"+w.name] = string(y.appendRollingTicker(nil, now, w.name, &t, time.Millisecond))
+		messages := c.drain()
+		if len(messages) != len(streams) {
+			t.Fatalf("got %d messages, want %d", len(messages), len(streams))
+		}
+		for _, m := range messages {
+			var got, want map[string]json.RawMessage
+			g.rest(streams[m.Stream].path, &want)
+			if err := json.Unmarshal(m.Data, &got); err != nil {
+				t.Fatal(err)
 			}
-			avg, _ := v.AvgPrice(y.sym)
-			want["btcusdt@avgPrice"] = string(y.appendAvgPrice(nil, now, &avg, time.Millisecond))
-		}); err != nil {
-			t.Fatal(err)
-		}
-		got := c.drain()
-		if len(got) != len(want) {
-			t.Fatalf("got %d messages, want %d", len(got), len(want))
-		}
-		for _, m := range got {
-			if want[m.Stream] != string(m.Data) {
-				t.Fatalf("%s\n got %s\nwant %s", m.Stream, m.Data, want[m.Stream])
+			for field, name := range streams[m.Stream].fields {
+				if want[name] == nil || string(got[field]) != string(want[name]) {
+					t.Fatalf("%s at %s: %s is %s, and REST has %s", m.Stream, at, field, got[field], want[name])
+				}
 			}
 		}
 		for range rng.IntN(4) {

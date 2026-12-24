@@ -22,6 +22,7 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/feed/feedtest"
 	"github.com/JayChoi1736/liquiflow/internal/market"
+	"github.com/JayChoi1736/liquiflow/internal/stats"
 )
 
 func TestMain(m *testing.M) {
@@ -56,9 +57,9 @@ var twoSymbols = []string{
 
 func newAPI(t *testing.T, o Options, lines ...string) *API {
 	t.Helper()
-	s := market.NewState(nil, market.Config{Source: market.SourceAny})
+	values, s := stats.New(nil, market.Config{Source: market.SourceAny}, nil)
 	apply(t, s, lines...)
-	return New(s, o)
+	return New(s, values, o)
 }
 
 // get sends a request. header alternates names and values.
@@ -211,14 +212,37 @@ func TestWrongRequests(t *testing.T) {
 		"ticker/price?symbols": -1105,
 		"exchangeInfo?permissions=&symbol=BTCUSDT": -1105,
 
-		"depth?symbol=BTCUSDT&fromId=1":             -1104,
-		"trades?symbol=BTCUSDT&symbolStatus=HALT":   -1104,
-		"ticker/bookTicker?symbol=BTCUSDT&Symbol=1": -1104,
-		"exchangeInfo?limit=1":                      -1104,
-		"depth?symbol=BTCUSDT&symbol=BTCUSDT":       -1101,
-		"trades?symbol=BTCUSDT&limit=1&limit=2":     -1101,
-		"depth?symbol=BTCUSDT&limit=%zz":            -1100,
-		"depth?symbol=BTCUSDT;limit=5":              -1100,
+		"historicalTrades":                          -1102,
+		"aggTrades?fromId=1":                        -1102,
+		"klines?interval=1m":                        -1102,
+		"klines?symbol=BTCUSDT":                     -1102,
+		"uiKlines?symbol=BTCUSDT&limit=1":           -1102,
+		"avgPrice":                                  -1102,
+		"ticker/tradingDay":                         -1102,
+		"ticker/tradingDay?timeZone=8":              -1102,
+		"ticker":                                    -1102,
+		"ticker?windowSize=1h&symbolStatus=TRADING": -1102,
+		"klines?symbol=BTCUSDT&interval=":           -1105,
+		"aggTrades?symbol=BTCUSDT&startTime=":       -1105,
+		"ticker/24hr?symbol=":                       -1105,
+		"ticker?symbol=BTCUSDT&windowSize=":         -1105,
+
+		"depth?symbol=BTCUSDT&fromId=1":                  -1104,
+		"trades?symbol=BTCUSDT&symbolStatus=HALT":        -1104,
+		"ticker/bookTicker?symbol=BTCUSDT&Symbol=1":      -1104,
+		"exchangeInfo?limit=1":                           -1104,
+		"historicalTrades?symbol=BTCUSDT&startTime=1":    -1104,
+		"aggTrades?symbol=BTCUSDT&symbolStatus=TRADING":  -1104,
+		"klines?symbol=BTCUSDT&interval=1m&fromId=1":     -1104,
+		"avgPrice?symbols=%5B%22BTCUSDT%22%5D":           -1104,
+		"ticker/24hr?symbol=BTCUSDT&windowSize=1h":       -1104,
+		"ticker/24hr?symbol=BTCUSDT&timeZone=8":          -1104,
+		"ticker/tradingDay?symbol=BTCUSDT&windowSize=1h": -1104,
+		"ticker?symbol=BTCUSDT&timeZone=8":               -1104,
+		"depth?symbol=BTCUSDT&symbol=BTCUSDT":            -1101,
+		"trades?symbol=BTCUSDT&limit=1&limit=2":          -1101,
+		"depth?symbol=BTCUSDT&limit=%zz":                 -1100,
+		"depth?symbol=BTCUSDT;limit=5":                   -1100,
 
 		"depth?symbol=btcusdt":                               -1100,
 		"depth?symbol=BTC/USDT":                              -1100,
@@ -262,10 +286,48 @@ func TestWrongRequests(t *testing.T) {
 		"depth?symbol=BTCUSDT&limit=5.0":         -1100,
 		"trades?symbol=BTCUSDT&limit=five":       -1100,
 		"trades?symbol=BTCUSDT&limit=2147483648": -1018,
+
+		"klines?symbol=BNBUSDT&interval=1m":                  -1121,
+		"avgPrice?symbol=BTC-USD":                            -1121,
+		`ticker?symbols=["BTCUSDT","BNBUSDT"]`:               -1121,
+		`ticker/tradingDay?symbols=["BTCUSDT","BTCUSDT"]`:    -1151,
+		`ticker/24hr?symbol=BTCUSDT&symbols=["ETHUSDT"]`:     -1128,
+		"ticker/24hr?symbol=BTCUSDT&symbolStatus=HALT":       -1220,
+		"ticker/tradingDay?symbol=BTCUSDT&symbolStatus=HALT": -1220,
+		"ticker?symbol=BTCUSDT&symbolStatus=HALT":            -1220,
+		"ticker?symbol=BTCUSDT&symbolStatus=open":            -1122,
+
+		"historicalTrades?symbol=BTCUSDT&fromId=-1":                  -1100,
+		"historicalTrades?symbol=BTCUSDT&fromId=1e3":                 -1100,
+		"historicalTrades?symbol=BTCUSDT&fromId=9223372036854775808": -1018,
+		"historicalTrades?symbol=BTCUSDT&limit=0":                    -1130,
+		"aggTrades?symbol=BTCUSDT&startTime=-1":                      -1100,
+		"aggTrades?symbol=BTCUSDT&endTime=2026-12-25":                -1100,
+		"aggTrades?symbol=BTCUSDT&endTime=9223372036854775808":       -1018,
+		"aggTrades?symbol=BTCUSDT&fromId=1&startTime=1":              -1128,
+		"aggTrades?symbol=BTCUSDT&fromId=0&endTime=1":                -1128,
+		"klines?symbol=BTCUSDT&interval=1m&limit=0":                  -1130,
+
+		"klines?symbol=BTCUSDT&interval=1W":                 -1120,
+		"klines?symbol=BTCUSDT&interval=2m":                 -1120,
+		"uiKlines?symbol=BTCUSDT&interval=60":               -1120,
+		"klines?symbol=BTCUSDT&interval=1m&timeZone=UTC":    -1130,
+		"klines?symbol=BTCUSDT&interval=1m&timeZone=14:01":  -1130,
+		"klines?symbol=BTCUSDT&interval=1m&timeZone=-12:01": -1130,
+		"klines?symbol=BTCUSDT&interval=1m&timeZone=+08:00": -1130, // a plus sign in a URL is a space
+		"ticker/tradingDay?symbol=BTCUSDT&timeZone=15":      -1130,
+		"ticker?symbol=BTCUSDT&windowSize=60m":              -1130,
+		"ticker?symbol=BTCUSDT&windowSize=24h":              -1130,
+		"ticker?symbol=BTCUSDT&windowSize=8d":               -1130,
+		"ticker?symbol=BTCUSDT&windowSize=1d2h":             -1130,
+		"ticker?symbol=BTCUSDT&windowSize=1w":               -1130,
+		"ticker/24hr?type=mini":                             -1139,
+		"ticker/tradingDay?symbol=BTCUSDT&type=ALL":         -1139,
+		"ticker?symbol=BTCUSDT&type=1":                      -1139,
 	} {
 		checkError(t, target, get(a, Prefix+strings.ReplaceAll(target, `"`, "%22")), http.StatusBadRequest, code)
 	}
-	for _, path := range []string{"", "klines2", "depth/", "order", "account", "ticker", "historicalBlockTrades?symbol=BTCUSDT"} {
+	for _, path := range []string{"", "klines2", "depth/", "order", "account", "ticker/", "ticker/7d", "historicalBlockTrades?symbol=BTCUSDT"} {
 		checkError(t, path, get(a, Prefix+path), http.StatusNotFound, -1020)
 	}
 	w := httptest.NewRecorder()
@@ -387,7 +449,10 @@ func TestUnavailable(t *testing.T) {
 	for what, a := range map[string]*API{"before the first event": newAPI(t, Options{}), "after a disconnect": stopped} {
 		for path := range paths {
 			target := path
-			if path == "depth" || path == "trades" {
+			switch path {
+			case "klines", "uiKlines":
+				target += "?symbol=BTCUSDT&interval=1m"
+			case "depth", "trades", "historicalTrades", "aggTrades", "avgPrice", "ticker", "ticker/tradingDay":
 				target += "?symbol=BTCUSDT"
 			}
 			checkError(t, what+": "+path, get(a, Prefix+target), http.StatusServiceUnavailable, -1001)

@@ -454,6 +454,10 @@ func TestWithoutHistory(t *testing.T) {
 	if ks, err := g.Klines(t.Context(), g.sym, hourly); !errors.Is(err, market.ErrTrades) {
 		t.Fatalf("klines before the first own trade: %+v, %v", ks, err)
 	}
+	hourly.Start = 0
+	if ks, err := g.Klines(t.Context(), g.sym, hourly); !errors.Is(err, market.ErrTrades) {
+		t.Fatalf("klines from 1970 until before the first own trade: %+v, %v", ks, err)
+	}
 	if done, err := g.restore(t.Context()); !done || err != nil || g.Err() != nil {
 		t.Fatalf("restore without ClickHouse: %v, %v, %v", done, err, g.Err())
 	}

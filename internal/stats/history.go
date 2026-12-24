@@ -528,14 +528,18 @@ func (s *Stats) Klines(ctx context.Context, sym *market.Symbol, rg KlineRange) (
 	i := rg.Interval
 	err = s.view(sym, func(sy *symbol, source string) error {
 		now = sy.time
+		if start > now {
+			return nil
+		}
 		last := i.Start(now, rg.Offset)
 		if rg.End >= 0 {
 			last = min(last, i.Start(rg.End, rg.Offset))
 		}
+		ser := sy.series(i)
+		if sy.start != 0 && ser.since == always && (len(ser.bars) == 0 || s.history == nil && ser.bars[0].T >= i.Next(last, rg.Offset)) {
+			return market.ErrTrades // nothing says what was before the first own trade
+		}
 		if rg.Start >= 0 {
-			if start > now {
-				return nil
-			}
 			if o := i.Start(start, rg.Offset); o < start {
 				start = i.Next(o, rg.Offset)
 			}
@@ -550,10 +554,6 @@ func (s *Stats) Klines(ctx context.Context, sym *market.Symbol, rg KlineRange) (
 			return nil
 		}
 		end = i.Next(opens[len(opens)-1], rg.Offset)
-		ser := sy.series(i)
-		if sy.start != 0 && ser.since == always && (len(ser.bars) == 0 || s.history == nil && ser.bars[0].T >= end) {
-			return market.ErrTrades // nothing says what was before the first own trade
-		}
 		since = max(ser.since, opens[0])
 		mem = gather(nil, opens, end, ser.from(since))
 		if since == opens[0] {
