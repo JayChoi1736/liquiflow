@@ -155,6 +155,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
 | `GET /api/v3/…` | the [spot market data API](#spot-market-data-api), with `-source` |
 | `GET /ws`, `GET /ws/{stream}`, `GET /stream?streams=…` | its [WebSocket streams](#websocket-streams), with `-source` |
+| `GET /ws-api/v3` | its [WebSocket API](#websocket-api) for requests, with `-source` |
 
 **Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
 
@@ -253,6 +254,38 @@ curl -g 'localhost:8080/api/v3/ticker/price?symbols=["BTCUSDT","ETHUSDT"]'
 
 The [design](docs/spot-api-architecture.md#rest) lists what is planned and how liquiflow decides the points that the documentation leaves open.
 
+### WebSocket API
+
+`/ws-api/v3` answers the same requests over a WebSocket connection, as the documentation of the [WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md) describes. Each method has the parameters, the weight and the result of its REST path.
+
+```sh
+echo '{"id":1,"method":"ticker.price","params":{"symbol":"BTCUSDT"}}' | websocat -n1 ws://localhost:8080/ws-api/v3
+```
+
+| Method | REST path |
+|---|---|
+| `ping`, `time`, `exchangeInfo`, `depth`, `klines`, `uiKlines`, `avgPrice`, `ticker` | the same name |
+| `trades.recent`, `trades.historical`, `trades.aggregate` | `trades`, `historicalTrades`, `aggTrades` |
+| `ticker.24hr`, `ticker.tradingDay`, `ticker.price`, `ticker.book` | `ticker/24hr`, `ticker/tradingDay`, `ticker/price`, `ticker/bookTicker` |
+
+- **Other methods**, such as those for orders, accounts, sessions and user data, get status 400 with code -1020.
+- **Limits.** REST and the WebSocket API share the weight of a client IP. A new connection costs 2. Above the limit, a request gets status 429, and `error.data.retryAfter` says when to try again. `-ws-max-messages` does not apply.
+- **URL parameters** are `timeUnit`, `returnRateLimits`, and those for SBE below.
+- **Close code 1012** has the same meaning as for the streams. The client connects again and repeats the requests that have no reply.
+
+### SBE for REST and the WebSocket API
+
+Both APIs also answer in Simple Binary Encoding with [schema 3:5](https://github.com/binance/binance-spot-api-docs/blob/master/sbe/schemas/spot_3_5.xml) and no other version. The [SBE FAQ](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/sbe_faq.md) has the rules.
+
+```sh
+curl -H 'Accept: application/sbe' -H 'X-MBX-SBE: 3:5' 'localhost:8080/api/v3/depth?symbol=BTCUSDT' -o depth.sbe
+```
+
+The address for the WebSocket API is `ws://localhost:8080/ws-api/v3?responseFormat=sbe&sbeSchemaId=3&sbeSchemaVersion=5`. Requests stay JSON in text frames, and all replies are binary frames.
+
+- **Values** are those of the JSON answers. Prices and quantities have the exponent -8, and times are always in microseconds.
+- **Errors.** With a wrong `X-MBX-SBE` header, a client gets the answer in JSON if its `Accept` header also has `application/json`, else HTTP 400 in SBE. A wrong parameter in the WebSocket address gets HTTP 400 in JSON.
+
 ### WebSocket streams
 
 The gateway also serves a part of the documented [WebSocket streams](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md).
@@ -305,9 +338,9 @@ websocat 'ws://localhost:8080/stream?streams=btcusdt@depth@100ms/ethusdt@bookTic
 | `-kafka-topic`, `-kafka-checkpoint-topic` | `md.events`, `md.checkpoints` | event log and checkpoint topics |
 | `-source S` | — (off) | serve the [spot market data API](#spot-market-data-api), only from this source: the one that `--id-file-create` has printed. `any` accepts every engine and log, for local trials |
 | `-max-data-age D` | `5s` | the spot API answers 503 when its data is older than this; `0` for no limit |
-| `-rest-weight-limit N` | 6000 | request weight that a client IP may use per minute in the spot API; `0` for no limit |
+| `-rest-weight-limit N` | 6000 | request weight that a client IP may use per minute in REST and the [WebSocket API](#websocket-api) together; `0` for no limit |
 | `-trusted-proxies LIST` | — | networks of the load balancers whose `X-Forwarded-For` header is believed, e.g. `10.0.0.0/8,fd00::/8` |
-| `-ws-max-streams`, `-ws-max-messages` | 1024, 5 | spot API: streams per connection, and messages per second that a client may send (ping and pong count). `0` turns a limit off, here and below |
+| `-ws-max-streams`, `-ws-max-messages` | 1024, 5 | spot API: streams per connection, and messages per second that a client may send to a stream connection (ping and pong count). `0` turns a limit off, here and below |
 | `-ws-max-connections`, `-ws-accept-rate` | 11000, 2000 | spot API: open connections, and new ones per second, for all clients together |
 | `-ws-connect-limit` | 300 | spot API: new connections per client IP in 5 minutes |
 | `-ws-max-lifetime`, `-ws-ping-interval`, `-ws-pong-timeout` | `24h`, `20s`, `60s` | spot API: longest life of a connection, time between two pings, and time to answer one |

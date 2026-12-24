@@ -1,6 +1,6 @@
 # Spot market data API: architecture
 
-This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1`, `rest-2` and `streams-1` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
+This document fixes the design of a Binance-style spot market data API on top of liquiflow: REST, WebSocket streams, the WebSocket request API and SBE. Of the new endpoints, only those of the [work items](#work-items) `rest-1`, `rest-2`, `streams-1` and `ws-api` exist. The rest is a design, and nobody has tested 10,000 clients. The capacity result in [section 8](#8-capacity-model) is a calculation with stated conditions.
 
 The contract is the public [Binance Spot documentation](https://github.com/binance/binance-spot-api-docs), read at commit `0bdd70b9b4dc52631819a1cb57be5949602e0770` (2026-12-23). That repository has no license, so liquiflow links to it and never copies its schemas, payloads or text.
 
@@ -1237,6 +1237,7 @@ type ConnOptions struct {
 	OnText      func(*Conn, []byte) // on the reader goroutine, must not keep the bytes
 	MaxMessages int                 // per second, 0 for /ws-api/v3
 	Session     any                 // of the caller; Conn.Session returns it, for example to the notice of Drain
+	Refuse      func(w http.ResponseWriter, status int, reason string) // answers what Accept refuses, nil for plain text
 }
 
 // Accept checks the connection limits, upgrades the request and starts the
@@ -1289,12 +1290,15 @@ func (b *Bytes) Reserve(n int) (release func(), ok bool)
 ```go
 package spot
 
-// Options has the request weight per client and minute, the trusted proxies and
-// the counter behind -request-memory.
+// Options has the request weight per client and minute, the trusted proxies, the
+// counter behind -request-memory and the registry of the WebSocket connections.
 func New(m *market.State, s *stats.Stats, o Options) *API
 
 // ServeHTTP answers /api/v3/*.
 func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request)
+
+// ServeWebSocket opens a connection at /ws-api/v3.
+func (a *API) ServeWebSocket(w http.ResponseWriter, r *http.Request)
 
 // A method checks the parameters of one kind of request and returns its weight
 // and the function that answers it. REST and the WebSocket API use the same
@@ -1306,19 +1310,22 @@ type method struct {
 
 type answer func(context.Context) (Result, error)
 
-// Error has the HTTP status and the code and msg of the body.
+// Error has the HTTP status and the code and msg of the body. It is a Result too.
+// Now and RetryAt are only set for a 429 of the WebSocket API.
 type Error struct {
 	Status, Code int
 	Msg          string
+	Now, RetryAt int64
 }
 
-// Result gets sbe.Message as well when the work item ws-api adds SBE.
+// Result is an answer. Both forms are made from the same integers.
 type Result interface {
 	AppendJSON(dst []byte, microseconds bool) []byte
+	sbe.Message
 }
 ```
 
-The `stats` and `sbe` work items define the API of their packages. `internal/stats` lets its caller read the values and publish them in one step under the mutex of the symbol (gateway rule 6). The encoders of `internal/sbe` append to the caller's buffer and allocate only if it is too small. They return an error if a string or a group is longer than its length field allows. In an SBE session, the WebSocket API therefore refuses a request with an `id` of more than 254 bytes, and its error response has an empty `id`.
+The `stats` and `sbe` work items define the API of their packages. `internal/stats` lets its caller read the values and publish them in one step under the mutex of the symbol (gateway rule 6). The encoders of `internal/sbe` append to the caller's buffer and allocate only if it is too small. They return an error if a string or a group is longer than its length field allows. In an SBE session, the WebSocket API therefore refuses a request with an `id` of more than 254 bytes with -1135, and its error response has an empty `id`.
 
 These conventions apply to all work items.
 
@@ -1487,6 +1494,23 @@ The size of an event follows from the schema. Here n is the number of trades, or
 
 Excluded methods get the error for an unknown method.
 
+A connection handles one request at a time, on its reader goroutine, so the replies have the order of the requests. The documentation leaves these points open.
+
+| Point | Decision |
+|---|---|
+| Unknown method | Status 400 with -1020. [errors.md](https://github.com/binance/binance-spot-api-docs/blob/master/errors.md) has no code of its own for it. |
+| Message that is no JSON object, `method` that is no string, `params` that is no object | Status 400 with -1135 |
+| `id` that is missing, a fraction, or an integer of more than 64 bits | Status 400 with -1135, and the `id` of the reply is `null` |
+| Names in `params` | Those of the REST path, also in the errors. `apiKey` is ignored, as the header `X-MBX-APIKEY` is. |
+| Type of a value in `params` | A number or boolean may also be sent as a string. `null` counts as an empty parameter. |
+| Weight of a wrong request | That of the method. 1 if the method is unknown or the message cannot be read |
+| Status 429 | `error.data` has `serverTime` and `retryAfter`, the start of the next minute. In REST, the header `Retry-After` says the same. |
+| Reply for which `-request-memory` has no room | Status 503 with -1001. Close code 1013 if this error has no room either |
+| `returnRateLimits` other than `true` and `false` | -1130 |
+| Unknown parameter in the URL | Ignored |
+| Refusals before the upgrade | JSON with `code` and `msg`, also in an SBE request. 429 has -1003 and 503 has -1001. A request that is no WebSocket handshake gets -1020. |
+| State of the gateway that is not proven | An upgrade gets 503. Open connections are closed with 1012, as those of the streams are. A client behind a load balancer then finds another gateway and does not stay on one that answers every request with 503. |
+
 ### SBE for REST and the WebSocket API
 
 The schema is 3:5 only. Binance released 3:6 on 2026-11-12 and marks 3:5 as deprecated. It supports a deprecated schema for at least 6 months, so 3:5 is valid until 2027-05-12 or later. In the messages this API sends, 3:6 differs in three optional flags of `ExchangeInfoResponse` and in the shutdown time of `ServerShutdownEvent`. `internal/sbe` keeps the version in one constant so that the later change stays small. Version 3:6 was rejected for now because the plan for this API fixes 3:5.
@@ -1497,3 +1521,19 @@ The schema is 3:5 only. Binance released 3:6 on 2026-11-12 and marks 3:5 as depr
 | 200 to 216 | depth, trades, aggregate trades, klines, average price, all tickers |
 | 610 | `serverShutdown` in SBE sessions of the WebSocket API |
 | 104, 105, 217 to 219 | not used, their endpoints are excluded |
+
+Both forms of an answer come from the same integers. `TestSameValues` in `internal/spot` asks for each path as REST JSON, REST SBE, WebSocket JSON and WebSocket SBE. It reads the binary messages with a decoder that does not use `internal/sbe`, and compares all values.
+
+| Point | Decision |
+|---|---|
+| Only `application/sbe` in `Accept`, and `X-MBX-SBE` is missing or is not `<ID>:<VERSION>` | HTTP 400 with -1152 in SBE |
+| Only `application/sbe` in `Accept`, and another schema than 3:5 | HTTP 400 with -1153 in SBE |
+| `application/json` in `Accept` as well, and `X-MBX-SBE` has one of these errors | The answer in JSON |
+| `*/*` in `Accept` | It names neither form, so it has no effect. |
+| `sbeSchemaId` or `sbeSchemaVersion` missing or no number, or another schema | HTTP 400 with -1152 or -1153, in JSON |
+| `responseFormat=sbe` and `responseFormat=json` | HTTP 400 with -1101, because no parameter may be sent twice |
+| HTTP 406, -1155, `X-MBX-SBE-DEPRECATED`, `sbeSchemaIdVersionDeprecated` | Never sent, except for the last one, which is always false. SBE is always on, and 3:5 is the newest schema of the gateway. |
+| Value that a symbol does not have, for example the last price before the first trade | Null. JSON shows the default that the schema names for it, 0 or -1. |
+| `closeTime` of `avgPrice` for a symbol that has never traded | 0 in both forms. Null would mean -1. |
+| `priceChangePercent` | A 32-bit float, as the schema wants. Above 16,384 percent, its third decimal can differ from JSON. |
+| Price or quantity that needs more than 64 bits with 8 decimals | HTTP or `status` 503 with -1001. JSON can show it. No symbol of the engine comes near this value, which is above 92 billion. |
