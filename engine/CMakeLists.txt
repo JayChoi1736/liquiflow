@@ -23,7 +23,10 @@ target_include_directories(liquibook SYSTEM INTERFACE ${LIQUIBOOK_DIR}/src)
 
 add_executable(liquiflow-engine
   src/main.cpp
+  src/app.cpp
   src/engine.cpp
+  src/id_file.cpp
+  src/instrument.cpp
   src/simulator.cpp
   src/output.cpp
 )
@@ -62,3 +65,31 @@ target_include_directories(limit-buy-multi-level-test PRIVATE src)
 target_link_libraries(limit-buy-multi-level-test PRIVATE liquibook)
 target_compile_options(limit-buy-multi-level-test PRIVATE -Wall -Wextra -UNDEBUG)
 add_test(NAME limit-buy-multi-level COMMAND limit-buy-multi-level-test)
+
+set(ENGINE_SOURCES src/app.cpp src/engine.cpp src/id_file.cpp src/instrument.cpp
+  src/simulator.cpp src/output.cpp)
+
+add_executable(level-rebuild-test tests/level_rebuild.cpp ${ENGINE_SOURCES})
+target_include_directories(level-rebuild-test PRIVATE src)
+target_link_libraries(level-rebuild-test PRIVATE liquibook)
+target_compile_options(level-rebuild-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME level-rebuild COMMAND level-rebuild-test)
+
+add_executable(event-clock-test tests/event_clock.cpp)
+target_include_directories(event-clock-test PRIVATE src)
+target_compile_options(event-clock-test PRIVATE -Wall -Wextra -UNDEBUG)
+add_test(NAME event-clock COMMAND event-clock-test)
+
+# The ID file, tested with the real program and with a build of it that can
+# stop or fail at each step of an update.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_executable(engine-with-faults tests/engine_with_faults.cpp ${ENGINE_SOURCES})
+  target_include_directories(engine-with-faults PRIVATE src)
+  target_link_libraries(engine-with-faults PRIVATE liquibook)
+  target_compile_options(engine-with-faults PRIVATE -Wall -Wextra)
+  add_test(NAME id-file
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/id_file_test.py)
+  set_tests_properties(id-file PROPERTIES ENVIRONMENT
+    "ENGINE_BIN=$<TARGET_FILE:liquiflow-engine>;ENGINE_FAULTS_BIN=$<TARGET_FILE:engine-with-faults>;WORK_DIR=${CMAKE_CURRENT_BINARY_DIR}")
+endif()

@@ -130,8 +130,8 @@ void same_price_fills_in_entry_order() {
   const std::string head = type + ",\"sym\":\"TEST\",\"px\":100,\"qty\":";
   const std::string taker = ",\"aggressor\":\"buy\",\"taker\":3,\"maker\":";
   assert(trades.size() == 2);
-  assert(trades[0].find(head + "5" + taker + "2}") == 0);
-  assert(trades[1].find(head + "3" + taker + "1}") == 0);
+  assert(trades[0].find(head + "5" + taker + "2,\"tid\":1,\"aid\":1}") == 0);
+  assert(trades[1].find(head + "3" + taker + "1,\"tid\":2,\"aid\":1}") == 0);
   assert(a->open_qty() == 0);
   assert(b->open_qty() == 4);
   assert(buy->open_qty() == 0);

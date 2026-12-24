@@ -72,9 +72,15 @@ class StdioOutput final : public Output {
 // connection is closed. The file is re-read for every handshake, so tokens
 // can be rotated without restarting the engine. Unix sockets take no token
 // (file permissions control access).
+//
+// In exclusive mode only one client at a time is served. Any other one is
+// closed before it gets anything. After the end of a client, the next one is
+// served only when the client has closed its side too: a gateway closes only
+// after it has stopped answering from the data it has.
 class SocketPublisher final : public Output {
  public:
-  using SnapshotFn = std::function<void(std::string& out)>;
+  // Appends the snapshot, or returns false if the client must not be served.
+  using SnapshotFn = std::function<bool(std::string& out)>;
   static constexpr std::chrono::seconds kAuthTimeout{5};
   static constexpr size_t kMaxAuthLine = 1024;
 
@@ -86,6 +92,7 @@ class SocketPublisher final : public Output {
   SocketPublisher& operator=(const SocketPublisher&) = delete;
 
   void set_snapshot(SnapshotFn fn) { snapshot_ = std::move(fn); }
+  void set_exclusive() { exclusive_ = true; }
 
   void write(const std::string& line) override;
   void flush() override;
@@ -105,11 +112,20 @@ class SocketPublisher final : public Output {
     bool authed = true;
     std::string in;  // handshake bytes received so far
     SteadyTime auth_deadline{};
+    bool served = false;     // has got the snapshot
+    bool peer_closed = false;
+    // Exclusive mode: ended by the engine, but the client has not closed its
+    // side yet and still counts as the one client.
+    bool lingering = false;
 
     size_t pending() const { return buf.size() - off; }
   };
 
   void accept_clients();
+  bool serve(Client& c);  // sends the snapshot, or marks c dead
+  // Exclusive mode: whether a served client has not closed its side yet.
+  bool has_consumer();
+  void lose(Client& c, int err, const char* why);  // the connection failed
   void send_pending(Client& c);
   void drain_input(Client& c);
   void authenticate(Client& c);
@@ -122,6 +138,7 @@ class SocketPublisher final : public Output {
   std::string token_file_;  // set for TCP: clients must authenticate
   int listen_fd_ = -1;
   size_t max_pending_;
+  bool exclusive_ = false;
   SnapshotFn snapshot_;
   std::vector<Client> clients_;
 };

@@ -293,9 +293,10 @@ void SocketPublisher::accept_clients() {
     c.fd = fd;
     c.peer = peer_name(ss);
     if (token_file_.empty()) {
-      if (snapshot_) snapshot_(c.buf);
-      std::fprintf(stderr, "liquiflow-engine: client connected %s (%zu clients)\n",
-                   c.peer.c_str(), clients_.size() + 1);
+      if (serve(c)) {
+        std::fprintf(stderr, "liquiflow-engine: client connected %s (%zu clients)\n",
+                     c.peer.c_str(), clients_.size() + 1);
+      }
     } else {
       // No snapshot and no live data until the client authenticates.
       c.authed = false;
@@ -305,6 +306,30 @@ void SocketPublisher::accept_clients() {
     }
     clients_.push_back(std::move(c));
   }
+}
+
+bool SocketPublisher::has_consumer() {
+  for (auto& c : clients_) {
+    if (!c.served) continue;
+    if (!c.peer_closed) drain_input(c);  // it may have closed just now
+    if (!c.peer_closed) return true;
+  }
+  return false;
+}
+
+bool SocketPublisher::serve(Client& c) {
+  if (exclusive_ && has_consumer()) {
+    c.dead = true;
+    c.why = "another consumer is connected";
+    return false;
+  }
+  if (snapshot_ && !snapshot_(c.buf)) {
+    c.dead = true;
+    c.why = "no snapshot";
+    return false;
+  }
+  c.served = true;
+  return true;
 }
 
 void SocketPublisher::authenticate(Client& c) {
@@ -332,7 +357,7 @@ void SocketPublisher::authenticate(Client& c) {
     return;
   }
   c.authed = true;
-  if (snapshot_) snapshot_(c.buf);
+  if (!serve(c)) return;
   size_t authed = 0;
   for (auto& o : clients_) authed += o.authed && !o.dead;
   std::fprintf(stderr, "liquiflow-engine: client %s authenticated (%zu clients)\n",
@@ -366,8 +391,7 @@ void SocketPublisher::send_pending(Client& c) {
     }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-    c.dead = true;
-    c.why = "send failed";
+    lose(c, n < 0 ? errno : 0, "send failed");
   }
   if (c.off == c.buf.size()) {
     c.buf.clear();
@@ -378,7 +402,18 @@ void SocketPublisher::send_pending(Client& c) {
   }
 }
 
+void SocketPublisher::lose(Client& c, int err, const char* why) {
+  c.dead = true;
+  if (!c.why) c.why = why;
+  if (!exclusive_ || !c.served || err == ECONNRESET || err == EPIPE) return;
+  // For example a timeout: nothing says that the client has closed its side,
+  // and a later read could look as if it had.
+  ::close(c.fd);
+  c.fd = -1;
+}
+
 void SocketPublisher::drain_input(Client& c) {
+  if (c.fd < 0) return;
   // Only the handshake line is kept; anything else clients send is ignored
   // and read only to detect disconnects.
   char tmp[512];
@@ -392,21 +427,35 @@ void SocketPublisher::drain_input(Client& c) {
     }
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-    c.dead = true;
     if (n == 0) {
-      c.why = c.authed ? "closed by peer" : "authentication failed: closed before AUTH line";
+      c.dead = c.peer_closed = true;
+      if (!c.why) {
+        c.why = c.authed ? "closed by peer" : "authentication failed: closed before AUTH line";
+      }
     } else {
-      c.why = "recv failed";
+      c.peer_closed = errno == ECONNRESET;
+      lose(c, errno, "recv failed");
     }
     return;
   }
-  if (!c.authed) authenticate(c);
+  if (!c.authed && !c.dead) authenticate(c);
 }
 
 void SocketPublisher::reap() {
   auto it = std::remove_if(clients_.begin(), clients_.end(), [&](Client& c) {
     if (!c.dead) return false;
-    ::close(c.fd);
+    if (exclusive_ && c.served && !c.peer_closed) {
+      if (!c.lingering) {
+        c.lingering = true;
+        c.buf = std::string();
+        c.off = 0;
+        ::shutdown(c.fd, SHUT_WR);
+        std::fprintf(stderr, "liquiflow-engine: client %s ended: %s; no other client is served until it closes its side\n",
+                     c.peer.c_str(), c.why ? c.why : "?");
+      }
+      return false;
+    }
+    if (c.fd >= 0) ::close(c.fd);
     std::fprintf(stderr, "liquiflow-engine: client %s disconnected: %s\n",
                  c.peer.c_str(), c.why ? c.why : "?");
     return true;
@@ -418,7 +467,7 @@ void SocketPublisher::flush() {
   accept_clients();
   // Unthrottled runs never poll, so read pending handshakes here.
   for (auto& c : clients_) {
-    if (!c.authed && !c.dead) drain_input(c);
+    if ((!c.authed && !c.dead) || c.lingering) drain_input(c);
   }
   expire_handshakes();
   for (auto& c : clients_) send_pending(c);

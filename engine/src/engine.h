@@ -22,6 +22,11 @@ using Book = liquibook::book::DepthOrderBook<OrderPtr, kDepthLevels>;
 
 // One symbol: a liquibook depth order book plus the bookkeeping needed to
 // publish its callbacks as events and to pick resting orders to cancel.
+//
+// One call of submit() or cancel() is one order action. Its trades carry a
+// trade ID (`tid`) and an aggregate trade ID (`aid`), and if it changed the
+// total quantity of any price level, its last event is a `level` event with
+// the next update ID (`u`) and every changed level, at any depth.
 class Market final : public liquibook::book::OrderListener<OrderPtr>,
                public Book::TypedDepthListener,
                public Book::TypedBboListener {
@@ -37,7 +42,7 @@ class Market final : public liquibook::book::OrderListener<OrderPtr>,
   // Cancels a resting order by id; returns false if it is not resting.
   bool cancel(uint64_t order_id);
 
-  // Appends this market's current depth and bbo as snapshot events.
+  // Appends this market's current depth, bbo and full book as snapshot events.
   void write_snapshot(std::string& dst);
 
   size_t resting_count() const { return resting_ids_.size(); }
@@ -62,12 +67,26 @@ class Market final : public liquibook::book::OrderListener<OrderPtr>,
                      const Book::DepthTracker* depth) override;
 
  private:
+  // Total resting quantity per price of one side.
+  using Levels = std::map<Price, Quantity>;
+  struct LevelChange {
+    bool buy;
+    Price px;
+    Quantity before;  // total before this action, 0 if there was no level
+  };
+
   void order_event(const char* event, const OrderPtr& order,
                    const char* reason = nullptr, bool with_open = true);
   void depth_event(const Book::DepthTracker& depth, bool snapshot);
   void bbo_event(const Book::DepthTracker& depth, bool snapshot);
+  void book_event();
+  void begin_action();
+  void end_action();  // emits the level event
   void add_resting(const OrderPtr& order);
   void remove_resting(uint64_t id);
+  // Changes the total at a resting order's price, remembering the old one.
+  void change_level(const OrderPtr& order, int64_t delta);
+  void next_trade_id(const OrderPtr& taker, Price px);
 
   std::string symbol_;
   EventSink& sink_;
@@ -76,6 +95,13 @@ class Market final : public liquibook::book::OrderListener<OrderPtr>,
   std::vector<uint64_t> resting_ids_;              // dense, for sampling
   std::unordered_map<uint64_t, size_t> resting_idx_;  // id -> index in ids
   bool accepted_ = false;  // set by on_accept during submit()
+
+  Levels bids_, asks_;                 // the full aggregated book
+  std::vector<LevelChange> changes_;   // levels touched by this action
+  int64_t update_id_, trade_id_, agg_id_;  // last used
+  bool traded_ = false;       // this action has traded
+  uint64_t last_taker_ = 0;   // of the previous trade
+  Price last_trade_px_ = 0;
 };
 
 class Exchange {
