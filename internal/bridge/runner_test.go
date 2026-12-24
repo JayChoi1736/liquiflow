@@ -1172,7 +1172,7 @@ func TestRunnerStoresALossBeforeItEnds(t *testing.T) {
 	if n := r.reads(); n != 1 {
 		t.Fatalf("the log was read %d times before the loss was stored", n)
 	}
-	if cp, _ := r.checkpoint(); cp.Source != "" || cp.MaxID == 0 || cp.Run == "" {
+	if cp, _ := r.checkpoint(); cp.Source != "" || cp.MaxID == 0 || cp.Run == "" || cp.Place.Topic != r.present() {
 		t.Fatalf("checkpoint %+v", cp)
 	}
 	r.mu.Lock()
@@ -1360,6 +1360,98 @@ func TestRunnerReplacesACheckpointOfAnotherLog(t *testing.T) {
 	r.waitMore(300)
 	if strings.Contains(r.log.String(), "engine refused") {
 		t.Fatal("an engine was refused")
+	}
+}
+
+// present returns the ID that Kafka shows for the events topic.
+func (r *rig) present() feed.TopicID {
+	r.t.Helper()
+	topics, err := r.admin().ListTopics(context.Background(), kafkalog.DefaultTopic)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return feed.TopicID(topics[kafkalog.DefaultTopic].ID)
+}
+
+// The latest checkpoint is from an earlier topic of the same name, and the
+// present log has a record at its offset. A bridge that starts must know every
+// ID in the present log, with and without a source.
+func TestRunnerReadsTheWholeLogBehindAForeignCheckpoint(t *testing.T) {
+	for name, unused := range map[string]bool{"with a source": true, "without a source": false} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			old := newEngine(1, idBase)
+			old.Unused = unused
+			r.startEngine(old)
+			r.startBridge()
+			r.waitMore(100)
+			r.stop()
+			r.startEngine(nil)
+			foreign, _ := r.checkpoint()
+			if topic := r.present(); foreign.Place.Topic != topic {
+				t.Fatalf("the checkpoint names topic %s, want %s", foreign.Place.Topic, topic)
+			}
+
+			r.recreate(kafkalog.DefaultTopic)
+			current := newEngine(2, old.LastID()+1_000_000)
+			current.Now = old.Now + 1e9
+			r.startEngine(current)
+			r.startBridge()
+			r.waitMore(100)
+			r.stop()
+			want, _ := r.checkpoint()
+			foreign.Offset = r.end() - 1
+			r.store(foreign)
+
+			low := newEngine(3, old.LastID()+1_000) // above the old log, below the present one
+			low.Now = current.Now + 1e9
+			r.startEngine(low)
+			r.startBridge()
+			r.waitLog(fmt.Sprintf("id_base %d is not higher than max_id %d", low.IDBase, want.MaxID))
+			got, _ := r.checkpoint()
+			if got.Marks != want.Marks || got.Place.Topic != r.present() || got.Offset != r.end()-1 {
+				t.Fatalf("checkpoint %+v, want %+v at %d of topic %s", got, want.Marks, r.end()-1, r.present())
+			}
+
+			next := newEngine(4, current.LastID()+1_000)
+			next.Now, next.Unused = current.Now+2e9, false
+			r.startEngine(next)
+			r.waitMore(100)
+			r.stop()
+			r.check()
+		})
+	}
+}
+
+// The events topic is created again while the bridge runs, and before it reads
+// the log again, the new one has grown past the latest checkpoint.
+func TestRunnerReadsATopicThatWasCreatedWhileItRan(t *testing.T) {
+	r := newRig(t)
+	old := newEngine(1, idBase)
+	old.Unused = false // so no source is lost
+	r.startEngine(old)
+	r.startBridge()
+	r.waitMore(100)
+	r.stopEngine()
+	r.wait("the marker is in a checkpoint", func() bool { cp, _ := r.checkpoint(); return cp.Offset == r.end()-1 })
+	end := r.end()
+
+	r.recreate(kafkalog.DefaultTopic)
+	high := old.LastID() + 1_000_000
+	recs := []*kgo.Record{{Value: fmt.Appendf(nil, `{"epoch":"0000000000000001","seq":1,"ts":%d,"type":"trade","sym":"BTC-USD","tid":%d,"aid":%d}`, old.Now+1, high, high)}}
+	for seq := range end + 50 {
+		recs = append(recs, &kgo.Record{Value: fmt.Appendf(nil, `{"epoch":"0000000000000001","seq":%d,"type":"heartbeat"}`, seq+2)})
+	}
+	r.produce(kafkalog.DefaultTopic, recs...)
+	r.conns.cut()
+	r.wait("the log is read again", func() bool { return r.reads() == 2 })
+
+	low := newEngine(2, high-1_000)
+	low.Now = old.Now + 1e9
+	r.startEngine(low)
+	r.waitLog(fmt.Sprintf("id_base %d is not higher than max_id %d", low.IDBase, high))
+	if cp, _ := r.checkpoint(); cp.MaxID != high || cp.Place.Topic != r.present() {
+		t.Fatalf("checkpoint %+v, want max_id %d of topic %s", cp, high, r.present())
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 
@@ -552,6 +553,54 @@ func TestSourceStartsAtACheckpointWithoutEvents(t *testing.T) {
 	eventually(t, "the new epoch", func() bool { e, _, _ := r.snapshot(); return len(e) >= 2 })
 	if events, _, _ := r.snapshot(); fmt.Sprint(events) != "[hello/1 trade/2]" {
 		t.Fatalf("emitted %v", events)
+	}
+}
+
+// A gateway restores no checkpoint that names another topic, whatever its
+// offset is, and takes the state from the log.
+func TestSourceRefusesACheckpointOfAnotherTopic(t *testing.T) {
+	for name, tc := range map[string]struct {
+		another bool
+		events  string // of the checkpoint
+		want    string
+		restore int
+	}{
+		"this topic":                      {false, `{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`, "[trade/3]", 1},
+		"another topic":                   {true, `{"epoch":"e1","seq":1,"type":"hello","symbols":["OLD"]}`, "[hello/1 trade/2 trade/3]", 0},
+		"another topic, without an event": {true, "", "[hello/1 trade/2 trade/3]", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts, prod := rawLog(t,
+				`{"epoch":"e1","seq":1,"type":"hello","symbols":["A"]}`,
+				`{"epoch":"e1","seq":2,"type":"trade","sym":"A"}`,
+			)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			topics, err := kadm.NewClient(prod).ListTopics(ctx, kafkalog.DefaultTopic)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cp := kafkalog.Checkpoint{Epoch: "e1", Offset: 1, Seq: 2, Events: []json.RawMessage{}}
+			if cp.Place.Topic = feed.TopicID(topics[kafkalog.DefaultTopic].ID); tc.another {
+				cp.Place.Topic[0]++
+			}
+			if tc.events != "" {
+				cp.Events = append(cp.Events, json.RawMessage(tc.events))
+			}
+			value, _ := json.Marshal(cp)
+			if err := prod.ProduceSync(ctx, &kgo.Record{Topic: kafkalog.DefaultCheckpointTopic,
+				Key: kafkalog.Key(kafkalog.DefaultTopic), Value: value}).FirstErr(); err != nil {
+				t.Fatal(err)
+			}
+			r, stop := runSource(t, opts)
+			defer stop()
+			produce(t, prod, `{"epoch":"e1","seq":3,"type":"trade","sym":"A"}`)
+			time.Sleep(100 * time.Millisecond)
+			eventually(t, "trade/3", func() bool { e, _, _ := r.snapshot(); return slices.Contains(e, "trade/3") })
+			if events, restores, _ := r.snapshot(); fmt.Sprint(events) != tc.want || restores != tc.restore {
+				t.Fatalf("emitted %v after %d restores, want %s after %d", events, restores, tc.want, tc.restore)
+			}
+		})
 	}
 }
 
