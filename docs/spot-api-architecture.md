@@ -1397,7 +1397,7 @@ The documentation leaves some points open. liquiflow decides them as follows.
 | `limit` above the maximum | The maximum counts. The documentation says so for `depth`, and the other paths do the same. |
 | Order of several symbols | That of `exchangeInfo`, also if the request names them in another order |
 | A symbol without a trade, or without one side of the book | Price and quantity `0.00000000` |
-| A window without a trade | All prices and quantities are `0.00000000`, `firstId` and `lastId` are -1 and `count` is 0 |
+| A window without a trade | What its trades would show is `0.00000000`, `firstId` and `lastId` are -1 and `count` is 0. `prevClosePrice` and the best prices of `ticker/24hr` do not depend on it. |
 | A kline without a trade | Its four prices are the last price before it, the rest is 0. Before the first trade of a symbol there is no kline. |
 | `3d` klines | They count from 1970-01-01, in the time zone of the request |
 | `uiKlines` | The documentation does not say how these klines are modified. They are equal to those of `klines`. |

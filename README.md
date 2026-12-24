@@ -169,7 +169,7 @@ Both counters start at 0 when the gateway process starts and are kept only in me
 
 <a id="spot-api-history"></a>**Spot API values from before the start.** With `-kafka` and `-clickhouse`, a gateway that starts gets the older trades and bars from ClickHouse. Until they have arrived, `/readyz` answers 503, but for a minute at most, so that a broken ClickHouse does not keep every gateway out of service. Klines, tickers, average prices and older trades are refused for as long as the gateway cannot prove that they are complete, for example because ClickHouse is away or lacks a trade. The live book, the recent trades and the values that its own trades cover are not affected.
 
-Without `-kafka` or without `-clickhouse`, nothing can supply the older trades. Klines, tickers and average prices then count from the start of the gateway on, so the volume of `ticker/24hr` is too low until the gateway has run for 24 hours. They get a 503 until the symbol has traded for the first time. Without `-kafka`, `aggTrades` with `startTime` or `endTime` always gets a 503.
+Without `-kafka` or without `-clickhouse`, nothing can supply the older trades. Klines, tickers and average prices then count from the start of the gateway on, so the volume of `ticker/24hr` is too low until the gateway has run for 24 hours. They get a 503 until the symbol has traded since the start, and klines also for a range that ends before the first of these trades. The gateway keeps `1s` klines for 24 hours and the others for 32 days, and a request that goes back further gets a 503. Without `-kafka`, `aggTrades` with `startTime` or `endTime` always gets a 503.
 
 **Upgrading a ClickHouse volume.** The schema file runs only on an empty volume. Before you start a new bridge and engine on a volume from before the trade IDs, add the new columns and tables. No row is lost, and a second run changes nothing:
 
@@ -244,11 +244,11 @@ curl -g 'localhost:8080/api/v3/ticker/price?symbols=["BTCUSDT","ETHUSDT"]'
 
 - **Symbols** are `BTCUSDT`, `ETHUSDT` and `SOLUSDT`. `/v1` keeps `BTC-USD`, `ETH-USD` and `SOL-USD`.
 - **Times** in replies are in milliseconds, or in microseconds with the header `X-MBX-TIME-UNIT: MICROSECOND`. `startTime` and `endTime` can be in either unit. Both are included in the range.
-- **Pages.** To read all trades, send `fromId=0`, then the last ID plus 1, until the list is empty. This works for `historicalTrades` with `id` and for `aggTrades` with `a`. IDs can have gaps, but no trade is skipped.
+- **Pages.** To read all trades, send `fromId=0`, then the last ID plus 1, until the list is empty. This works for `historicalTrades` with `id` and for `aggTrades` with `a`. IDs can have gaps, but no trade is skipped. A gateway without `-kafka` and `-clickhouse` answers 503 to `fromId=0`. There, begin with the first ID that `trades` shows.
 - **Time zones** with a plus sign need `%2B` in a URL: `timeZone=%2B08:00`, or `timeZone=8`.
 - **Errors** have the body `{"code":…,"msg":"…"}`. Look at `code`, because the text can change.
 - **Limits.** A client IP may use a weight of 6,000 per minute (`-rest-weight-limit`). Each reply shows the used weight in `X-MBX-USED-WEIGHT-1M`. Above the limit, requests get 429 until the seconds in `Retry-After` have passed. Behind a load balancer, set `-trusted-proxies`. Otherwise all clients count as one.
-- **503 with code -1001** means that the gateway cannot prove that its data is complete and current. Repeat the request. A gateway that has started gets the older trades [from ClickHouse](#spot-api-history). Without them, `trades` also gets a 503 while the gateway has received fewer trades since its start than `limit` asks for, and `ticker/price` until each requested symbol has traded.
+- **503 with code -1001** means that the gateway cannot prove that its data is complete and current. Repeat the request. A gateway that has started gets the older trades [from ClickHouse](#spot-api-history). Without them, `trades`, and `historicalTrades` and `aggTrades` without `fromId`, also get a 503 while the gateway has received fewer trades since its start than `limit` asks for, and `ticker/price` until each requested symbol has traded.
 
 The [design](docs/spot-api-architecture.md#rest) lists what is planned and how liquiflow decides the points that the documentation leaves open.
 
