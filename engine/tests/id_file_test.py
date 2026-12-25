@@ -542,6 +542,30 @@ class ConsumerTests(Case):
         self.assertGreaterEqual(min(gaps), 99)
         self.assertLess(sorted(gaps)[len(gaps) // 2], 200)
 
+    def test_mixed_live_stream_has_contiguous_seq(self):
+        self.setup_file("kafka")
+        # 8 actions a second leave room for the 100 ms heartbeat between most of them.
+        self.start("--rate", 8, "--seed", 7)
+        s = self.connect()
+        wanted = {"order", "trade", "level", "heartbeat"}
+        snapshot = []
+        with s.makefile("rb") as r:
+            e = json.loads(r.readline())
+            while "snapshot" in e:
+                snapshot.append(e)
+                e = json.loads(r.readline())
+            live = [e]
+            deadline = time.monotonic() + 30
+            while (len(live) < 100 or not wanted <= {e["type"] for e in live}) and time.monotonic() < deadline:
+                live.append(json.loads(r.readline()))
+        self.assertEqual(snapshot[0]["type"], "hello")
+        self.assertEqual([e for e in live if "snapshot" in e], [])
+        missing = wanted - {e["type"] for e in live}
+        self.assertFalse(missing, f"no live event of type {sorted(missing)} in {len(live)} events")
+        for before, after in zip(live, live[1:]):
+            self.assertEqual(after["seq"], before["seq"] + 1,
+                             f"{before['type']} seq {before['seq']}, then {after['type']} seq {after['seq']}")
+
 
 if __name__ == "__main__":
     unittest.main()
