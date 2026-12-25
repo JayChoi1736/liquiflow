@@ -426,6 +426,21 @@ class ConsumerTests(Case):
             got = r.readline()
         return json.loads(got) if got else None
 
+    def events_for(self, s, seconds):
+        """The events that arrive in this time. It ends on time even if the bytes never stop."""
+        deadline = time.monotonic() + seconds
+        rest = b""
+        while (left := deadline - time.monotonic()) > 0:
+            s.settimeout(left)
+            try:
+                got = s.recv(1 << 16)
+            except socket.timeout:
+                return
+            if not got:
+                return
+            *lines, rest = (rest + got).split(b"\n")
+            yield from map(json.loads, lines)
+
     def closed_reader(self, s):
         s.shutdown(socket.SHUT_RDWR)
         s.close()
@@ -548,20 +563,16 @@ class ConsumerTests(Case):
         self.start("--rate", 8, "--seed", 7)
         s = self.connect()
         wanted = {"order", "trade", "level", "heartbeat"}
-        snapshot = []
-        with s.makefile("rb") as r:
-            e = json.loads(r.readline())
-            while "snapshot" in e:
-                snapshot.append(e)
-                e = json.loads(r.readline())
-            live = [e]
-            deadline = time.monotonic() + 30
-            while (len(live) < 100 or not wanted <= {e["type"] for e in live}) and time.monotonic() < deadline:
-                live.append(json.loads(r.readline()))
-        self.assertEqual(snapshot[0]["type"], "hello")
-        self.assertEqual([e for e in live if "snapshot" in e], [])
+        snapshot, live = [], []
+        for e in self.events_for(s, 30):
+            (live if live or "snapshot" not in e else snapshot).append(e)
+            if len(live) >= 100 and wanted <= {e["type"] for e in live}:
+                break
         missing = wanted - {e["type"] for e in live}
         self.assertFalse(missing, f"no live event of type {sorted(missing)} in {len(live)} events")
+        self.assertGreaterEqual(len(live), 100, "too few live events")
+        self.assertEqual(snapshot[0]["type"], "hello")
+        self.assertEqual([e for e in live if "snapshot" in e], [])
         for before, after in zip(live, live[1:]):
             self.assertEqual(after["seq"], before["seq"] + 1,
                              f"{before['type']} seq {before['seq']}, then {after['type']} seq {after['seq']}")
