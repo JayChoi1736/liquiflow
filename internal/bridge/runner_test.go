@@ -1289,6 +1289,55 @@ func TestRecordingShowsAnOutage(t *testing.T) {
 	r.wait("it shows that the engine is gone", func() bool { return !r.bridge.Recording() })
 }
 
+// holdWrites lets the fake Kafka answer no write until release is called.
+func (r *rig) holdWrites() (release func()) {
+	gate := make(chan struct{})
+	r.cluster.ControlKey(int16(kmsg.Produce), func(kmsg.Request) (kmsg.Response, error, bool) {
+		r.cluster.SleepControl(func() { <-gate })
+		return nil, nil, false
+	})
+	release = sync.OnceFunc(func() { close(gate) })
+	r.t.Cleanup(release)
+	return release
+}
+
+// At the start, after the engine was gone and after a failed write, the bridge
+// is recording only when Kafka has acknowledged an event of the new engine
+// connection. The connections alone are not enough.
+func TestRecordingNeedsAnAcknowledgedWrite(t *testing.T) {
+	r := newRig(t)
+	last := "" // epoch of the engine connection before
+	recordsOnlyAfter := func(release func()) {
+		t.Helper()
+		r.wait("a new engine connection waits for Kafka", func() bool { return r.bridge.Epoch() != last && r.bridge.Pending() > 0 })
+		if r.bridge.Recording() {
+			t.Fatal("recording before Kafka has acknowledged an event")
+		}
+		release()
+		r.wait("it records", r.bridge.Recording)
+		last = r.bridge.Epoch()
+	}
+
+	e := r.startEngine(newEngine(1, idBase))
+	release := r.holdWrites()
+	r.startBridge()
+	recordsOnlyAfter(release)
+
+	r.stopEngine()
+	if r.bridge.Recording() {
+		t.Fatal("recording without an engine")
+	}
+	release = r.holdWrites()
+	r.startEngine(e)
+	recordsOnlyAfter(release)
+
+	fault := r.cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Produce}, Topic: kafkalog.DefaultTopic, Err: kerr.InvalidRecord, Count: -1})
+	r.wait("it shows the failed write", func() bool { return !r.bridge.Recording() })
+	release = r.holdWrites()
+	fault.Remove()
+	recordsOnlyAfter(release)
+}
+
 func (r *rig) reads() int { return strings.Count(r.log.String(), "event log read") }
 
 // slowConn makes a client slow that sends many requests.
