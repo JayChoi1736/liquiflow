@@ -97,7 +97,7 @@ func metricsHandler(b *bridge.Bridge) http.Handler {
 			Value: int64(b.Pending()),
 		}, {
 			Name: "lfbridge_recording", Type: "gauge",
-			Help:  "1 while an accepted engine is connected and Kafka gives complete answers, else 0.",
+			Help:  "1 once Kafka has acknowledged the first event of the engine connection, 0 while the engine is gone or refused, after a failed write, or while Kafka does not answer.",
 			Value: recording,
 		}, {
 			Name: "lfbridge_checkpoints_too_large_total", Type: "counter",
