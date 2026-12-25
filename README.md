@@ -309,7 +309,7 @@ websocat 'ws://localhost:8080/ws/btcusdt@trade'
 | `liquiflow_ws_slow_disconnects_total` | gateway | counter | connections | Connections closed with code 1013. The label `reason` is `queue_full` (1,024 messages were waiting) or `queue_age` (a message waited for 5 seconds). |
 | `liquiflow_ws_send_delay_seconds` | gateway | histogram | seconds | Time from the publication of a message until the kernel has accepted it. All messages of one write count with the time of the oldest. |
 | `lfbridge_kafka_produce_pending_records` | `lfbridge` | gauge | records | Engine events handed to the Kafka producer that Kafka has neither acknowledged nor failed (checkpoint records excluded). It rises while Kafka is slow; the producer buffer limit caps it, after which the engine connection backs up. If Kafka is unreachable, the bridge gives these events up when the connection ends, or after 10 to 20 s without an answer, and the value falls to 0. Watch `lfbridge_recording` for an outage. |
-| `lfbridge_recording` | `lfbridge` | gauge | 0 or 1 | 1 once Kafka has acknowledged the first event of the engine connection. 0 means that no event reaches the log: there is no engine, the engine was refused, a write failed, or Kafka does not answer ([when it changes](#when-lfbridge_recording-changes)). |
+| `lfbridge_recording` | `lfbridge` | gauge | 0 or 1 | 1 once Kafka has acknowledged the first event of the engine connection. 0 means that the path from the engine to Kafka is not ready: there is no engine, the engine was refused, a write failed, or Kafka does not answer. Events that the bridge has already sent can still reach the log ([when it changes](#when-lfbridge_recording-changes)). |
 | `lfbridge_checkpoints_too_large_total` | `lfbridge` | counter | checkpoints | Checkpoints that Kafka did not store because they exceed `max.message.bytes` of the checkpoint topic. Raise that setting before Kafka deletes the events after the last stored checkpoint. |
 
 Lag is counted in records, not seconds: record timestamps are producer time, so an idle market would look like growing lag.
@@ -329,6 +329,8 @@ curl -s http://BRIDGE:9464/metrics | grep '^lfbridge_recording '
 | Kafka does not store an event, or the connection to Kafka is lost | 0. The bridge then connects to Kafka and to the engine again. |
 | The connections are back after one of these cases | 0 until Kafka has acknowledged the first event of the new engine connection, then 1 |
 | Kafka gives no complete answer when the bridge asks for the end of the log, which it does once per second | 0 until the next complete answer. Recording waits, and the engine connection stays, so no new first event is needed. After 10 such questions in a row, the bridge connects again as after a lost connection. |
+
+The value 0 does not mean that the log has stopped growing. Kafka can still store events that the bridge sent before the change to 0, and the disconnect marker that the bridge writes after the engine is gone. `lfbridge_kafka_produce_pending_records` shows how many events Kafka has not answered yet.
 
 ### Feed state logs
 
