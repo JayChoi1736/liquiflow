@@ -445,22 +445,9 @@ func (h *Hub) subscribeLocked(f LiveFilter) *Subscriber {
 func (h *Hub) SubscribeAfter(f Filter, epoch string, seq uint64) (*Subscriber, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	switch {
-	case h.hello == nil || epoch != h.epoch:
-		return nil, ErrEpochMismatch
-	case seq > h.seq:
-		return nil, ErrCursorAhead
-	case seq < h.seq && (len(h.journal) == 0 || seq < h.journal[0].Seq-1):
-		return nil, ErrCursorExpired
-	}
-	n := 0
-	for i := range h.journal {
-		if h.journal[i].Seq > seq && f.match(&h.journal[i]) {
-			n++
-		}
-	}
-	if n > h.queueLen {
-		return nil, ErrCursorExpired
+	n, err := h.replayCountLocked(f, epoch, seq)
+	if err != nil {
+		return nil, err
 	}
 	// Room for the replay on top of the live queue, as Subscribe does for
 	// the snapshot; otherwise a near-limit replay would be dropped as slow
@@ -474,6 +461,35 @@ func (h *Hub) SubscribeAfter(f Filter, epoch string, seq uint64) (*Subscriber, e
 	}
 	h.subs[s] = struct{}{}
 	return s, nil
+}
+
+// CheckAfter checks journal replay admission without registering a subscriber.
+func (h *Hub) CheckAfter(f Filter, epoch string, seq uint64) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, err := h.replayCountLocked(f, epoch, seq)
+	return err
+}
+
+func (h *Hub) replayCountLocked(f Filter, epoch string, seq uint64) (int, error) {
+	switch {
+	case h.hello == nil || epoch != h.epoch:
+		return 0, ErrEpochMismatch
+	case seq > h.seq:
+		return 0, ErrCursorAhead
+	case seq < h.seq && (len(h.journal) == 0 || seq < h.journal[0].Seq-1):
+		return 0, ErrCursorExpired
+	}
+	n := 0
+	for i := range h.journal {
+		if h.journal[i].Seq > seq && f.match(&h.journal[i]) {
+			n++
+		}
+	}
+	if n > h.queueLen {
+		return 0, ErrCursorExpired
+	}
+	return n, nil
 }
 
 // Unsubscribe removes s and closes its channel. Safe to call more than once.

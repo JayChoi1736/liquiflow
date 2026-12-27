@@ -45,7 +45,7 @@
 // Prices are integer ticks; this viewer assumes 1 tick = 0.01.
 const fmt = (px) => (px / 100).toFixed(2);
 const $ = (id) => document.getElementById(id);
-let es, rate = 0;
+let session, rate = 0;
 
 function row(cells, cls) {
   const tr = document.createElement('tr');
@@ -68,24 +68,204 @@ function addTrade(t) {
   while ($('trades').children.length > 40) $('trades').lastChild.remove();
 }
 
-function connect(sym) {
-  if (es) es.close();
+function reset(s) {
+  s.epoch = s.seq = null;
+  s.verified = false;
+  rate = 0;
   $('asks').replaceChildren(); $('bids').replaceChildren(); $('trades').replaceChildren();
-  es = new EventSource(`/v1/stream?symbols=${encodeURIComponent(sym)}&types=hello,depth,trade`);
-  es.onopen = () => { $('status').textContent = 'connected'; };
-  es.onerror = () => { $('status').textContent = 'reconnecting…'; };
-  es.addEventListener('depth', (e) => { rate++; renderDepth(JSON.parse(e.data)); });
-  es.addEventListener('trade', (e) => { rate++; addTrade(JSON.parse(e.data)); });
+  $('spread').textContent = '–';
 }
 
-setInterval(() => { if (es && es.readyState === 1) $('status').textContent = `connected · ${rate} ev/s`; rate = 0; }, 1000);
+function start(sym, attempt = 0) {
+  if (session) {
+    const old = session;
+    session = null;
+    clearTimeout(old.timer);
+    old.abort.abort();
+    old.socket?.close();
+  }
+  const s = session = {sym, socket: null, timer: null, attempt, abort: new AbortController()};
+  reset(s);
+  $('status').textContent = 'connecting…';
+  if (sym) fresh(s);
+  else bootstrap(s);
+}
 
-fetch('/v1/symbols').then((r) => r.json()).then(({ symbols }) => {
+function retry(s, next) {
+  if (s !== session) return;
+  $('status').textContent = 'reconnecting…';
+  const ceiling = Math.min(8000, 500 * 2 ** s.attempt);
+  s.attempt = Math.min(s.attempt + 1, 4);
+  s.timer = setTimeout(() => {
+    s.timer = null;
+    if (s === session) next(s);
+  }, Math.floor(ceiling * (0.5 + Math.random() * 0.5)));
+}
+
+const get = (s, url) => fetch(url, {cache: 'no-store', credentials: 'omit', signal: s.abort.signal});
+async function read(s, url) {
+  const response = await get(s, url);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+
+function setSymbols(symbols, sym) {
   const sel = $('sym');
-  sel.replaceChildren(...symbols.map((s) => new Option(s, s)));
-  sel.onchange = () => connect(sel.value);
-  if (symbols.length) connect(symbols[0]);
-});
+  sel.replaceChildren(...symbols.map((value) => new Option(value, value)));
+  sel.value = sym;
+}
+
+async function bootstrap(s) {
+  try {
+    const {symbols} = await read(s, '/v1/symbols');
+    if (s !== session) return;
+    if (!symbols?.length) return retry(s, bootstrap);
+    s.sym = symbols.includes(s.sym) ? s.sym : symbols[0];
+    setSymbols(symbols, s.sym);
+    fresh(s);
+  } catch {
+    retry(s, bootstrap);
+  }
+}
+
+async function currentEpoch(s) {
+  const {epoch} = await read(s, '/v1/cursor');
+  if (!epoch) throw new Error('missing epoch');
+  return epoch;
+}
+
+async function fresh(s) {
+  try {
+    const epoch = await currentEpoch(s);
+    if (s === session) openSocket(s, epoch);
+  } catch {
+    retry(s, bootstrap);
+  }
+}
+
+function streamQuery(s, resume) {
+  const filter = `symbols=${encodeURIComponent(s.sym)}&types=hello,depth,trade`;
+  return resume ? `${filter}&epoch=${encodeURIComponent(s.epoch)}&after=${s.seq}` : filter;
+}
+
+async function probe(s) {
+  try {
+    const {status} = await get(s, `/v1/cursor/check?${streamQuery(s, true)}`);
+    if (s !== session) return;
+    if (status === 200) return resume(s);
+    if (status === 409) {
+      reset(s);
+      return fresh(s);
+    }
+    if (status === 400) {
+      // A new engine can remove the selected symbol before the cursor is checked.
+      const {symbols} = await read(s, '/v1/symbols');
+      if (s !== session) return;
+      if (symbols?.length && !symbols.includes(s.sym)) {
+        setSymbols(symbols, symbols[0]);
+        return start(symbols[0], s.attempt);
+      }
+    }
+  } catch {
+    // A failed request says nothing about whether the cursor is retained.
+  }
+  retry(s, probe);
+}
+
+function resume(s) {
+  openSocket(s);
+}
+
+async function recover(s, next) {
+  if (!s.verified) {
+    try {
+      // Direct-engine frames have no epoch. Bracket the snapshot before
+      // trusting its applied sequence as a cursor; ignore the HTTP seq.
+      const epoch = await currentEpoch(s);
+      if (s !== session) return;
+      if (epoch !== s.epoch) {
+        reset(s);
+        return bootstrap(s);
+      }
+      s.verified = true;
+    } catch {
+      return retry(s, () => recover(s, next));
+    }
+  }
+  next(s);
+}
+
+function openSocket(s, beforeEpoch) {
+  const resuming = beforeEpoch === undefined;
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = s.socket = new WebSocket(`${scheme}//${location.host}/v1/ws?${streamQuery(s, resuming)}`);
+  const active = () => s === session && ws === s.socket;
+  let openedAt, helloSeq = null;
+  let snapshot = !resuming;
+  ws.onopen = () => {
+    if (!active()) return;
+    openedAt = Date.now();
+    $('status').textContent = 'connected';
+  };
+  ws.onmessage = ({data}) => {
+    if (!active()) return;
+    const ev = JSON.parse(data);
+    // Engine JSON starts with seq; Kafka prepends epoch. Keep uint64 exact.
+    const digits = /^\{\s*(?:"epoch"\s*:\s*"[^"]*"\s*,\s*)?"seq"\s*:\s*(\d+)\s*[,}]/.exec(data)?.[1];
+    const seq = digits ? BigInt(digits) : Number.isSafeInteger(ev.seq) ? BigInt(ev.seq) : null;
+    if (seq === null) return;
+    if (ev.type === 'hello' && !resuming && helloSeq === null) {
+      if (ev.symbols?.includes(s.sym)) {
+        helloSeq = seq;
+        s.epoch = ev.epoch || beforeEpoch;
+        s.verified = Boolean(ev.epoch);
+        return;
+      }
+    } else if (ev.type === 'hello' && ev.epoch === s.epoch) {
+      return;
+    }
+    if (ev.type === 'hello' || (ev.epoch && ev.epoch !== s.epoch)) {
+      s.socket = null;
+      ws.close();
+      reset(s);
+      retry(s, bootstrap);
+      return;
+    }
+    if ((!resuming && helloSeq === null) || ev.sym !== s.sym) return;
+    const cachedDepth = snapshot && ev.type === 'depth';
+    if (!cachedDepth && s.seq !== null && seq <= s.seq) return;
+    if (ev.type === 'depth') renderDepth(ev);
+    else if (ev.type === 'trade') addTrade(ev);
+    else return;
+    snapshot = false;
+    if (s.seq === null || seq > s.seq) s.seq = seq;
+    if (cachedDepth && helloSeq > s.seq) s.seq = helloSeq;
+    rate++;
+    if (Date.now() - openedAt >= 5000) s.attempt = 0;
+  };
+  // The browser fires close after a failed upgrade; error cannot reveal its HTTP status.
+  ws.onclose = ({code}) => {
+    if (!active()) return;
+    s.socket = null;
+    if (code === 4409) {
+      reset(s);
+      retry(s, fresh);
+    } else if (s.seq === null) {
+      retry(s, bootstrap);
+    } else {
+      const next = code === 1001 || code === 1013 ? resume : probe;
+      retry(s, () => recover(s, next));
+    }
+  };
+}
+
+setInterval(() => {
+  if (session?.socket?.readyState === 1) $('status').textContent = `connected · ${rate} ev/s`;
+  rate = 0;
+}, 1000);
+
+$('sym').onchange = () => start($('sym').value);
+start(null);
 </script>
 </body>
 </html>

@@ -37,7 +37,7 @@ var webFS embed.FS
 type Server struct {
 	Hub *hub.Hub
 	// OriginPatterns lists extra origins allowed to open WebSocket
-	// connections (same-origin is always allowed). "*" allows all.
+	// connections and check cursors (same host is always allowed). "*" allows all.
 	OriginPatterns []string
 	// Heartbeat is the interval for SSE keep-alives and /v1/ws pings.
 	Heartbeat time.Duration
@@ -87,6 +87,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/stream", s.v1.wrap(s.handleSSE))
 	mux.HandleFunc("GET /v1/replay", s.v1.wrap(s.handleReplay))
 	mux.HandleFunc("GET /v1/cursor", s.handleCursor)
+	mux.HandleFunc("GET /v1/cursor/check", s.cursorCheckCORS(s.v1.wrap(s.handleCursorCheck)))
 	mux.HandleFunc("GET /v1/ws", s.v1.wrap(s.handleWS))
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)

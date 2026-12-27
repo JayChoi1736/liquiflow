@@ -173,7 +173,25 @@ func TestWSGlobWithCursorAndNoInterval(t *testing.T) {
 	publishReplay(t, h, replayed)
 	srv := httptest.NewServer((&Server{Hub: h}).Handler())
 	t.Cleanup(srv.Close)
-	conn := dialHeartbeatPeer(t, ctx, srv.URL+"/v1/ws?epoch=e1&after=1&symbols=A*", nil)
+	const cursor = "?epoch=e1&after=1&symbols=A*"
+	for _, tc := range []struct {
+		query string
+		code  int
+	}{{cursor, http.StatusOK}, {cursor + "&interval=100ms", http.StatusBadRequest}} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/cursor/check"+tc.query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != tc.code {
+			t.Fatalf("cursor check %s: status %d, want %d", tc.query, res.StatusCode, tc.code)
+		}
+	}
+	conn := dialHeartbeatPeer(t, ctx, srv.URL+"/v1/ws"+cursor, nil)
 	readHeartbeatText(t, ctx, conn, replayed)
 	publishReplay(t, h, live)
 	readHeartbeatText(t, ctx, conn, live)

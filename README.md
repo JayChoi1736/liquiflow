@@ -129,7 +129,7 @@ Set `interval=100ms`, `interval=250ms`, or `interval=1s` on `/v1/ws` or `/v1/str
 
 The gateway sends surviving events in arrival order. All selected trades, orders, and other non-quote events still queue in order, but can wait up to the interval before entering the send queue. Size `-queue` for the resulting bursts. A full queue still ends that connection instead of holding up the feed. Replaced quotes cause expected `seq` gaps. Omit `interval` to receive every selected event as before.
 
-`interval` must appear once and cannot be combined with `epoch` or `after`. `/v1/replay` also rejects `interval`. These requests get HTTP 400. Live SSE still ignores `Last-Event-ID`. Reconnect with the same interval and no cursor for a fresh snapshot. To recover missed trades or orders from a usable cursor, replay without `interval`.
+`interval` must appear once and cannot be combined with `epoch` or `after`. `/v1/replay` and `/v1/cursor/check` also reject `interval`. These requests get HTTP 400. Live SSE still ignores `Last-Event-ID`. Reconnect with the same interval and no cursor for a fresh snapshot. To recover missed trades or orders from a usable cursor, replay without `interval`.
 
 ### IDs that survive a restart
 
@@ -153,6 +153,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/ws?symbols=BTC-*&types=trade,bbo&interval=250ms` | WebSocket, one event per text message |
 | `GET /v1/stream?symbols=…&types=…&interval=…` | Server-Sent Events (`event:` = type, `id:` = seq) |
 | `GET /v1/cursor` | current gateway `{epoch,seq}`; 503 if engine not ready |
+| `GET /v1/cursor/check?epoch=E&after=N` | [browser replay admission check](docs/ws-recovery.md); does not open a stream |
 | `GET /v1/replay?epoch=E&after=N` | bounded SSE replay after N, then live (also accepts `Last-Event-ID`) |
 | `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
