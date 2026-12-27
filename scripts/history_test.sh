@@ -3,6 +3,7 @@
 # ClickHouse, on a private Docker network without published ports:
 #
 #   scripts/history_test.sh
+#   scripts/history_test.sh bbo  # only the BBO integration test
 #
 # ClickHouse starts with the schema from before the trade IDs and is upgraded as
 # deploy/clickhouse/upgrade-trade-ids.sql says. A second one starts with the
@@ -10,6 +11,13 @@
 # what it has started.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+test_run=Integration
+if [[ $# -eq 1 && $1 == bbo ]]; then
+	test_run='^TestIntegrationBBO$'
+elif [[ $# -ne 0 ]]; then
+	echo "usage: $0 [bbo]" >&2
+	exit 2
+fi
 old_schema=e596910:deploy/clickhouse/01-schema.sql # the last one without IDs
 id=liquiflow-history-$$
 dir=$(mktemp -d)
@@ -58,18 +66,20 @@ for name in upgraded new; do
 	wait_for ClickHouse docker exec "$id-$name" wget -qO- "http://$id-$name:8123/ping"
 done
 query upgraded <<<"INSERT INTO md.trades VALUES ('e', 1, '2026-01-01 00:00:00', 'OLD-USD', 10, 1, 'buy', 1, 2)"
+query upgraded <<<"INSERT INTO md.bbo VALUES ('legacy', 1, '2026-01-01 00:00:00', 'OLD-USD', 10, 1, 1, NULL, NULL, NULL, 0)"
 for _ in 1 2; do # the second time changes nothing
 	cat deploy/clickhouse/upgrade-trade-ids.sql deploy/clickhouse/01-schema.sql | query upgraded
 done
 tables() {
 	query "$1" <<'EOF'
-SELECT name, create_table_query FROM system.tables WHERE database = 'md' AND name IN ('trades_mv', 'klines_1m', 'klines_1m_mv') ORDER BY name;
+SELECT name, create_table_query FROM system.tables WHERE database = 'md' AND name IN ('trades_mv', 'klines_1m', 'klines_1m_mv', 'recorded_epochs', 'recorded_epochs_mv') ORDER BY name;
 SELECT name, type FROM system.columns WHERE database = 'md' AND table = 'trades' ORDER BY position;
 SELECT name, type, expr FROM system.data_skipping_indices WHERE database = 'md' ORDER BY name;
 EOF
 }
 diff <(tables upgraded) <(tables new)
 [ "$(query upgraded <<<"SELECT count(), max(tid), max(source) FROM md.trades FINAL WHERE sym = 'OLD-USD'")" = "$(printf '1\t0\t')" ]
+[ "$(query upgraded <<<"SELECT seq, bid_px, ask_px FROM md.bbo FINAL WHERE sym = 'OLD-USD'")" = "$(printf '1\t10\t\\N')" ]
 echo "the upgraded volume has the tables of a new one"
 
 # The second ClickHouse only had to show its tables.
@@ -77,4 +87,4 @@ docker rm -fv "$id-new" >/dev/null
 docker run --name "$id-test" --network "$id" -v "$dir/history.test:/history.test:ro" \
 	-e LIQUIFLOW_TEST_KAFKA=kafka:9092 -e LIQUIFLOW_TEST_CLICKHOUSE="http://$id-upgraded:8123" \
 	-e LIQUIFLOW_TEST_CLICKHOUSE_USER=liquiflow -e LIQUIFLOW_TEST_CLICKHOUSE_PASSWORD=liquiflow-dev \
-	--entrypoint /history.test clickhouse/clickhouse-server:25.8 -test.run Integration -test.v -test.timeout 10m
+	--entrypoint /history.test clickhouse/clickhouse-server:25.8 -test.run "$test_run" -test.v -test.timeout 10m
