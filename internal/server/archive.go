@@ -102,15 +102,16 @@ func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after s
 		} else {
 			sub, err = s.Hub.SubscribeAfter(f, epoch, seq)
 		}
-		// Only live replay can probe the archive while behind. The shared
-		// log can know about a delayed cursor that isn't due here yet.
-		behind := s.delay == 0 && s.Archive != nil && s.behind(err, epoch)
+		behind := (s.delay != 0 || s.Archive != nil) && s.behind(err, epoch)
 		switch {
 		case err == nil:
 			if checkOnly {
 				return nil, 0
 			}
 			return &replay{sub: sub}, 0
+		case behind && s.delay != 0:
+			// The shared log may contain delayed events not yet published here.
+			return nil, http.StatusServiceUnavailable
 		case behind && time.Now().Before(deadline):
 			// Another gateway is further along the same log; let this one catch up.
 			select {
@@ -179,7 +180,8 @@ func (s *Server) behind(err error, epoch string) bool {
 		return false
 	}
 	current, _ := s.Hub.Cursor()
-	return current == "" || current < epoch
+	// A matching delayed epoch may have appeared since the failed check.
+	return current == "" || current < epoch || (s.delay != 0 && current == epoch)
 }
 
 func (s *Server) archiveSlots() chan struct{} {

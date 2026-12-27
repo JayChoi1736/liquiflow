@@ -271,7 +271,11 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) replayError(w http.ResponseWriter, code int) {
 	if code == http.StatusServiceUnavailable {
-		writeJSON(w, code, map[string]string{"error": "event log replay unavailable; retry shortly"})
+		msg := "event log replay unavailable; retry shortly"
+		if s.delay != 0 {
+			msg = "delayed replay unavailable; retry with the same cursor"
+		}
+		writeJSON(w, code, map[string]string{"error": msg})
 	} else if code == http.StatusConflict {
 		recovery := "reconnect to /v1/stream without cursor for a fresh snapshot; historical trades cannot be restored"
 		if s.delay != 0 {
