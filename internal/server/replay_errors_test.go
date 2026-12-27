@@ -162,6 +162,7 @@ func waitForReplayHandover(t *testing.T, ctx context.Context, s *Server) {
 type pausedWriterListener struct {
 	net.Listener
 	pause, writing, resume chan struct{}
+	peer                   string // empty pauses every peer; set before closing pause
 }
 
 func (l *pausedWriterListener) Accept() (net.Conn, error) {
@@ -181,6 +182,9 @@ func (c *pausedWriterConn) Write(p []byte) (int, error) {
 	l := c.listener
 	select {
 	case <-l.pause:
+		if l.peer != "" && c.RemoteAddr().String() != l.peer {
+			break
+		}
 		select {
 		case l.writing <- struct{}{}:
 		default:
@@ -201,7 +205,7 @@ func TestWSReplaySlowConsumerResumesAtLastEvent(t *testing.T) {
 		handler.ServeHTTP(w, r)
 		ended <- r.URL.RawQuery
 	}))
-	l := &pausedWriterListener{srv.Listener, make(chan struct{}), make(chan struct{}, 1), make(chan struct{})}
+	l := &pausedWriterListener{Listener: srv.Listener, pause: make(chan struct{}), writing: make(chan struct{}, 1), resume: make(chan struct{})}
 	srv.Listener = l
 	srv.Start()
 	t.Cleanup(srv.Close)

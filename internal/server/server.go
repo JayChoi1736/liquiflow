@@ -469,7 +469,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.C
 	defer stopTransport()
 	stopAbort := context.AfterFunc(s.v1.abort, stopTransport)
 	defer stopAbort()
-	peer := conn.CloseRead(transport)
+	peer, stopPeer := context.WithCancel(transport)
+	go func() {
+		defer stopPeer()
+		// CloseRead closes on data from its own goroutine, then waits for itself.
+		if _, _, err := conn.Reader(peer); err == nil {
+			_ = conn.Close(websocket.StatusPolicyViolation, "unexpected data message")
+		}
+	}()
 	ctx, cancel := context.WithCancel(peer)
 	defer cancel()
 	stopWork := context.AfterFunc(work, cancel)
