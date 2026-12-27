@@ -222,6 +222,10 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (81
 
 **`/v1/ws` keep-alive.** The gateway sends WebSocket pings every 15 s after upgrade, including during archive replay. It continues sending events in order while it waits for a pong. If a client does not answer within 10 s, the gateway drops only that connection without a close frame. To resume, reconnect with your last fully processed cursor while it is still valid.
 
+**Planned gateway shutdown.** On SIGTERM or SIGINT, the gateway first refuses new `/v1/ws`, `/v1/stream`, and `/v1/replay` requests with HTTP 503 while the listener is open. After the unchanged spot drain, it sends WebSocket close `1001` with reason `shutdown` to live and replay clients and ends SSE responses without an error event. With `-kafka`, reconnect to any gateway using your last fully processed cursor. Without `-kafka`, take a fresh snapshot if the cursor is no longer available.
+
+Allow 5 seconds for the final shutdown phase, after the spot drain if enabled. The gateway interrupts stalled stream I/O after 4 seconds rather than waiting indefinitely for an unread frame or a close acknowledgment. With the default spot settings, allow 40 seconds in total. A second signal ends the process at once.
+
 ## Spot market data API
 
 A gateway with `-source` answers the market data part of the [Binance Spot API](https://github.com/binance/binance-spot-api-docs), with the same paths, parameters, field names and error codes. A program for Binance, also one with an official connector, reads liquiflow's simulated market data after a change of the address. The data never comes from Binance. There are no orders and no accounts, and no API key is needed.

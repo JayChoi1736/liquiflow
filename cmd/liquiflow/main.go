@@ -205,26 +205,6 @@ func main() {
 		feedDone <- p.Run(ctx, publish)
 	}()
 
-	go func() {
-		<-stopping.Done()
-		stop() // another signal ends the program at once
-		if srv.Streams != nil {
-			delay := drainDelay
-			if limits.drain == 0 {
-				delay = 0
-			}
-			slog.Info("shutting down; another signal ends the gateway at once", "wait", delay, "drain", limits.drain)
-			srv.Streams.Drain(ctx, delay, limits.drain)
-		}
-		end()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if sbeSrv != nil {
-			_ = sbeSrv.Shutdown(shutdownCtx)
-		}
-		_ = httpSrv.Shutdown(shutdownCtx)
-	}()
-
 	listen := func(s *http.Server) {
 		slog.Info("listening", "addr", s.Addr)
 		if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -235,8 +215,48 @@ func main() {
 	if sbeSrv != nil {
 		go listen(sbeSrv)
 	}
-	listen(httpSrv)
-	if err := <-feedDone; err != nil && !errors.Is(err, context.Canceled) {
-		slog.Error("feed", "err", err)
+	go listen(httpSrv)
+
+	<-stopping.Done()
+	stop() // another signal ends the program at once
+	srv.StopAcceptingStreams()
+	if srv.Streams != nil {
+		delay := drainDelay
+		if limits.drain == 0 {
+			delay = 0
+		}
+		slog.Info("shutting down; another signal ends the gateway at once", "wait", delay, "drain", limits.drain)
+		srv.Streams.Drain(ctx, delay, limits.drain)
+	}
+	const (
+		shutdownTimeout = 5 * time.Second
+		streamGrace     = 4 * time.Second
+	)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	streamCutoff, cancelCutoff := context.WithTimeout(shutdownCtx, streamGrace)
+	defer cancelCutoff()
+	streamsDone := srv.CloseStreams(streamCutoff)
+	end()
+	if sbeSrv != nil {
+		_ = sbeSrv.Shutdown(shutdownCtx)
+	}
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		_ = httpSrv.Close()
+	}
+	select {
+	case <-streamsDone:
+	case <-shutdownCtx.Done():
+	}
+	feedDeadline := shutdownCtx.Done()
+	if *stdin {
+		feedDeadline = ctx.Done() // an open stdin may be blocked in Read
+	}
+	select {
+	case err := <-feedDone:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("feed", "err", err)
+		}
+	case <-feedDeadline:
 	}
 }
