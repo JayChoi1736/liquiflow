@@ -45,6 +45,8 @@ const maxArchiveReplays = 32
 // another gateway (reading the same log) has already passed.
 const cursorWait = 2 * time.Second
 
+const cursorCheckLookupTimeout = 2 * time.Second
+
 // replay is where a replay stream starts: a live subscription, or an
 // archive reader that catchUp turns into one.
 type replay struct {
@@ -71,60 +73,81 @@ func (rp *replay) close(h *hub.Hub) {
 // status on failure.
 func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 	q := r.URL.Query()
-	epoch := q.Get("epoch")
 	str := r.Header.Get("Last-Event-ID")
 	if str == "" {
 		str = q.Get("after")
 	}
-	seq, err := strconv.ParseUint(str, 10, 64)
+	return s.resolveReplay(r.Context(), f, q.Get("epoch"), str, false)
+}
+
+func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after string, checkOnly bool) (*replay, int) {
+	seq, err := strconv.ParseUint(after, 10, 64)
 	if epoch == "" || err != nil {
 		return nil, http.StatusBadRequest
 	}
 	deadline := time.Now().Add(cursorWait)
 	for {
-		sub, err := s.Hub.SubscribeAfter(f, epoch, seq)
+		var sub *hub.Subscriber
+		if checkOnly {
+			if ctx.Err() != nil {
+				return nil, http.StatusServiceUnavailable
+			}
+			err = s.Hub.CheckAfter(f, epoch, seq)
+		} else {
+			sub, err = s.Hub.SubscribeAfter(f, epoch, seq)
+		}
 		behind := s.Archive != nil && s.behind(err, epoch)
 		switch {
 		case err == nil:
+			if checkOnly {
+				return nil, 0
+			}
 			return &replay{sub: sub}, 0
 		case behind && time.Now().Before(deadline):
 			// Another gateway is further along the same log; let this one catch up.
 			select {
-			case <-r.Context().Done():
+			case <-ctx.Done():
+				if checkOnly {
+					return nil, http.StatusServiceUnavailable
+				}
 				return nil, http.StatusConflict
 			case <-time.After(20 * time.Millisecond):
 			}
 			continue
-		case behind:
-			// Still behind: 503 (retry) if the log holds the cursor, else
-			// 409. The lookup counts against the archive replay limit.
+		case behind || (s.Archive != nil && errors.Is(err, hub.ErrCursorExpired)):
 			if !s.acquireSlot() {
 				return nil, http.StatusServiceUnavailable
 			}
-			rd, err := s.Archive.Open(r.Context(), epoch, seq)
-			<-s.archiveSlots()
-			if err != nil {
-				if errors.Is(err, kafkalog.ErrNotRetained) {
-					return nil, http.StatusConflict
-				}
-				return nil, http.StatusServiceUnavailable
+			lookup := ctx
+			cancel := func() {}
+			if checkOnly {
+				lookup, cancel = context.WithTimeout(ctx, cursorCheckLookupTimeout)
 			}
-			rd.Close()
-			return nil, http.StatusServiceUnavailable
-		case s.Archive != nil && errors.Is(err, hub.ErrCursorExpired):
-			if !s.acquireSlot() {
-				return nil, http.StatusServiceUnavailable
-			}
-			rd, err := s.Archive.Open(r.Context(), epoch, seq)
+			rd, err := s.Archive.Open(lookup, epoch, seq)
+			lookupErr := lookup.Err()
+			cancel()
 			if err != nil {
 				<-s.archiveSlots()
+				if checkOnly && lookupErr != nil {
+					return nil, http.StatusServiceUnavailable
+				}
 				if errors.Is(err, kafkalog.ErrNotRetained) {
 					return nil, http.StatusConflict
 				}
-				slog.Warn("event log replay unavailable", "err", err)
+				if !behind {
+					slog.Warn("event log replay unavailable", "err", err)
+				}
 				return nil, http.StatusServiceUnavailable
 			}
-			return &replay{reader: slotReader{rd, s.archiveSlots()}, epoch: epoch, after: seq}, 0
+			reader := slotReader{rd, s.archiveSlots()}
+			if behind || checkOnly {
+				reader.Close()
+				if behind || lookupErr != nil || ctx.Err() != nil {
+					return nil, http.StatusServiceUnavailable
+				}
+				return nil, 0
+			}
+			return &replay{reader: reader, epoch: epoch, after: seq}, 0
 		}
 		return nil, http.StatusConflict
 	}
