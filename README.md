@@ -131,6 +131,22 @@ Trades, orders, and other non-quote events go straight into a separate FIFO. The
 
 `interval` must appear once and cannot be combined with `epoch` or `after`. `/v1/replay` and `/v1/cursor/check` also reject `interval`. These requests get HTTP 400. Live SSE still ignores `Last-Event-ID`. To recover missed trades or orders, replay without `interval` from the highest `seq` received in the current epoch, not the last `seq`. To recover quotes, reconnect without a cursor for a fresh snapshot.
 
+### Delayed /v1 feed
+
+Start the gateway with `-kafka kafka:9092 -delay 15m` to offer a second feed. `-delay` is off by default. If present, it must be positive and requires `-kafka`.
+
+Add `delay=15m` to `/v1/ws`, `/v1/stream`, `/v1/snapshot/{symbol}`, or `/v1/cursor`. Omit it to use the existing live feed. An empty, repeated, invalid, or unoffered duration returns HTTP 400. `/v1/replay` and `/v1/cursor/check` do not accept `delay`. History endpoints, `/v1/symbols`, and the spot API (`/api/v3`, `/ws`, `/stream`, `/ws-api/v3`, including the SBE address) are not delayed. The option is not an access-control boundary.
+
+The gateway shares one delayed feed and preserves Kafka order. It does not release an event before its `ts` plus the configured delay. A bridge disconnect marker uses the end of its Kafka timestamp millisecond. Keep the engine, bridge, and gateways on synchronized clocks. Kafka stalls or a missing prefix can make events arrive later, never earlier under that clock assumption.
+
+While a complete delayed snapshot is unavailable, the delayed snapshot and cursor return HTTP 503. New subscriptions without a cursor wait for a complete snapshot.
+
+Resume on a gateway with the same delay using `/v1/ws?delay=15m&epoch=E&after=N` or `/v1/stream?delay=15m&epoch=E&after=N`. With a delayed SSE `epoch`, `Last-Event-ID` can supply `after`; without an epoch, SSE starts with a snapshot. If WS or SSE returns HTTP 503 before streaming starts, wait briefly and retry with the same cursor and delay. The gateway may still be catching up. HTTP 409 means the cursor cannot be used, such as when the epoch has ended, the log no longer retains the cursor, or the cursor belongs to another feed. Drop it and take a fresh snapshot of the selected feed. Use the same `delay` when reconnecting after `1001 shutdown` or `1013 replay interrupted`. After `4409 snapshot required`, keep `delay` but omit the cursor.
+
+**Memory and retention.** Kafka holds the backlog for the delay window. The gateway adds one Kafka reader with limited fetch buffering, one depth/BBO cache, one journal bounded independently by `-journal-events` and `-journal-mb`, and the usual subscriber queues. It does not keep a delay-sized queue per subscriber. The Kafka reader targets 1 MiB per fetch; Kafka may return a larger first batch. Startup can scan the retained log to reach the delay cutoff. Keep `md.events` under `delete` retention long enough to cover the delay, the desired replay and recovery window, and a complete `hello` and its snapshot before that window. Set both time and size limits accordingly. If retention removes that starting point, the gateway can wait for a complete, compatible checkpoint whose event offset is still retained and whose state is old enough, or for the next complete delayed `hello`. Do not use the newest compacted checkpoint as live data for this tier.
+
+**Monitoring.** `/healthz.delayed` adds `delay`, `ready`, and `lag_ms` when known. The existing status and other fields still describe the live feed. `liquiflow_delayed_ready` and `liquiflow_delayed_lag_ms` report the same state in `/metrics`. Lag is the time past the configured delay since the last released state, not the count of unpublished Kafka records. Both metrics are absent when `-delay` is off.
+
 ### IDs that survive a restart
 
 `u`, `tid` and `aid` start at the clock in microseconds. With `--id-file` the engine also keeps the highest ID that it may use in a file, so the IDs never go back, even if the clock does.

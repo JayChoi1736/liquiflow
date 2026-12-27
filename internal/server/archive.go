@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/JayChoi1736/liquiflow/internal/delaywire"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
 	"github.com/JayChoi1736/liquiflow/internal/kafkalog"
@@ -50,10 +51,11 @@ const cursorCheckLookupTimeout = 2 * time.Second
 // replay is where a replay stream starts: a live subscription, or an
 // archive reader that catchUp turns into one.
 type replay struct {
-	sub    *hub.Subscriber
-	reader ArchiveReader
-	epoch  string
-	after  uint64
+	sub          *hub.Subscriber
+	reader       ArchiveReader
+	epoch        string
+	archiveEpoch string
+	after        uint64
 }
 
 func (rp *replay) close(h *hub.Hub) {
@@ -81,6 +83,10 @@ func (s *Server) replayFrom(r *http.Request, f hub.Filter) (*replay, int) {
 }
 
 func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after string, checkOnly bool) (*replay, int) {
+	original, sameTier := archiveEpoch(s.delay, epoch)
+	if epoch != "" && !sameTier {
+		return nil, http.StatusConflict
+	}
 	seq, err := strconv.ParseUint(after, 10, 64)
 	if epoch == "" || err != nil {
 		return nil, http.StatusBadRequest
@@ -96,13 +102,16 @@ func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after s
 		} else {
 			sub, err = s.Hub.SubscribeAfter(f, epoch, seq)
 		}
-		behind := s.Archive != nil && s.behind(err, epoch)
+		behind := (s.delay != 0 || s.Archive != nil) && s.behind(err, epoch)
 		switch {
 		case err == nil:
 			if checkOnly {
 				return nil, 0
 			}
 			return &replay{sub: sub}, 0
+		case behind && s.delay != 0:
+			// The shared log may contain delayed events not yet published here.
+			return nil, http.StatusServiceUnavailable
 		case behind && time.Now().Before(deadline):
 			// Another gateway is further along the same log; let this one catch up.
 			select {
@@ -115,6 +124,12 @@ func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after s
 			}
 			continue
 		case behind || (s.Archive != nil && errors.Is(err, hub.ErrCursorExpired)):
+			if s.delay != 0 {
+				current, frontier := s.Hub.Cursor()
+				if current != epoch || seq > frontier {
+					return nil, http.StatusConflict
+				}
+			}
 			if !s.acquireSlot() {
 				return nil, http.StatusServiceUnavailable
 			}
@@ -123,7 +138,7 @@ func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after s
 			if checkOnly {
 				lookup, cancel = context.WithTimeout(ctx, cursorCheckLookupTimeout)
 			}
-			rd, err := s.Archive.Open(lookup, epoch, seq)
+			rd, err := s.Archive.Open(lookup, original, seq)
 			lookupErr := lookup.Err()
 			cancel()
 			if err != nil {
@@ -134,7 +149,7 @@ func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after s
 				if errors.Is(err, kafkalog.ErrNotRetained) {
 					return nil, http.StatusConflict
 				}
-				if !behind {
+				if !behind && s.delay == 0 {
 					slog.Warn("event log replay unavailable", "err", err)
 				}
 				return nil, http.StatusServiceUnavailable
@@ -147,7 +162,7 @@ func (s *Server) resolveReplay(ctx context.Context, f hub.Filter, epoch, after s
 				}
 				return nil, 0
 			}
-			return &replay{reader: reader, epoch: epoch, after: seq}, 0
+			return &replay{reader: reader, epoch: epoch, archiveEpoch: original, after: seq}, 0
 		}
 		return nil, http.StatusConflict
 	}
@@ -165,22 +180,27 @@ func (s *Server) behind(err error, epoch string) bool {
 		return false
 	}
 	current, _ := s.Hub.Cursor()
-	return current == "" || current < epoch
+	// A matching delayed epoch may have appeared since the failed check.
+	return current == "" || current < epoch || (s.delay != 0 && current == epoch)
 }
 
 func (s *Server) archiveSlots() chan struct{} {
+	if s.parent != nil {
+		return s.parent.archiveSlots()
+	}
 	s.archiveOnce.Do(func() { s.archiveSem = make(chan struct{}, maxArchiveReplays) })
 	return s.archiveSem
 }
 
-// acquireSlot takes an archive replay slot, or counts a rejection if all
-// are in use.
+// acquireSlot takes a shared archive slot. Only live rejections are counted.
 func (s *Server) acquireSlot() bool {
 	select {
 	case s.archiveSlots() <- struct{}{}:
 		return true
 	default:
-		s.archiveRejected.Add(1)
+		if s.parent == nil {
+			s.archiveRejected.Add(1)
+		}
 		return false
 	}
 }
@@ -196,11 +216,22 @@ func (s *Server) metrics() []metrics.Metric {
 		{Name: "liquiflow_interval_replaced_messages_total", Type: "counter", Help: "Quote events overwritten in an interval window, counted once per interval cohort.", Value: int64(s.Hub.IntervalReplaced())},
 		{Name: "liquiflow_archive_replay_slots_in_use", Type: "gauge", Help: "Archive (event log) replay slots in use: open archive replays plus in-progress cursor lookups.", Value: inUse},
 		{Name: "liquiflow_archive_replay_slots_available", Type: "gauge", Help: "Free archive replay slots; in_use + available is the fixed limit.", Value: maxArchiveReplays - inUse},
-		{Name: "liquiflow_archive_replay_slot_rejections_total", Type: "counter", Help: "Replay requests answered 503 because every archive replay slot was in use.", Value: int64(s.archiveRejected.Load())},
+		{Name: "liquiflow_archive_replay_slot_rejections_total", Type: "counter", Help: "Live replay requests answered 503 because every archive replay slot was in use.", Value: int64(s.archiveRejected.Load())},
 	}
 	if s.KafkaLag != nil {
 		if lag, ok := s.KafkaLag(); ok {
 			ms = append(ms, metrics.Metric{Name: "liquiflow_kafka_consumer_lag_records", Type: "gauge", Help: "Event log records not yet read by this gateway: partition high watermark minus the next offset to read, as of the latest fetch.", Value: lag})
+		}
+	}
+	if d := s.Delayed; d != nil {
+		st := d.health()
+		var ready int64
+		if st.Ready {
+			ready = 1
+		}
+		ms = append(ms, metrics.Metric{Name: "liquiflow_delayed_ready", Type: "gauge", Help: "Whether the delayed feed has a snapshot.", Value: ready})
+		if st.LagMS != nil {
+			ms = append(ms, metrics.Metric{Name: "liquiflow_delayed_lag_ms", Type: "gauge", Help: "Age of the latest released delayed state beyond the configured delay, in milliseconds.", Value: *st.LagMS})
 		}
 	}
 	if s.Fanout != nil {
@@ -224,9 +255,10 @@ func (r slotReader) Close() {
 }
 
 var (
-	errEpochEnded     = errors.New("epoch ended")
-	errLogGap         = errors.New("event log replay skipped events")
-	errReplayDelivery = errors.New("replay delivery failed")
+	errEpochEnded      = errors.New("epoch ended")
+	errLogGap          = errors.New("event log replay skipped events")
+	errReplayDelivery  = errors.New("replay delivery failed")
+	errDelayedBoundary = errors.New("archive event not in delayed feed")
 )
 
 type replaySignal struct {
@@ -259,6 +291,9 @@ func (s *Server) catchUp(ctx context.Context, rp *replay, f hub.Filter, send fun
 			rp.reader = nil
 			return nil
 		case errors.Is(err, hub.ErrCursorAhead):
+			if s.delay != 0 {
+				return errEpochEnded
+			}
 			// The archive reader is ahead of this gateway's own consumer.
 			select {
 			case <-ctx.Done():
@@ -271,6 +306,16 @@ func (s *Server) catchUp(ctx context.Context, rp *replay, f hub.Filter, send fun
 		}
 		bctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond) // short: an idle reader means the hub may cover us now
 		for i := 0; i < 1024; i++ {
+			if s.delay != 0 {
+				current, frontier := s.Hub.Cursor()
+				if current != rp.epoch {
+					cancel()
+					return errEpochEnded
+				}
+				if last >= frontier {
+					break // The next seq is not published. Switch to the hub.
+				}
+			}
 			ev, err := rp.reader.Next(bctx)
 			if err != nil {
 				idle := errors.Is(err, context.DeadlineExceeded) && bctx.Err() == context.DeadlineExceeded
@@ -284,9 +329,26 @@ func (s *Server) catchUp(ctx context.Context, rp *replay, f hub.Filter, send fun
 				if epoch, _ := s.Hub.Cursor(); epoch != rp.epoch {
 					return errEpochEnded
 				}
+				if s.delay != 0 {
+					// Without an event to check, do not infer a gap from the log.
+					return errDelayedBoundary
+				}
 				return err
 			}
-			if ev.Epoch != rp.epoch || ev.Type == feed.TypeDisconnect || ev.Type == feed.TypeHello {
+			if s.delay != 0 {
+				current, frontier := s.Hub.Cursor()
+				if current != rp.epoch {
+					cancel()
+					return errEpochEnded
+				}
+				// Do not let an unpublished epoch, seq, or event time shape
+				// the epoch/gap signal or reach the client as data.
+				if ev.Epoch != rp.archiveEpoch || ev.Seq > frontier || ev.Time <= 0 || time.Unix(0, ev.Time).Add(s.delay).After(time.Now()) {
+					cancel()
+					return errDelayedBoundary
+				}
+			}
+			if ev.Epoch != rp.archiveEpoch || ev.Type == feed.TypeDisconnect || ev.Type == feed.TypeHello {
 				cancel()
 				return errEpochEnded
 			}
@@ -296,11 +358,16 @@ func (s *Server) catchUp(ctx context.Context, rp *replay, f hub.Filter, send fun
 			// Check continuity on the unfiltered log, before the filter.
 			if ev.Seq != last+1 {
 				cancel()
-				slog.Warn("event log replay gap", "epoch", rp.epoch, "expected_seq", last+1, "seq", ev.Seq)
+				if s.delay == 0 {
+					slog.Warn("event log replay gap", "epoch", rp.epoch, "expected_seq", last+1, "seq", ev.Seq)
+				}
 				return errLogGap
 			}
 			last = ev.Seq
 			if f.Match(&ev) {
+				if s.delay != 0 {
+					ev = delaywire.Event(s.delay, ev)
+				}
 				if err := send(ev.Raw); err != nil {
 					cancel()
 					return fmt.Errorf("%w: %w", errReplayDelivery, err)

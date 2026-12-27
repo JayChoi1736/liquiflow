@@ -36,6 +36,8 @@ var webFS embed.FS
 // Server serves the stream endpoints.
 type Server struct {
 	Hub *hub.Hub
+	// Delayed is the optional feed selected by the v1 delay parameter.
+	Delayed *DelayedFeed
 	// OriginPatterns lists extra origins allowed to open WebSocket
 	// connections and check cursors (same host is always allowed). "*" allows all.
 	OriginPatterns []string
@@ -73,21 +75,24 @@ type Server struct {
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
 	archiveRejected atomic.Uint64
+	parent          *Server // set only on the delayed handler view
+	delay           time.Duration
 }
 
 // Handler returns the HTTP routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	delayed := s.delayedView()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.Handle("GET /metrics", metrics.Handler(s.metrics))
 	mux.HandleFunc("GET /v1/symbols", s.handleSymbols)
-	mux.HandleFunc("GET /v1/snapshot/{symbol}", s.handleSnapshot)
-	mux.HandleFunc("GET /v1/stream", s.v1.wrap(s.handleSSE))
+	mux.HandleFunc("GET /v1/snapshot/{symbol}", delayed.selectFeed(s.handleSnapshot, delayed.handleSnapshot))
+	mux.HandleFunc("GET /v1/stream", delayed.selectFeed(s.v1.wrap(s.handleSSE), s.v1.wrap(delayed.handleSSE)))
 	mux.HandleFunc("GET /v1/replay", s.v1.wrap(s.handleReplay))
-	mux.HandleFunc("GET /v1/cursor", s.handleCursor)
+	mux.HandleFunc("GET /v1/cursor", delayed.selectFeed(s.handleCursor, delayed.handleCursor))
 	mux.HandleFunc("GET /v1/cursor/check", s.cursorCheckCORS(s.v1.wrap(s.handleCursorCheck)))
-	mux.HandleFunc("GET /v1/ws", s.v1.wrap(s.handleWS))
+	mux.HandleFunc("GET /v1/ws", delayed.selectFeed(s.v1.wrap(s.handleWS), s.v1.wrap(delayed.handleWS)))
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)
 	mux.HandleFunc("GET /v1/stats/{symbol}", s.handleStats)
@@ -206,7 +211,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	if !st.EngineReady {
 		code = http.StatusServiceUnavailable
 	}
-	writeJSON(w, code, st)
+	if s.Delayed == nil {
+		writeJSON(w, code, st)
+		return
+	}
+	writeJSON(w, code, struct {
+		hub.Stats
+		Delayed delayedHealth `json:"delayed"`
+	}{st, s.Delayed.health()})
 }
 
 // handleReady tells a load balancer whether this gateway may serve the spot
@@ -257,11 +269,19 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func replayError(w http.ResponseWriter, code int) {
+func (s *Server) replayError(w http.ResponseWriter, code int) {
 	if code == http.StatusServiceUnavailable {
-		writeJSON(w, code, map[string]string{"error": "event log replay unavailable; retry shortly"})
+		msg := "event log replay unavailable; retry shortly"
+		if s.delay != 0 {
+			msg = "delayed replay unavailable; retry with the same cursor"
+		}
+		writeJSON(w, code, map[string]string{"error": msg})
 	} else if code == http.StatusConflict {
-		writeJSON(w, code, map[string]string{"error": "replay unavailable", "recovery": "reconnect to /v1/stream without cursor for a fresh snapshot; historical trades cannot be restored"})
+		recovery := "reconnect to /v1/stream without cursor for a fresh snapshot; historical trades cannot be restored"
+		if s.delay != 0 {
+			recovery = "reconnect with the same delay and without a cursor for a fresh snapshot; historical trades cannot be restored"
+		}
+		writeJSON(w, code, map[string]string{"error": "replay unavailable", "recovery": recovery})
 	} else {
 		writeJSON(w, code, map[string]string{"error": "epoch and nonnegative after seq required"})
 	}
@@ -270,7 +290,11 @@ func replayError(w http.ResponseWriter, code int) {
 func (s *Server) handleCursor(w http.ResponseWriter, _ *http.Request) {
 	epoch, seq := s.Hub.Cursor()
 	if epoch == "" {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "engine not ready; retry when /healthz reports engine_ready"})
+		msg := "engine not ready; retry when /healthz reports engine_ready"
+		if s.delay != 0 {
+			msg = "delayed feed not ready; retry when /healthz reports delayed.ready"
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": msg})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"epoch": epoch, "seq": seq})
@@ -278,6 +302,14 @@ func (s *Server) handleCursor(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request, ctx context.Context) {
 	r = r.WithContext(ctx)
+	if queryFieldCount(r.URL.RawQuery, "delay") != 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "delay is not supported for replay"})
+		return
+	}
+	if !cursorTierMatches(r.URL.RawQuery, 0) {
+		s.replayError(w, http.StatusConflict)
+		return
+	}
 	if queryFieldCount(r.URL.RawQuery, "interval") != 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "interval is not supported for replay"})
 		return
@@ -289,7 +321,7 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request, ctx contex
 	}
 	rp, code := s.replayFrom(r, f)
 	if code != 0 {
-		replayError(w, code)
+		s.replayError(w, code)
 		return
 	}
 	s.streamSSE(w, r, hub.LiveFilter{Filter: f}, rp)
@@ -303,7 +335,23 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, ctx context.C
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.streamSSE(w, r.WithContext(ctx), f, nil)
+	r = r.WithContext(ctx)
+	var rp *replay
+	if s.delay != 0 {
+		q := r.URL.Query()
+		if q.Has("epoch") {
+			var code int
+			rp, code = s.replayFrom(r, f.Filter)
+			if code != 0 {
+				s.replayError(w, code)
+				return
+			}
+		} else if q.Has("after") {
+			s.replayError(w, http.StatusBadRequest)
+			return
+		}
+	}
+	s.streamSSE(w, r, f, rp)
 }
 
 // streamSSE streams rp, a replay resolved before the response was
@@ -312,12 +360,13 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, ctx context.C
 func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.LiveFilter, rp *replay) {
 	defer rp.close(s.Hub)
 	ctx := r.Context()
+	drain := s.drain()
 	rc := http.NewResponseController(w)
 	var deadlineMu sync.Mutex
 	setWriteDeadline := func() {
 		deadlineMu.Lock()
 		defer deadlineMu.Unlock()
-		if s.v1.abort.Err() == nil {
+		if drain.abort.Err() == nil {
 			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		}
 	}
@@ -325,7 +374,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.LiveFil
 	// interrupt a blocked Flush. Wait for it before returning the writer.
 	if r.ProtoMajor == 1 {
 		done := make(chan struct{})
-		stop := context.AfterFunc(s.v1.abort, func() {
+		stop := context.AfterFunc(drain.abort, func() {
 			deadlineMu.Lock()
 			_ = rc.SetWriteDeadline(time.Now())
 			deadlineMu.Unlock()
@@ -366,7 +415,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.LiveFil
 			return err
 		}, rc.Flush)
 		if err != nil {
-			if signal := replayEnd(err); signal.Code != 0 && ctx.Err() == nil && s.v1.shutdown.Err() == nil {
+			if signal := replayEnd(err); signal.Code != 0 && ctx.Err() == nil && drain.shutdown.Err() == nil {
 				data, _ := json.Marshal(signal)
 				setWriteDeadline()
 				if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", data); err == nil {
@@ -396,7 +445,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.LiveFil
 			}
 		case msg, ok := <-sub.C:
 			if !ok {
-				if err := sub.Err(); err != nil && s.v1.shutdown.Err() == nil {
+				if err := sub.Err(); err != nil && drain.shutdown.Err() == nil {
 					_, _ = w.Write([]byte("event: error\ndata: {\"error\":\"" + err.Error() + "\"}\n\n"))
 					_ = rc.Flush()
 				}
@@ -465,11 +514,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.C
 		var code int
 		rp, code = s.replayFrom(r.WithContext(work), f.Filter)
 		if code != 0 {
-			replayError(w, code)
+			s.replayError(w, code)
 			return
 		}
 	} else if hasAfter {
-		replayError(w, http.StatusBadRequest)
+		s.replayError(w, http.StatusBadRequest)
 		return
 	}
 	defer rp.close(s.Hub)
@@ -487,7 +536,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.C
 	// subscription work first, but keep the socket alive for the close frame.
 	transport, stopTransport := context.WithCancel(r.Context())
 	defer stopTransport()
-	stopAbort := context.AfterFunc(s.v1.abort, stopTransport)
+	drain := s.drain()
+	stopAbort := context.AfterFunc(drain.abort, stopTransport)
 	defer stopAbort()
 	peer, stopPeer := context.WithCancel(transport)
 	go func() {
@@ -506,7 +556,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.C
 	go func() {
 		defer close(heartbeatDone)
 		s.pingWS(pingCtx, conn, func() {
-			if s.v1.shutdown.Err() == nil {
+			if drain.shutdown.Err() == nil {
 				stopTransport()
 			}
 		})
@@ -518,7 +568,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.C
 	var status websocket.StatusCode
 	var reason string
 	defer func() {
-		if s.v1.shutdown.Err() != nil {
+		if drain.shutdown.Err() != nil {
 			status, reason = websocket.StatusGoingAway, "shutdown"
 		}
 		if status != 0 {
