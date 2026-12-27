@@ -137,7 +137,9 @@ func (a *Archive) Open(ctx context.Context, epoch string, after uint64) (*Reader
 		// epoch's last event (no gateway handed it out from this log).
 		return nil, ErrNotRetained
 	}
-	return newReader(a.Opts, a.Topic, lo)
+	// Surface broker errors during replay instead of treating their retry as an idle poll.
+	opts := append([]kgo.Opt{kgo.KeepRetryableFetchErrors()}, a.Opts...)
+	return newReader(opts, a.Topic, lo)
 }
 
 // keyAt reads the record at offset. A fresh client per probe keeps reads
