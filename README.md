@@ -113,13 +113,23 @@ Gateways do not forward `book` to `/v1` clients. A client without a `types` filt
 **Snapshot, then increments.** When you subscribe you first get `hello`, then the gateway's cached latest `depth` and `bbo` for each matching symbol, then live events. When you receive `hello`, reset your state; `seq` may restart after an engine restart.
 
 - **Cached state is not a sequenced snapshot.** The cached events are the last ones the gateway saw: they may lack `"snapshot":true`, carry older `seq` values, and arrive in symbol order rather than `seq` order. Do not use them for gap detection.
-- **Unfiltered live events are contiguous.** On a subscription without `symbols`/`types`, live events follow one another as `seq+1`, so a jump means loss.
+- **Unfiltered live events are contiguous.** On a subscription without `symbols`, `types`, or `interval`, live events follow one another as `seq+1`, so a jump means loss.
 - **Filtered streams skip.** `seq` (and the SSE `id`) is engine-global. A filtered stream legitimately skips other symbols and types, so `8 → 12` alone does not prove loss, and a filtered client cannot tell skips from loss.
 - **Recovery.** A plain `/v1/stream` or `/v1/ws` subscription does not resume from `Last-Event-ID`. After an error or a closed stream, discard local state and resubscribe for a fresh `hello` and cached state. `/v1/snapshot/{symbol}` returns the latest depth/bbo, not a position in the stream. To resume after a short break instead, use `/v1/replay` or `/v1/ws?epoch=…&after=…` (see the bounded replay contract below). Lossless history needs an unfiltered feed and durable storage.
 
 [`examples/filtered-consumer`](examples/filtered-consumer/main.go) is a small SSE client that follows these rules: `go run ./examples/filtered-consumer 'http://localhost:8080/v1/stream?symbols=BTC-USD&types=trade,bbo'`.
 
-Subscription `symbols` must match names announced by the engine's current `hello` (check `/v1/symbols`); `--symbols` can change this list. `types` accepts comma-separated `hello`, `order`, `trade`, `bbo`, `depth`, `level`, and `heartbeat`. `hello` is always delivered regardless of the type filter. An omitted or empty filter means all symbols/types. Unknown symbols or types, empty list items and repeated parameters get a JSON HTTP 400 before SSE starts or the WebSocket upgrades. While the engine is not connected (before its first `hello`, or after a disconnect) symbols cannot be checked, so the subscription is accepted and waits for the engine.
+### Symbol patterns and update intervals
+
+On `/v1/ws` and `/v1/stream`, `symbols` accepts a comma-separated mix of exact names and case-sensitive [Go glob patterns](https://pkg.go.dev/path#Match), such as `symbols=ETH-USD,BTC-*`. A pattern with no current matches is valid and will match symbols announced after an engine restart. A symbol matched by several entries is sent once. A name already announced by the engine takes precedence over interpreting that same text as a pattern. `/v1/replay` continues to accept exact names only.
+
+Exact names are checked against the engine's current `hello` when connected (see `/v1/symbols`). `types` accepts comma-separated `hello`, `order`, `trade`, `bbo`, `depth`, `level`, and `heartbeat`. An omitted or empty filter means all symbols or types. `hello` is always delivered. Unknown exact names or types, invalid patterns, empty list items, and repeated filter parameters get a JSON HTTP 400 before streaming starts.
+
+Set `interval=100ms`, `interval=250ms`, or `interval=1s` on `/v1/ws` or `/v1/stream` to keep only the newest live `bbo` and `depth` per symbol in each window. The gateway shares one window per selected interval among subscribers. Each window starts with its first event and flushes on time even if the feed goes quiet. The initial snapshot is immediate. When the feed resets, pending events flush before the next `hello` or restored snapshot.
+
+The gateway sends surviving events in arrival order. All selected trades, orders, and other non-quote events still queue in order, but can wait up to the interval before entering the send queue. Size `-queue` for the resulting bursts. A full queue still ends that connection instead of holding up the feed. Replaced quotes cause expected `seq` gaps. Omit `interval` to receive every selected event as before.
+
+`interval` must appear once and cannot be combined with `epoch` or `after`. `/v1/replay` also rejects `interval`. These requests get HTTP 400. Live SSE still ignores `Last-Event-ID`. Reconnect with the same interval and no cursor for a fresh snapshot. To recover missed trades or orders from a usable cursor, replay without `interval`.
 
 ### IDs that survive a restart
 
@@ -140,8 +150,8 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 
 | Endpoint | |
 |---|---|
-| `GET /v1/ws?symbols=A,B&types=trade,bbo` | WebSocket, one event per text message |
-| `GET /v1/stream?symbols=…&types=…` | Server-Sent Events (`event:` = type, `id:` = seq) |
+| `GET /v1/ws?symbols=BTC-*&types=trade,bbo&interval=250ms` | WebSocket, one event per text message |
+| `GET /v1/stream?symbols=…&types=…&interval=…` | Server-Sent Events (`event:` = type, `id:` = seq) |
 | `GET /v1/cursor` | current gateway `{epoch,seq}`; 503 if engine not ready |
 | `GET /v1/replay?epoch=E&after=N` | bounded SSE replay after N, then live (also accepts `Last-Event-ID`) |
 | `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
@@ -353,6 +363,7 @@ websocat 'ws://localhost:8080/ws/btcusdt@trade'
 |---|---|---|---|---|
 | `liquiflow_subscribers` | gateway | gauge | subscribers | SSE and WebSocket streams registered with the gateway's hub for live events. It reads the same counter as `/healthz` `subscribers`, so it falls when a client disconnects or a slow consumer is dropped. |
 | `liquiflow_dropped_subscribers_total` | gateway | counter | subscribers | SSE and WebSocket streams the gateway ended because their queue (`-queue`) was full. A client that disconnects is not counted. It reads the same counter as `/healthz` `dropped_subscribers`. |
+| `liquiflow_interval_replaced_messages_total` | gateway | counter | messages | `/v1` quote events overwritten in a window. Counts each overwrite once per active interval, before subscriber filters, not once per client. |
 | `liquiflow_archive_replay_slots_in_use` | gateway | gauge | slots | Replays served from the Kafka event log that are open, plus in-progress lookups that decide 503 vs 409 for a cursor this gateway has not reached. A slot is taken before the log is opened and returned when the replay hands over to live delivery, ends, or the open fails. |
 | `liquiflow_archive_replay_slots_available` | gateway | gauge | slots | Free slots. `in_use + available` is always 32, the per-gateway limit. Both come from one read, so a scrape never shows another sum. |
 | `liquiflow_archive_replay_slot_rejections_total` | gateway | counter | requests | Replays answered **503** because all 32 slots were in use. |

@@ -170,6 +170,7 @@ func (s *Server) metrics() []metrics.Metric {
 	ms := []metrics.Metric{
 		{Name: "liquiflow_subscribers", Type: "gauge", Help: "Subscribers currently registered with the hub; the same count as /healthz subscribers.", Value: int64(st.Subscribers)},
 		{Name: "liquiflow_dropped_subscribers_total", Type: "counter", Help: "Subscribers dropped because their queue was full; the same count as /healthz dropped_subscribers.", Value: int64(st.Dropped)},
+		{Name: "liquiflow_interval_replaced_messages_total", Type: "counter", Help: "Quote events overwritten in an interval window, counted once per interval cohort.", Value: int64(s.Hub.IntervalReplaced())},
 		{Name: "liquiflow_archive_replay_slots_in_use", Type: "gauge", Help: "Archive (event log) replay slots in use: open archive replays plus in-progress cursor lookups.", Value: inUse},
 		{Name: "liquiflow_archive_replay_slots_available", Type: "gauge", Help: "Free archive replay slots; in_use + available is the fixed limit.", Value: maxArchiveReplays - inUse},
 		{Name: "liquiflow_archive_replay_slot_rejections_total", Type: "counter", Help: "Replay requests answered 503 because every archive replay slot was in use.", Value: int64(s.archiveRejected.Load())},
