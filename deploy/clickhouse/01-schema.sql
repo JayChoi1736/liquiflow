@@ -213,3 +213,13 @@ SELECT
 FROM md.events_queue
 WHERE epoch != '' AND event_type NOT IN ('', 'disconnect') AND isNotNull(ts_ns)
 GROUP BY epoch;
+
+-- Bounds are insensitive to redelivery. Keep the per-part aggregates in
+-- step with the base rows when a merge deduplicates or a DELETE masks rows.
+ALTER TABLE md.trades MODIFY SETTING deduplicate_merge_projection_mode = 'rebuild', lightweight_mutation_projection_mode = 'rebuild';
+ALTER TABLE md.bbo MODIFY SETTING deduplicate_merge_projection_mode = 'rebuild', lightweight_mutation_projection_mode = 'rebuild';
+ALTER TABLE md.depth MODIFY SETTING deduplicate_merge_projection_mode = 'rebuild', lightweight_mutation_projection_mode = 'rebuild';
+
+ALTER TABLE md.trades ADD PROJECTION IF NOT EXISTS symbol_bounds (SELECT sym, min(ts), max(ts) GROUP BY sym);
+ALTER TABLE md.bbo ADD PROJECTION IF NOT EXISTS symbol_bounds (SELECT sym, min(ts), max(ts) GROUP BY sym);
+ALTER TABLE md.depth ADD PROJECTION IF NOT EXISTS symbol_bounds (SELECT sym, min(ts), max(ts) GROUP BY sym);

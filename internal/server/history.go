@@ -15,6 +15,7 @@ import (
 // History is the recorded-data store for the /v1 history endpoints
 // (history.ClickHouse in production).
 type History interface {
+	Symbols(ctx context.Context) ([]history.SymbolHistory, error)
 	Candles(ctx context.Context, sym string, step time.Duration, from, to time.Time, limit int) ([]history.Candle, error)
 	Trades(ctx context.Context, sym string, from, to time.Time, limit int) ([]history.Trade, error)
 	Stats(ctx context.Context, sym string, from, to time.Time) (history.Stats, error)
@@ -79,6 +80,23 @@ func (s *Server) historyReady(w http.ResponseWriter) bool {
 func historyFailed(w http.ResponseWriter, err error) {
 	slog.Warn("history query failed", "err", err)
 	writeJSON(w, http.StatusBadGateway, map[string]string{"error": "history store unavailable"})
+}
+
+func (s *Server) handleHistorySymbols(w http.ResponseWriter, r *http.Request) {
+	if !s.historyReady(w) {
+		return
+	}
+	symbols, err := s.History.Symbols(r.Context())
+	if err != nil {
+		historyFailed(w, err)
+		return
+	}
+	if symbols == nil {
+		symbols = []history.SymbolHistory{}
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Symbols []history.SymbolHistory `json:"symbols"`
+	}{Symbols: symbols})
 }
 
 func (s *Server) handleCandles(w http.ResponseWriter, r *http.Request) {

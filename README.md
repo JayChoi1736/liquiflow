@@ -147,6 +147,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
 | `GET /v1/symbols` | symbols announced by the engine |
+| `GET /v1/history/symbols` | [recorded symbols and time bounds](#recorded-symbol-catalogue); 503 without `-clickhouse` |
 | `GET /healthz` | stats and feed readiness (below); returns 503 while the feed is not ready |
 | `GET /readyz` | whether the gateway may serve the spot market data API (below); 503 with the reason while it may not |
 | `GET /metrics` | archive replay slots and Kafka consumer lag in Prometheus text format ([metrics](#metrics)) |
@@ -201,6 +202,44 @@ The schema adds `md.recorded_epochs` and its materialized view without rewriting
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
 **History.** With `-clickhouse`, the gateway reads what `lfbridge` recorded through Kafka into ClickHouse ([schema](deploy/clickhouse/01-schema.sql)). `interval` is one of `1s 5s 15s 30s 1m 5m 15m 30m 1h 4h 1d` (default `1m`); buckets are aligned to the Unix epoch, so `1d` is a UTC day. `from`/`to` take RFC 3339 or Unix nanoseconds and select `[from, to)`; by default candles cover the last 300 intervals (at most 5000 per request) and trades the last hour (`limit` 1..10000, default 1000). A candle's `t` and a trade's `ts` are Unix nanoseconds; prices are integer ticks. Every recorded event carries the bridge's `epoch`, which changes whenever the bridge (re)connects to the engine: seq restarts or skips across epochs, and events while the bridge was disconnected are not recorded. Kafka delivery is at-least-once; queries remove duplicates by `(epoch, seq)`.
+
+### Recorded symbol catalogue
+
+`GET /v1/history/symbols` takes no parameters or credentials. It lists symbols in ClickHouse, sorted by `sym`, even if the engine no longer announces them or is offline. For the current engine symbols, use `/v1/symbols` instead.
+
+```json
+{"symbols":[{"sym":"BTC-USD","trades":{"first":1767225600000000001,"last":1767225600000000002},"bbo":null,"depth":null}]}
+```
+
+`first` and `last` are inclusive signed 64-bit Unix nanoseconds. Use an integer-safe JSON parser to keep them exact. Each bound describes the first and last recorded row of that kind, not continuous coverage between them. BBO and depth include recorded snapshots, even though their range endpoints exclude snapshots. Redelivery does not change the bounds. A kind with no rows is `null`; an empty catalogue is `{"symbols":[]}`. A missing ClickHouse configuration returns 503. A failed query returns 502. Both have a JSON `error` field.
+
+#### Upgrade an existing catalogue volume
+
+On ClickHouse 25.8, apply the [current schema](deploy/clickhouse/01-schema.sql) using the upgrade instructions above. The schema adds `symbol_bounds` projections to `md.trades`, `md.bbo`, and `md.depth`. Skip the backfill on a new volume because new parts already contain the projections.
+
+For an existing volume, schedule the backfill for a period of low ClickHouse load. Run it before starting the new gateway. The command waits for each table in turn, and ClickHouse reads existing parts and writes projection data. You can rerun the same command after an interruption. To roll back the gateway, leave the projections in place.
+
+```sh
+docker compose exec -T clickhouse sh -c \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery' \
+  < deploy/clickhouse/materialize-symbol-bounds.sql
+```
+
+In another ClickHouse session, monitor the mutations and check for remaining parts without the projection:
+
+```sql
+SELECT table, mutation_id, parts_to_do, is_done, latest_fail_reason
+FROM system.mutations
+WHERE database = 'md' AND command LIKE '%MATERIALIZE PROJECTION symbol_bounds%';
+
+SELECT table, count() AS missing_parts
+FROM system.parts
+WHERE database = 'md' AND table IN ('trades', 'bbo', 'depth')
+  AND active AND rows > 0 AND NOT has(projections, 'symbol_bounds')
+GROUP BY table;
+```
+
+Before starting the gateway, wait for the backfill commands to finish successfully and for the second query to return no rows. Without projections, ClickHouse can fall back to base rows. The catalogue sets `max_rows_to_read` to 1,000,000; reaching the read limit fails the request rather than returning partial bounds.
 
 ### Recorded best bid and offer
 
