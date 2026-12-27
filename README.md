@@ -223,7 +223,7 @@ Times accept the same formats as trades and must fit signed 64-bit Unix nanoseco
 - **Range.** The response is `{sym, from, to, depth, next}`. The time defaults, half-open window, redelivery deduplication, snapshot exclusion, and `after` cursor follow the [BBO range contract](#recorded-best-bid-and-offer). `limit` defaults to 100 and accepts 1 to 500. An empty range returns `depth: []`.
 - **Instant.** Pass `at` alone. The response is `{sym, at, depth}`. Within the recorded active epoch, `depth` is the last update at or before `at`, including a reconnect snapshot. The higher `seq` wins at the same `ts`. If no epoch covers `at` or the symbol has no update in that epoch yet, `depth` is `null`.
 
-The endpoint uses the same 400, 502, and 503 errors as BBO. It also returns a JSON 502 instead of a partial response if the encoded success body would exceed 1 MiB. For a range, retry with a smaller `limit`.
+The endpoint uses the same 400, 502, and 503 statuses as BBO. JSON bodies are at most 1 MiB. If a result would exceed that limit, the endpoint returns a JSON 502 instead of a partial response. For a range, retry with a smaller `limit`.
 
 ```jsonc
 // GET /v1/depth/ETH-USD?at=1797811200000000000

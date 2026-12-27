@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	defaultDepth = 100
-	maxDepth     = 500
-	maxDepthJSON = 1 << 20
+	defaultDepth        = 100
+	maxDepth            = 500
+	maxDepthJSON        = 1 << 20
+	maxDepthErrorDetail = 1024
 )
 
 func (s *Server) handleDepth(w http.ResponseWriter, r *http.Request) {
@@ -21,7 +22,11 @@ func (s *Server) handleDepth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bad := func(err error) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		msg := err.Error()
+		if len(msg) > maxDepthErrorDetail {
+			msg = "invalid depth query"
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
 	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {

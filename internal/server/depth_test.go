@@ -120,6 +120,14 @@ func TestDepthInvalidQuery(t *testing.T) {
 	}
 }
 
+func TestDepthInvalidQueryBound(t *testing.T) {
+	d := &depthDB{status: http.StatusOK}
+	w := getDepth(d.handler(), "?at="+strings.Repeat("%3C", (1<<20)/6+1))
+	if w.Code != http.StatusBadRequest || w.Body.Len() > 1<<20 || d.calls != 0 {
+		t.Fatalf("invalid time: HTTP %d, %d body bytes, %d store calls", w.Code, w.Body.Len(), d.calls)
+	}
+}
+
 func TestDepthMaxRows(t *testing.T) {
 	const epoch = "18f1000000000000"
 	const ts = math.MinInt64
