@@ -54,12 +54,19 @@ func (a *faultyReplayArchive) Open(ctx context.Context, epoch string, after uint
 
 type faultyReplayReader struct {
 	ArchiveReader
-	event  feed.Event
-	err    error
-	closed chan struct{}
+	beforeFailure int
+	event         feed.Event
+	err           error
+	closed        chan struct{}
 }
 
-func (r *faultyReplayReader) Next(context.Context) (feed.Event, error) { return r.event, r.err }
+func (r *faultyReplayReader) Next(ctx context.Context) (feed.Event, error) {
+	if r.beforeFailure > 0 {
+		r.beforeFailure--
+		return r.ArchiveReader.Next(ctx)
+	}
+	return r.event, r.err
+}
 func (r *faultyReplayReader) Close() {
 	r.ArchiveReader.Close()
 	close(r.closed)
@@ -71,12 +78,13 @@ func TestArchiveReplayErrorSignals(t *testing.T) {
 		err         error
 		code        websocket.StatusCode
 		reason      string
+		receive     int
 	}{
-		{"temporary read error", "", errors.New("broker unavailable"), 1013, "replay interrupted"},
-		{"read timeout", "", fmt.Errorf("read request: %w", context.DeadlineExceeded), 1013, "replay interrupted"},
-		{"epoch change", `{"epoch":"e2","seq":1,"type":"hello","symbols":["A"]}`, nil, 4409, "snapshot required"},
-		{"unfiltered sequence gap", `{"epoch":"e1","seq":3,"type":"heartbeat"}`, nil, 4409, "snapshot required"},
-		{"retention overtook reader", "", fmt.Errorf("fetch offset: %w", kafkalog.ErrNotRetained), 4409, "snapshot required"},
+		{"temporary read error", "", errors.New("broker unavailable"), 1013, "replay interrupted", 1},
+		{"read timeout", "", fmt.Errorf("read request: %w", context.DeadlineExceeded), 1013, "replay interrupted", 0},
+		{"epoch change", `{"epoch":"e2","seq":1,"type":"hello","symbols":["A"]}`, nil, 4409, "snapshot required", 0},
+		{"unfiltered sequence gap", `{"epoch":"e1","seq":3,"type":"heartbeat"}`, nil, 4409, "snapshot required", 0},
+		{"retention overtook reader", "", fmt.Errorf("fetch offset: %w", kafkalog.ErrNotRetained), 4409, "snapshot required", 0},
 	}
 	const query = "epoch=e1&after=1&types=trade"
 	for _, tc := range cases {
@@ -85,7 +93,7 @@ func TestArchiveReplayErrorSignals(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				s, publish := replayErrorFixture(t)
-				fault := &faultyReplayReader{err: tc.err, closed: make(chan struct{})}
+				fault := &faultyReplayReader{beforeFailure: tc.receive, err: tc.err, closed: make(chan struct{})}
 				if tc.event != "" {
 					fault.event = logEvent(t, tc.event)
 				}
@@ -93,6 +101,9 @@ func TestArchiveReplayErrorSignals(t *testing.T) {
 				url, ended := startHeartbeatServer(t, s)
 				if protocol == "WS" {
 					conn := dialHeartbeatPeer(t, ctx, url+"?"+query, nil)
+					for seq := 2; seq < 2+tc.receive; seq++ {
+						readHeartbeatText(t, ctx, conn, heartbeatTrade(seq))
+					}
 					wantReplayClose(t, ctx, conn, tc.code, tc.reason)
 				} else {
 					req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(url, "/v1/ws")+"/v1/replay?"+query, nil)
@@ -106,6 +117,9 @@ func TestArchiveReplayErrorSignals(t *testing.T) {
 					defer resp.Body.Close()
 					body, err := io.ReadAll(resp.Body)
 					want := fmt.Sprintf("event: error\ndata: {\"code\":%d,\"error\":%q}\n\n", tc.code, tc.reason)
+					if tc.receive == 1 {
+						want = fmt.Sprintf("event: trade\nid: 2\ndata: %s\n\n", heartbeatTrade(2)) + want
+					}
 					if resp.StatusCode != 200 || err != nil || string(body) != want {
 						t.Fatalf("SSE %d body %q (%v), want 200 and %q", resp.StatusCode, body, err, want)
 					}
@@ -115,15 +129,16 @@ func TestArchiveReplayErrorSignals(t *testing.T) {
 				assertReplayResourcesFree(t, s)
 
 				if protocol == "WS" && tc.code == 1013 {
-					conn := dialHeartbeatPeer(t, ctx, url+"?"+query, nil)
-					for seq := 2; seq <= 4; seq++ {
+					resumeQuery := fmt.Sprintf("epoch=e1&after=%d&types=trade", 1+tc.receive)
+					conn := dialHeartbeatPeer(t, ctx, url+"?"+resumeQuery, nil)
+					for seq := 2 + tc.receive; seq <= 4; seq++ {
 						readHeartbeatText(t, ctx, conn, heartbeatTrade(seq))
 					}
 					waitForReplayHandover(t, ctx, s)
 					publish(5)
 					readHeartbeatText(t, ctx, conn, heartbeatTrade(5))
 					_ = conn.CloseNow()
-					waitHeartbeatHandler(t, ctx, ended, query)
+					waitHeartbeatHandler(t, ctx, ended, resumeQuery)
 					assertReplayResourcesFree(t, s)
 				}
 			})
