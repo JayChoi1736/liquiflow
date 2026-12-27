@@ -347,7 +347,14 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 			return err
 		}, rc.Flush)
 		if err != nil {
-			return // the client reconnects with its last id; an ended epoch then gets 409
+			if signal := replayEnd(err); signal.Code != 0 && ctx.Err() == nil && s.v1.shutdown.Err() == nil {
+				data, _ := json.Marshal(signal)
+				setWriteDeadline()
+				if _, err := fmt.Fprintf(w, "event: error\ndata: %s\n\n", data); err == nil {
+					_ = rc.Flush()
+				}
+			}
+			return
 		}
 		sub = rp.sub
 	default:
@@ -509,7 +516,8 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.C
 		err := s.catchUp(ctx, rp, f, write, func() error { return nil })
 		if err != nil {
 			if ctx.Err() == nil {
-				status, reason = websocket.StatusGoingAway, "replay epoch ended"
+				signal := replayEnd(err)
+				status, reason = signal.Code, signal.Reason
 			}
 			return
 		}
