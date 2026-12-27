@@ -42,15 +42,20 @@ func TestKafkaArchiveReplaySignals(t *testing.T) {
 	const topic = "replay-events"
 	const query = "epoch=e1&after=1&types=trade"
 	for _, tc := range []struct {
-		name   string
-		broker *kerr.Error
-		code   websocket.StatusCode
-		reason string
+		name                string
+		broker              *kerr.Error
+		code                websocket.StatusCode
+		reason              string
+		recreate            bool
+		recreateDuringFetch bool
 	}{
-		{"broker unavailable", kerr.BrokerNotAvailable, 1013, "replay interrupted"},
-		{"request timed out", kerr.RequestTimedOut, 1013, "replay interrupted"},
-		{"retention advanced", nil, 4409, "snapshot required"},
-		{"empty fetch", nil, 0, ""},
+		{name: "broker unavailable", broker: kerr.BrokerNotAvailable, code: 1013, reason: "replay interrupted"},
+		{name: "request timed out", broker: kerr.RequestTimedOut, code: 1013, reason: "replay interrupted"},
+		{name: "one-shot unknown topic ID", broker: kerr.UnknownTopicID, code: 1013, reason: "replay interrupted"},
+		{name: "retention advanced", code: 4409, reason: "snapshot required"},
+		{name: "topic recreated after lookup", code: 4409, reason: "snapshot required", recreate: true},
+		{name: "topic recreated during fetch", code: 4409, reason: "snapshot required", recreateDuringFetch: true},
+		{name: "empty fetch"},
 	} {
 		for _, protocol := range []string{"WS", "SSE"} {
 			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
@@ -65,19 +70,20 @@ func TestKafkaArchiveReplaySignals(t *testing.T) {
 				t.Cleanup(producer.Close)
 				ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 				defer cancel()
-				produce := func(events ...string) {
-					t.Helper()
+				produce := func(cl *kgo.Client, events ...string) error {
 					records := make([]*kgo.Record, 0, len(events))
 					for _, event := range events {
 						records = append(records, &kgo.Record{Topic: topic, Value: []byte(event)})
 					}
-					if err := producer.ProduceSync(ctx, records...).FirstErr(); err != nil {
+					return cl.ProduceSync(ctx, records...).FirstErr()
+				}
+				if err := produce(producer, heartbeatHello); err != nil {
+					t.Fatal(err)
+				}
+				if tc.code != 0 && !tc.recreateDuringFetch {
+					if err := produce(producer, heartbeatTrade(2), heartbeatTrade(3), heartbeatTrade(4)); err != nil {
 						t.Fatal(err)
 					}
-				}
-				produce(heartbeatHello)
-				if tc.code != 0 {
-					produce(heartbeatTrade(2), heartbeatTrade(3), heartbeatTrade(4))
 				}
 				h := hub.NewWithJournal(1, 1, 1<<20)
 				h.Publish(logEvent(t, heartbeatHello))
@@ -85,13 +91,57 @@ func TestKafkaArchiveReplaySignals(t *testing.T) {
 					h.Publish(logEvent(t, heartbeatTrade(seq)))
 				}
 				fault := make(chan *kfake.FaultHandle, 1)
+				fetchStarted, replacementReady := make(chan struct{}), make(chan struct{})
+				recreateTopic := func() error {
+					old := cluster.TopicInfo(topic)
+					if old == nil {
+						return fmt.Errorf("original Kafka topic %q missing", topic)
+					}
+					if err := cluster.DeleteTopic(topic); err != nil {
+						return err
+					}
+					if err := cluster.CreateTopic(topic, 1, nil); err != nil {
+						return err
+					}
+					if cluster.TopicIDInfo(old.TopicID) != nil {
+						return fmt.Errorf("original Kafka topic ID %x still exists", old.TopicID)
+					}
+					replacement, err := kgo.NewClient(opts...)
+					if err != nil {
+						return err
+					}
+					defer replacement.Close()
+					// Matching offsets and events make the replacement readable by name alone.
+					return produce(replacement, heartbeatHello, heartbeatTrade(2), heartbeatTrade(3), heartbeatTrade(4))
+				}
 				archive := archiveAfterOpen{
 					Archive: KafkaArchive{&kafkalog.Archive{Opts: opts, Topic: topic}},
 					then: sync.OnceValue(func() error {
+						if tc.recreate {
+							return recreateTopic()
+						}
+						if tc.recreateDuringFetch {
+							cluster.ControlKey(int16(kmsg.Fetch), func(kmsg.Request) (kmsg.Response, error, bool) {
+								cluster.DropControl()
+								close(fetchStarted)
+								cluster.SleepControl(func() {
+									select {
+									case <-replacementReady:
+									case <-ctx.Done():
+									}
+								})
+								return nil, nil, false
+							})
+							return nil
+						}
 						if tc.code == 4409 {
 							return cluster.DeleteRecords(topic, 0, 2)
 						}
-						fault <- cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Topic: topic, Err: tc.broker, Observe: tc.code == 0, Count: -1})
+						count := -1
+						if tc.broker == kerr.UnknownTopicID {
+							count = 1
+						}
+						fault <- cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Topic: topic, Err: tc.broker, Observe: tc.broker == nil, Count: count})
 						return nil
 					}),
 				}
@@ -133,6 +183,17 @@ func TestKafkaArchiveReplaySignals(t *testing.T) {
 				}
 
 				readTrade, readFailure, closeStream := open()
+				if tc.recreateDuringFetch {
+					select {
+					case <-fetchStarted:
+					case <-ctx.Done():
+						t.Fatalf("waiting for a Fetch on the original topic: %v", ctx.Err())
+					}
+					if err := recreateTopic(); err != nil {
+						t.Fatal(err)
+					}
+					close(replacementReady)
+				}
 				if tc.code != 0 {
 					readFailure()
 					closeStream()
@@ -148,12 +209,21 @@ func TestKafkaArchiveReplaySignals(t *testing.T) {
 					if err := f.Wait(ctx, 2); err != nil {
 						t.Fatalf("waiting for empty fetches: %v", err)
 					}
-					produce(heartbeatTrade(2), heartbeatTrade(3), heartbeatTrade(4))
-				} else {
-					if f.Hits() == 0 {
-						t.Fatal("no Kafka Fetch received the injected error")
+					if err := produce(producer, heartbeatTrade(2), heartbeatTrade(3), heartbeatTrade(4)); err != nil {
+						t.Fatal(err)
 					}
-					f.Remove()
+				} else {
+					hits := f.Hits()
+					if tc.broker == kerr.UnknownTopicID {
+						if hits != 1 {
+							t.Fatalf("Kafka Fetch fault hit %d times, want 1", hits)
+						}
+					} else {
+						if hits == 0 {
+							t.Fatal("no Kafka Fetch received the injected error")
+						}
+						f.Remove()
+					}
 					readTrade, _, closeStream = open()
 				}
 				for seq := 2; seq <= 4; seq++ {

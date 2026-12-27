@@ -8,6 +8,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 )
@@ -26,9 +27,11 @@ type Archive struct {
 
 // Reader returns events in log order, from consecutive offsets.
 type Reader struct {
-	cl   *kgo.Client
-	buf  []*kgo.Record
-	next int64 // offset the next record must have
+	cl      *kgo.Client
+	topic   string
+	topicID feed.TopicID // ID of the topic that held the replay cursor, if supported
+	buf     []*kgo.Record
+	next    int64 // offset the next record must have
 }
 
 func newReader(opts []kgo.Opt, topic string, offset int64) (*Reader, error) {
@@ -40,7 +43,7 @@ func newReader(opts []kgo.Opt, topic string, offset int64) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Reader{cl: cl, next: offset}, nil
+	return &Reader{cl: cl, topic: topic, next: offset}, nil
 }
 
 // Next blocks for the next event or error. After a non-context error the
@@ -48,8 +51,8 @@ func newReader(opts []kgo.Opt, topic string, offset int64) (*Reader, error) {
 func (r *Reader) Next(ctx context.Context) (feed.Event, error) {
 	for len(r.buf) == 0 {
 		fetches := r.cl.PollFetches(ctx)
-		if err := firstErr(fetches); err != nil {
-			return feed.Event{}, archiveFetchError(err)
+		if err := r.fetchError(ctx, fetches); err != nil {
+			return feed.Event{}, err
 		}
 		r.buf = fetches.Records()
 	}
@@ -66,11 +69,50 @@ func (r *Reader) Next(ctx context.Context) (feed.Event, error) {
 	return ev, nil
 }
 
+func (r *Reader) fetchError(ctx context.Context, fetches kgo.Fetches) error {
+	err := firstErr(fetches)
+	if r.topicID == (feed.TopicID{}) {
+		return archiveFetchError(err)
+	}
+	if r.replacedBy(fetchedTopicID(fetches, r.topic)) {
+		return fmt.Errorf("%w: topic %q was replaced", ErrNotRetained, r.topic)
+	}
+	if errors.Is(err, kerr.UnknownTopicID) || errors.Is(err, kerr.UnknownTopicOrPartition) || errors.Is(err, kerr.InconsistentTopicID) {
+		// The broker may not have current metadata. Check the ID by name,
+		// bypassing the cache, before treating the error as a replacement.
+		req := kmsg.NewPtrMetadataRequest()
+		req.Topics = []kmsg.MetadataRequestTopic{{Topic: &r.topic}}
+		if resp, lookupErr := req.RequestWith(ctx, r.cl); lookupErr == nil {
+			for _, topic := range resp.Topics {
+				if topic.ErrorCode == 0 && topic.Topic != nil && *topic.Topic == r.topic && r.replacedBy(topic.TopicID) {
+					return fmt.Errorf("%w: topic %q was replaced: %w", ErrNotRetained, r.topic, err)
+				}
+			}
+		}
+	}
+	return archiveFetchError(err)
+}
+
+func (r *Reader) replacedBy(id feed.TopicID) bool {
+	return id != (feed.TopicID{}) && id != r.topicID
+}
+
+func fetchedTopicID(fetches kgo.Fetches, name string) feed.TopicID {
+	for _, fetch := range fetches {
+		for _, topic := range fetch.Topics {
+			if topic.Topic == name && topic.TopicID != ([16]byte{}) {
+				return topic.TopicID
+			}
+		}
+	}
+	return feed.TopicID{}
+}
+
 func archiveFetchError(err error) error {
 	var lost *kgo.ErrDataLoss
 	var tooLarge *kgo.ErrDecompressTooLarge
-	if errors.Is(err, kerr.OffsetOutOfRange) || errors.Is(err, kerr.UnknownTopicID) ||
-		errors.Is(err, kerr.CorruptMessage) || errors.As(err, &lost) || errors.As(err, &tooLarge) {
+	if errors.Is(err, kerr.OffsetOutOfRange) || errors.Is(err, kerr.CorruptMessage) ||
+		errors.As(err, &lost) || errors.As(err, &tooLarge) {
 		return fmt.Errorf("%w: %w", ErrNotRetained, err)
 	}
 	return err
@@ -95,6 +137,11 @@ func (r *Reader) Close() { r.cl.Close() }
 type key struct {
 	epoch string
 	seq   uint64
+}
+
+type archiveKey struct {
+	key
+	topicID feed.TopicID
 }
 
 func (a key) after(b key) bool {
@@ -130,51 +177,58 @@ func (a *Archive) Open(ctx context.Context, epoch string, after uint64) (*Reader
 	if lo == start {
 		return nil, ErrNotRetained // nothing at or before the cursor is left
 	}
-	if prev, err := a.keyAt(ctx, lo-1); err != nil {
+	prev, err := a.keyAt(ctx, lo-1)
+	if err != nil {
 		return nil, err
-	} else if prev.epoch != epoch || prev.seq != after {
+	}
+	if prev.epoch != epoch || prev.seq != after {
 		// Epoch unknown or its start deleted, or the cursor is past the
 		// epoch's last event (no gateway handed it out from this log).
 		return nil, ErrNotRetained
 	}
 	// Surface broker errors during replay instead of treating their retry as an idle poll.
 	opts := append([]kgo.Opt{kgo.KeepRetryableFetchErrors()}, a.Opts...)
-	return newReader(opts, a.Topic, lo)
+	r, err := newReader(opts, a.Topic, lo)
+	if err != nil {
+		return nil, err
+	}
+	r.topicID = prev.topicID
+	return r, nil
 }
 
 // keyAt reads the record at offset. A fresh client per probe keeps reads
 // exact (no buffered fetch from an earlier position); a search costs about
 // log2(log size) probes and runs only for cursors the journal cannot serve.
-func (a *Archive) keyAt(ctx context.Context, offset int64) (key, error) {
+func (a *Archive) keyAt(ctx context.Context, offset int64) (archiveKey, error) {
 	return keyAt(ctx, a.Opts, a.Topic, offset)
 }
 
-func keyAt(ctx context.Context, opts []kgo.Opt, topic string, offset int64) (key, error) {
+func keyAt(ctx context.Context, opts []kgo.Opt, topic string, offset int64) (archiveKey, error) {
 	cl, err := kgo.NewClient(append(opts,
 		kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: {Partition: kgo.NewOffset().At(offset)}}),
 		kgo.ConsumeResetOffset(kgo.NoResetOffset()),
 	)...)
 	if err != nil {
-		return key{}, err
+		return archiveKey{}, err
 	}
 	defer cl.Close()
 	for {
 		fetches := cl.PollRecords(ctx, 1)
 		if err := ctx.Err(); err != nil {
-			return key{}, err
+			return archiveKey{}, err
 		}
 		if err := firstErr(fetches); err != nil {
-			return key{}, err
+			return archiveKey{}, err
 		}
 		for _, r := range fetches.Records() {
 			if r.Offset != offset {
-				return key{}, fmt.Errorf("%w: expected offset %d, got %d", ErrNotRetained, offset, r.Offset)
+				return archiveKey{}, fmt.Errorf("%w: expected offset %d, got %d", ErrNotRetained, offset, r.Offset)
 			}
 			ev, err := feed.Parse(r.Value)
 			if err != nil {
-				return key{}, fmt.Errorf("offset %d: %w", r.Offset, err)
+				return archiveKey{}, fmt.Errorf("offset %d: %w", r.Offset, err)
 			}
-			return key{ev.Epoch, ev.Seq}, nil
+			return archiveKey{key{ev.Epoch, ev.Seq}, fetchedTopicID(fetches, topic)}, nil
 		}
 	}
 }

@@ -256,6 +256,8 @@ The journal is per-gateway **volatile memory**, bounded by `-journal-events` (81
 | `1013` | `slow consumer` or `replay interrupted` | Wait briefly, then reconnect with the same cursor. Do not discard it because of this close. |
 | `4409` | `snapshot required` | Discard the cursor and start with a fresh snapshot. The epoch ended, the log has a gap, or Kafka no longer has events you need. This is the same recovery as HTTP `409`. |
 
+A temporary Kafka topic metadata error uses `1013`. If Kafka confirms that the log topic was replaced, the gateway uses `4409` even if the new topic reuses the same offsets.
+
 After `/v1/replay` has started an SSE response, an archive failure sends an `error` event with JSON `{"code":1013,"error":"replay interrupted"}` or `{"code":4409,"error":"snapshot required"}`, then ends the stream. The error event has no `id` and does not advance the cursor. For `4409`, stop automatic reconnection with the old cursor and start with a fresh snapshot. HTTP `400`, `409`, and `503` before streaming or upgrade are unchanged.
 
 **Planned gateway shutdown.** On SIGTERM or SIGINT, the gateway first refuses new `/v1/ws`, `/v1/stream`, and `/v1/replay` requests with HTTP 503 while the listener is open. After the unchanged spot drain, it sends WebSocket close `1001` with reason `shutdown` to live and replay clients and ends SSE responses without an error event. With `-kafka`, reconnect to any gateway using your last fully processed cursor. Without `-kafka`, take a fresh snapshot if the cursor is no longer available.
