@@ -54,7 +54,7 @@ func main() {
 		journalMB     = flag.Int("journal-mb", hub.DefaultJournalBytes>>20, "maximum retained raw event MiB for replay")
 		origins       = flag.String("ws-origins", "", "comma-separated extra WebSocket origin patterns (\"*\" for any)")
 		logLevel      = flag.String("log-level", "info", "debug, info, warn or error")
-		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles, /v1/trades and /v1/stats, and with -kafka for the older trades of the spot API, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
+		clickhouse    = flag.String("clickhouse", "", "ClickHouse HTTP URL for /v1/candles, /v1/trades, /v1/stats and /v1/bbo, and with -kafka for the older trades of the spot API, e.g. http://clickhouse:8123 (password from $LIQUIFLOW_CLICKHOUSE_PASSWORD)")
 		chUser        = flag.String("clickhouse-user", "default", "ClickHouse user")
 		source        = flag.String("source", "", "serve the spot API for this source only: the one that liquiflow-engine --id-file-create has printed, or \"any\" for local trials (empty turns the spot API off)")
 		maxDataAge    = flag.Duration("max-data-age", 5*time.Second, "answer the spot API with 503 when its data is older than this; 0 for no limit")

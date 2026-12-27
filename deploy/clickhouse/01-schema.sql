@@ -189,3 +189,27 @@ SELECT
     JSONExtractBool(raw, 'snapshot')                                        AS snapshot
 FROM md.events_queue
 WHERE JSONExtractString(raw, 'type') = 'depth';
+
+-- Bound point-in-time book reads by recorded activity in one connection.
+-- A new epoch starts on reconnect, even if no disconnect marker was recorded.
+CREATE TABLE IF NOT EXISTS md.recorded_epochs
+(
+    epoch     LowCardinality(String),
+    started   SimpleAggregateFunction(min, Nullable(DateTime64(9, 'UTC'))),
+    last_seen SimpleAggregateFunction(max, DateTime64(9, 'UTC'))
+)
+ENGINE = AggregatingMergeTree
+ORDER BY epoch;
+
+CREATE MATERIALIZED VIEW IF NOT EXISTS md.recorded_epochs_mv TO md.recorded_epochs AS
+WITH
+    JSONExtractString(raw, 'type') AS event_type,
+    JSONExtract(raw, 'ts', 'Nullable(Int64)') AS ts_ns,
+    fromUnixTimestamp64Nano(assumeNotNull(ts_ns), 'UTC') AS event_time
+SELECT
+    JSONExtractString(raw, 'epoch') AS epoch,
+    min(if(event_type = 'hello', event_time, NULL)) AS started,
+    max(event_time) AS last_seen
+FROM md.events_queue
+WHERE epoch != '' AND event_type NOT IN ('', 'disconnect') AND isNotNull(ts_ns)
+GROUP BY epoch;

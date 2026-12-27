@@ -12,12 +12,14 @@ import (
 	"github.com/JayChoi1736/liquiflow/internal/history"
 )
 
-// History is the recorded-data store behind /v1/candles, /v1/trades and
-// /v1/stats (history.ClickHouse in production).
+// History is the recorded-data store for the /v1 history endpoints
+// (history.ClickHouse in production).
 type History interface {
 	Candles(ctx context.Context, sym string, step time.Duration, from, to time.Time, limit int) ([]history.Candle, error)
 	Trades(ctx context.Context, sym string, from, to time.Time, limit int) ([]history.Trade, error)
 	Stats(ctx context.Context, sym string, from, to time.Time) (history.Stats, error)
+	BBO(ctx context.Context, sym string, r history.BookRange) ([]history.BBO, error)
+	BBOAt(ctx context.Context, sym string, at time.Time) (*history.BBO, error)
 }
 
 // candleIntervals are the accepted ?interval= values.
