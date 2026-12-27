@@ -158,6 +158,8 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | the same three paths on `-sbe-addr` | its [SBE streams](docs/spot-api.md#sbe-streams), with `-source` |
 | `GET /ws-api/v3` | its [WebSocket API](docs/spot-api.md#websocket-api) for requests, with `-source` |
 
+For a stalled feed or a 503 from `/healthz`, see [Recover the `/v1` feed](docs/feed-recovery.md).
+
 **Health and feed readiness.** `/healthz` returns JSON like `{"subscribers":3,"published":120394,"dropped_subscribers":0,"last_seq":120391,"engine_ready":true,"feed_disconnects":2,"feed_reconnects":2}`, with HTTP 200 while `engine_ready` is true and 503 otherwise.
 
 | Field | Meaning |
