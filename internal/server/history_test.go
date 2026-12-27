@@ -25,6 +25,10 @@ type fakeHistory struct {
 	err      error
 	stats    history.Stats
 	calls    int
+	book     history.BookRange
+	at       time.Time
+	rows     []history.BBO
+	bbo      *history.BBO
 }
 
 func (f *fakeHistory) Candles(_ context.Context, sym string, step time.Duration, from, to time.Time, limit int) ([]history.Candle, error) {

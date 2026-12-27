@@ -152,6 +152,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /metrics` | archive replay slots and Kafka consumer lag in Prometheus text format ([metrics](#metrics)) |
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
+| `GET /v1/bbo/{symbol}` | recorded best bid and offer, by [range or instant](#recorded-best-bid-and-offer); 503 without `-clickhouse` |
 | `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
 | `GET /api/v3/…` | the [spot market data API](docs/spot-api.md#rest), with `-source` |
 | `GET /ws`, `GET /ws/{stream}`, `GET /stream?streams=…` | its [WebSocket streams](docs/spot-api.md#websocket-streams), with `-source` |
@@ -183,11 +184,36 @@ cat deploy/clickhouse/upgrade-trade-ids.sql deploy/clickhouse/01-schema.sql |
     'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery'
 ```
 
-`/v1` works with and without the upgrade. The spot API leaves out trades from before it, because they have no IDs. To start with an empty history instead, remove the volume `clickhouse-data`.
+The older `/v1` endpoints work with and without the trade-ID upgrade. The spot API leaves out trades from before it, because they have no IDs. To start with an empty history instead, remove the volume `clickhouse-data`.
+
+For `/v1/bbo` on a volume that already has the trade IDs, run only the current schema before starting the new gateway. On a volume from before the trade IDs, use the command above, which also runs the current schema.
+
+```sh
+docker compose up -d --wait clickhouse
+docker compose exec -T clickhouse sh -c \
+  'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --multiquery' \
+  < deploy/clickhouse/01-schema.sql
+```
+
+The schema adds `md.recorded_epochs` and its materialized view without rewriting BBO rows. After applying it, reconnect the bridge to the engine so ClickHouse records a fresh `hello`. Older BBO changes remain available in ranges. The new view does not backfill connection history, so point queries without a recorded `hello` return no quote. To roll back the gateway, leave the new tables in place. Older gateways do not query them.
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
 **History.** With `-clickhouse`, the gateway reads what `lfbridge` recorded through Kafka into ClickHouse ([schema](deploy/clickhouse/01-schema.sql)). `interval` is one of `1s 5s 15s 30s 1m 5m 15m 30m 1h 4h 1d` (default `1m`); buckets are aligned to the Unix epoch, so `1d` is a UTC day. `from`/`to` take RFC 3339 or Unix nanoseconds and select `[from, to)`; by default candles cover the last 300 intervals (at most 5000 per request) and trades the last hour (`limit` 1..10000, default 1000). A candle's `t` and a trade's `ts` are Unix nanoseconds; prices are integer ticks. Every recorded event carries the bridge's `epoch`, which changes whenever the bridge (re)connects to the engine: seq restarts or skips across epochs, and events while the bridge was disconnected are not recorded. Kafka delivery is at-least-once; queries remove duplicates by `(epoch, seq)`.
+
+### Recorded best bid and offer
+
+`GET /v1/bbo/{symbol}` reads the best bid and offer recorded for a symbol. A side is either `{ "px": 101, "qty": 5, "n": 2 }` or `null` if empty. `px` is in integer ticks, `qty` in quantity units, and `n` counts orders at that price. Every quote carries the source event's `ts`, `epoch`, and `seq`.
+
+- **Range.** Pass `from`, `to`, and `limit` as for trades, or omit them for the same defaults. The response is `{sym, from, to, bbo, next}`. `bbo` lists changes in `[from, to)` in `(ts, seq, epoch)` order. Reconnect snapshots are not changes. Redelivery of the same event does not add a row. To continue, keep the symbol and the echoed `from` and `to` fixed and URL-encode `next` as the `after` value. Do not advance `from` past the last `ts`, because the next page can start at that same `ts`. `next: null` means no more rows were found. A range with no changes returns `bbo: []`. Keep nanosecond values exact when sending them back, for example by using an integer-safe JSON parser.
+- **Instant.** Pass `at` alone, without `from`, `to`, `limit`, or `after`. The response is `{sym, at, bbo}`. `bbo` is the last quote at or before `at` in the epoch that covers it. A reconnect snapshot can provide that quote. ClickHouse must have recorded the epoch's `hello` and an engine event at or after `at` in the same epoch. If two epochs meet at the same nanosecond, the newer one wins. Before the symbol's first quote, between epochs, or after the last recorded event, the response is HTTP 200 with `bbo: null`, not the last price. This also applies to an unmarked disconnect. A disconnect marker does not extend coverage. The unconfirmed tail can include time before a disconnect or events ClickHouse has not consumed yet. The endpoint does not check live readiness or predict a price.
+
+Times accept the same formats as trades and must fit signed 64-bit Unix nanoseconds. Invalid inputs return 400, a failed ClickHouse query returns 502, and a gateway without `-clickhouse` returns 503. All three return a JSON `error` field.
+
+```jsonc
+// GET /v1/bbo/ETH-USD?at=2026-12-21T00:00:00Z
+{"sym":"ETH-USD","at":1797811200000000000,"bbo":{"epoch":"18f1000000000000","seq":81,"ts":1797811199900000000,"bid":{"px":101,"qty":5,"n":2},"ask":null}}
+```
 
 **Trade statistics.** `/v1/stats/{symbol}` totals one symbol's recorded trades with `from <= ts < to`. A trade at exactly `to` is left out, so back-to-back ranges never count a trade twice. `from` and `to` are both required (there is no default range) and take the formats above: Unix nanoseconds, or RFC 3339 with `Z` or an explicit offset (`2026-12-21T09:00:00+09:00` is the same instant as `2026-12-21T00:00:00Z`). A missing, malformed or empty range (`from >= to`) gets a 400. So does a time outside the range of a trade's `ts`, int64 Unix nanoseconds: `from` and `to` must lie within `1677-09-21T00:12:43.145224192Z` (`-9223372036854775808`) and `2262-04-11T23:47:16.854775807Z` (`9223372036854775807`), both ends included. A redelivered trade counts once, as in candles.
 

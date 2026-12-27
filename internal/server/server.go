@@ -40,7 +40,7 @@ type Server struct {
 	OriginPatterns []string
 	// Heartbeat is the interval for SSE keep-alives and /v1/ws pings.
 	Heartbeat time.Duration
-	// History serves /v1/candles, /v1/trades and /v1/stats; nil answers
+	// History serves /v1/candles, /v1/trades, /v1/stats and /v1/bbo; nil answers
 	// them with 503.
 	History History
 	// Archive serves replay cursors older than the hub's journal; nil
@@ -90,6 +90,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)
 	mux.HandleFunc("GET /v1/stats/{symbol}", s.handleStats)
+	mux.HandleFunc("GET /v1/bbo/{symbol}", s.handleBBO)
 	if s.Streams != nil {
 		s.Streams.Handle(mux)
 	}
