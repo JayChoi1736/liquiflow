@@ -4,6 +4,7 @@
 #
 #   scripts/history_test.sh
 #   scripts/history_test.sh bbo  # only the BBO integration test
+#   scripts/history_test.sh depth
 #
 # ClickHouse starts with the schema from before the trade IDs and is upgraded as
 # deploy/clickhouse/upgrade-trade-ids.sql says. A second one starts with the
@@ -14,8 +15,10 @@ cd "$(dirname "$0")/.."
 test_run=Integration
 if [[ $# -eq 1 && $1 == bbo ]]; then
 	test_run='^TestIntegrationBBO$'
+elif [[ $# -eq 1 && $1 == depth ]]; then
+	test_run='^TestIntegrationDepth$'
 elif [[ $# -ne 0 ]]; then
-	echo "usage: $0 [bbo]" >&2
+	echo "usage: $0 [bbo|depth]" >&2
 	exit 2
 fi
 old_schema=e596910:deploy/clickhouse/01-schema.sql # the last one without IDs

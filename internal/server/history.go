@@ -20,6 +20,8 @@ type History interface {
 	Stats(ctx context.Context, sym string, from, to time.Time) (history.Stats, error)
 	BBO(ctx context.Context, sym string, r history.BookRange) ([]history.BBO, error)
 	BBOAt(ctx context.Context, sym string, at time.Time) (*history.BBO, error)
+	Depth(ctx context.Context, sym string, r history.BookRange) ([]history.Depth, error)
+	DepthAt(ctx context.Context, sym string, at time.Time) (*history.Depth, error)
 }
 
 // candleIntervals are the accepted ?interval= values.

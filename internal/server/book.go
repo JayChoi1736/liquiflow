@@ -43,7 +43,7 @@ func (s *Server) handleBBO(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	book, err := parseBookRange(r, q)
+	book, err := parseBookRange(r, q, defaultTrades, maxTrades)
 	if err != nil {
 		bad(err)
 		return
@@ -55,16 +55,9 @@ func (s *Server) handleBBO(w http.ResponseWriter, r *http.Request) {
 		historyFailed(w, err)
 		return
 	}
-	var next *string
-	if len(rows) > limit {
-		rows = rows[:limit]
-		last := rows[limit-1]
-		token := fmt.Sprintf("%d:%d:%s", last.TS, last.Seq, last.Epoch)
-		next = &token
-	}
-	if rows == nil {
-		rows = []history.BBO{}
-	}
+	rows, next := bookPage(rows, limit, func(b history.BBO) history.BookKey {
+		return history.BookKey{TS: b.TS, Seq: b.Seq, Epoch: b.Epoch}
+	})
 	writeJSON(w, http.StatusOK, struct {
 		Sym  string        `json:"sym"`
 		From int64         `json:"from"`
@@ -72,6 +65,18 @@ func (s *Server) handleBBO(w http.ResponseWriter, r *http.Request) {
 		BBO  []history.BBO `json:"bbo"`
 		Next *string       `json:"next"`
 	}{sym, book.From.UnixNano(), book.To.UnixNano(), rows, next})
+}
+
+func bookPage[T any](rows []T, limit int, key func(T) history.BookKey) ([]T, *string) {
+	if rows == nil {
+		return []T{}, nil
+	}
+	if len(rows) <= limit {
+		return rows, nil
+	}
+	last := key(rows[limit-1])
+	token := fmt.Sprintf("%d:%d:%s", last.TS, last.Seq, last.Epoch)
+	return rows[:limit], &token
 }
 
 func parseBookAt(q url.Values) (time.Time, error) {
@@ -91,7 +96,7 @@ func parseBookAt(q url.Values) (time.Time, error) {
 	return at, nil
 }
 
-func parseBookRange(r *http.Request, q url.Values) (history.BookRange, error) {
+func parseBookRange(r *http.Request, q url.Values, defaultLimit, maxLimit int) (history.BookRange, error) {
 	from, to, err := timeRange(r, time.Hour)
 	if err != nil {
 		return history.BookRange{}, err
@@ -99,11 +104,11 @@ func parseBookRange(r *http.Request, q url.Values) (history.BookRange, error) {
 	if from.Before(minUnixNano) || to.After(maxUnixNano) {
 		return history.BookRange{}, fmt.Errorf("from and to must fit int64 Unix nanoseconds")
 	}
-	book := history.BookRange{From: from, To: to, Limit: defaultTrades}
+	book := history.BookRange{From: from, To: to, Limit: defaultLimit}
 	if v := q.Get("limit"); v != "" {
 		limit, err := strconv.Atoi(v)
-		if err != nil || limit < 1 || limit > maxTrades {
-			return history.BookRange{}, fmt.Errorf("limit must be 1..%d", maxTrades)
+		if err != nil || limit < 1 || limit > maxLimit {
+			return history.BookRange{}, fmt.Errorf("limit must be 1..%d", maxLimit)
 		}
 		book.Limit = limit
 	}

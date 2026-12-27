@@ -153,6 +153,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/candles/{symbol}?interval=1m&from=…&to=…` | recorded OHLCV candles; 503 without `-clickhouse` |
 | `GET /v1/trades/{symbol}?from=…&to=…&limit=…` | recorded trades, oldest first; 503 without `-clickhouse` |
 | `GET /v1/bbo/{symbol}` | recorded best bid and offer, by [range or instant](#recorded-best-bid-and-offer); 503 without `-clickhouse` |
+| `GET /v1/depth/{symbol}` | recorded top-10 depth, by [range or instant](#recorded-book-depth); 503 without `-clickhouse` |
 | `GET /v1/stats/{symbol}?from=…&to=…` | trade count, volume, value and VWAP of recorded trades in `[from, to)` (see *Trade statistics* below); 503 without `-clickhouse` |
 | `GET /api/v3/…` | the [spot market data API](docs/spot-api.md#rest), with `-source` |
 | `GET /ws`, `GET /ws/{stream}`, `GET /stream?streams=…` | its [WebSocket streams](docs/spot-api.md#websocket-streams), with `-source` |
@@ -186,7 +187,7 @@ cat deploy/clickhouse/upgrade-trade-ids.sql deploy/clickhouse/01-schema.sql |
 
 The older `/v1` endpoints work with and without the trade-ID upgrade. The spot API leaves out trades from before it, because they have no IDs. To start with an empty history instead, remove the volume `clickhouse-data`.
 
-For `/v1/bbo` on a volume that already has the trade IDs, run only the current schema before starting the new gateway. On a volume from before the trade IDs, use the command above, which also runs the current schema.
+For `/v1/bbo` and `/v1/depth` on a volume that already has the trade IDs but lacks `md.recorded_epochs`, run only the current schema before starting the new gateway. On a volume from before the trade IDs, use the command above, which also runs the current schema.
 
 ```sh
 docker compose up -d --wait clickhouse
@@ -195,7 +196,7 @@ docker compose exec -T clickhouse sh -c \
   < deploy/clickhouse/01-schema.sql
 ```
 
-The schema adds `md.recorded_epochs` and its materialized view without rewriting BBO rows. After applying it, reconnect the bridge to the engine so ClickHouse records a fresh `hello`. Older BBO changes remain available in ranges. The new view does not backfill connection history, so point queries without a recorded `hello` return no quote. To roll back the gateway, leave the new tables in place. Older gateways do not query them.
+The schema adds `md.recorded_epochs` and its materialized view without rewriting `md.bbo` or `md.depth`. After applying it, reconnect the bridge to the engine so ClickHouse records a fresh `hello`. Older BBO and depth changes remain available in ranges. The view does not backfill connection history, so point queries without a recorded `hello` return no row. The depth endpoint requires no schema changes on a volume already serving BBO history. To roll back the gateway, leave the tables in place.
 
 **REST snapshot freshness.** After engine `hello`, `/v1/snapshot/{symbol}` returns HTTP 200 with latest `depth` and `bbo` (either may be `null` before that type arrives). Event `ts` is engine generation time in nanoseconds, **not** HTTP query time or a cache expiry. An unknown symbol while ready returns 404. Before initial hello, or after a remote engine disconnect / spawned engine exit, the gateway clears stale state and returns `503 {"error":"engine unavailable"}` without old values; `Cache-Control: no-store` prevents reusing an earlier 200 response. After reconnect and a fresh hello/snapshot, it returns 200 again. Finite `-stdin` input is static event replay, not a reconnecting engine, so its cache remains available at EOF.
 
@@ -213,6 +214,20 @@ Times accept the same formats as trades and must fit signed 64-bit Unix nanoseco
 ```jsonc
 // GET /v1/bbo/ETH-USD?at=2026-12-21T00:00:00Z
 {"sym":"ETH-USD","at":1797811200000000000,"bbo":{"epoch":"18f1000000000000","seq":81,"ts":1797811199900000000,"bid":{"px":101,"qty":5,"n":2},"ask":null}}
+```
+
+### Recorded book depth
+
+`GET /v1/depth/{symbol}` reads recorded book updates from `md.depth`, not the live cache. Each row has `epoch`, `seq`, `ts`, `bids`, and `asks`. Each side lists up to 10 `{px, qty, n}` levels in best-first order. This is the recorded top of the order book, not the full order book. An empty side is `[]`. The fields use the same units as BBO.
+
+- **Range.** The response is `{sym, from, to, depth, next}`. The time defaults, half-open window, redelivery deduplication, snapshot exclusion, and `after` cursor follow the [BBO range contract](#recorded-best-bid-and-offer). `limit` defaults to 100 and accepts 1 to 500. An empty range returns `depth: []`.
+- **Instant.** Pass `at` alone. The response is `{sym, at, depth}`. Within the recorded active epoch, `depth` is the last update at or before `at`, including a reconnect snapshot. The higher `seq` wins at the same `ts`. If no epoch covers `at` or the symbol has no update in that epoch yet, `depth` is `null`.
+
+The endpoint uses the same 400, 502, and 503 statuses as BBO. JSON bodies are at most 1 MiB. If a result would exceed that limit, the endpoint returns a JSON 502 instead of a partial response. For a range, retry with a smaller `limit`.
+
+```jsonc
+// GET /v1/depth/ETH-USD?at=1797811200000000000
+{"sym":"ETH-USD","at":1797811200000000000,"depth":{"epoch":"18f1000000000000","seq":80,"ts":1797811199900000000,"bids":[{"px":101,"qty":5,"n":2}],"asks":[]}}
 ```
 
 **Trade statistics.** `/v1/stats/{symbol}` totals one symbol's recorded trades with `from <= ts < to`. A trade at exactly `to` is left out, so back-to-back ranges never count a trade twice. `from` and `to` are both required (there is no default range) and take the formats above: Unix nanoseconds, or RFC 3339 with `Z` or an explicit offset (`2026-12-21T09:00:00+09:00` is the same instant as `2026-12-21T00:00:00Z`). A missing, malformed or empty range (`from >= to`) gets a 400. So does a time outside the range of a trade's `ts`, int64 Unix nanoseconds: `from` and `to` must lie within `1677-09-21T00:12:43.145224192Z` (`-9223372036854775808`) and `2262-04-11T23:47:16.854775807Z` (`9223372036854775807`), both ends included. A redelivered trade counts once, as in candles.
@@ -411,7 +426,7 @@ Credentials never appear in these records: the userinfo of an address (`user:pw@
 | Data sources | Simulated order flow into a matching engine (demo symbols) | Real-time KRX, Nextrade, US and other markets through pluggable adapters; equities, derivatives, indices, FX |
 | Data types | Orders, trades, BBO, top-10 depth | Full depth and order-by-order, auctions, market status, reference, corporate and derived data |
 | Delivery | JSON over WebSocket / SSE with validated symbol and type filters; REST snapshot, candles, trades and trade statistics (volume, value, VWAP); a [spot market data API](docs/spot-api.md) in the form of Binance's, over REST, WebSocket and SBE | Binary encodings, conflation tiers, delayed feeds, gRPC / FIX, alerts, bulk files, client SDKs |
-| Storage | Latest snapshot in memory and a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`); engine events recorded to Kafka, with trades, BBO and depth loaded into ClickHouse (`/v1/candles`, `/v1/trades`, `/v1/stats`) | Order-by-order and reference data, precomputed candles, retention tiers, point-in-time datasets |
+| Storage | Latest snapshot in memory and a bounded, volatile per-gateway replay journal (`/v1/cursor`, `/v1/replay`); engine events recorded to Kafka, with trades, BBO and depth loaded into ClickHouse (`/v1/candles`, `/v1/trades`, `/v1/stats`, `/v1/bbo`, `/v1/depth`) | Order-by-order and reference data, precomputed candles, retention tiers, point-in-time datasets |
 | Recovery | Fresh snapshot on reconnect; with `-kafka`, cursor resume on any gateway and across gateway restarts within Kafka retention (not across engine or bridge restarts) | Resume across bridge restarts with redundant bridges; gap fill from the data provider |
 | Caching | Per-gateway snapshot cache | Shared cache for snapshots, candles and reference data |
 | Users | Anonymous, single region | Auth, entitlements, plans, rate limits, metering, many concurrent connections across regions |
