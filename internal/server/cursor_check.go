@@ -46,6 +46,14 @@ func (s *Server) cursorOriginAllowed(host, origin string) bool {
 }
 
 func (s *Server) handleCursorCheck(w http.ResponseWriter, r *http.Request, ctx context.Context) {
+	if queryFieldCount(r.URL.RawQuery, "delay") != 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if !cursorTierMatches(r.URL.RawQuery, 0) {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(q["epoch"]) != 1 || len(q["after"]) != 1 || q.Has("interval") {
 		w.WriteHeader(http.StatusBadRequest)

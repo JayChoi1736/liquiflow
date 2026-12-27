@@ -27,6 +27,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/JayChoi1736/liquiflow/internal/budget"
+	"github.com/JayChoi1736/liquiflow/internal/delaywire"
 	"github.com/JayChoi1736/liquiflow/internal/fanout"
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/history"
@@ -49,6 +50,7 @@ func main() {
 		kafka         = flag.String("kafka", "", "comma-separated Kafka brokers: read the lfbridge event log instead of an engine, and serve old replay cursors from it")
 		kafkaTopic    = flag.String("kafka-topic", kafkalog.DefaultTopic, "event log topic")
 		kafkaCPTopic  = flag.String("kafka-checkpoint-topic", kafkalog.DefaultCheckpointTopic, "checkpoint topic")
+		delay         = flag.Duration("delay", 0, "offer a second /v1 feed at this delay, e.g. 15m; requires -kafka")
 		queue         = flag.Int("queue", 8192, "per-subscriber queue length before it is dropped as slow")
 		journalEvents = flag.Int("journal-events", hub.DefaultJournalEvents, "maximum retained live events for replay")
 		journalMB     = flag.Int("journal-mb", hub.DefaultJournalBytes>>20, "maximum retained raw event MiB for replay")
@@ -64,6 +66,12 @@ func main() {
 	)
 	limits.flags(flag.CommandLine)
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "delay" && (*delay <= 0 || *kafka == "") {
+			slog.Error("-delay requires a positive duration and -kafka")
+			os.Exit(2)
+		}
+	})
 
 	var lvl slog.Level
 	if err := lvl.UnmarshalText([]byte(*logLevel)); err != nil {
@@ -138,6 +146,7 @@ func main() {
 	}
 	var kafkaOpts []kgo.Opt
 	var src *kafkalog.Source
+	var delayedDone chan struct{}
 	if *kafka != "" {
 		kafkaOpts = []kgo.Opt{kgo.SeedBrokers(strings.Split(*kafka, ",")...)}
 		srv.Archive = server.KafkaArchive{Archive: &kafkalog.Archive{Opts: kafkaOpts, Topic: *kafkaTopic}}
@@ -147,6 +156,11 @@ func main() {
 			OnRestore: h.Restore, OnDisconnect: h.Reset,
 		}
 		srv.KafkaLag = src.Lag
+		if *delay > 0 {
+			delayedDone = make(chan struct{})
+			srv.Delayed = startDelayedFeed(ctx, kafkaOpts, *kafkaTopic, *kafkaCPTopic, *delay,
+				hub.NewWithJournal(*queue, *journalEvents, *journalMB<<20), delayedDone)
+		}
 	}
 	// The state of the spot API follows the same events as the hub. With
 	// -kafka it reads the log itself, because it applies nothing before Kafka
@@ -259,4 +273,31 @@ func main() {
 		}
 	case <-feedDeadline:
 	}
+	if delayedDone != nil {
+		select {
+		case <-delayedDone:
+		case <-shutdownCtx.Done():
+		}
+	}
+}
+
+func startDelayedFeed(ctx context.Context, opts []kgo.Opt, topic, checkpoints string, delay time.Duration, h *hub.Hub, done chan<- struct{}) *server.DelayedFeed {
+	src := &kafkalog.DelayedSource{
+		Opts: opts, Topic: topic, CheckpointTopic: checkpoints, Delay: delay,
+		OnRestore: func(epoch string, seq uint64, events []feed.Event) {
+			for i := range events {
+				events[i] = delaywire.Event(delay, events[i])
+			}
+			h.Restore(delaywire.Epoch(delay, epoch), seq, events)
+		},
+		OnDisconnect: h.Reset,
+	}
+	go func() {
+		defer close(done)
+		if err := src.Run(ctx, func(ev feed.Event) { h.Publish(delaywire.Event(delay, ev)) }); ctx.Err() == nil {
+			h.Reset()
+			slog.Error("delayed feed stopped", "err", err)
+		}
+	}()
+	return &server.DelayedFeed{Duration: delay, Hub: h, Lag: src.Lag}
 }
