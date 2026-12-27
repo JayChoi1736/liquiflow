@@ -68,8 +68,7 @@ type Subscriber struct {
 	filter   Filter
 	err      error
 	interval Interval
-	hold     uint64 // first matching quote in the current window, or zero
-	drain    *intervalDrain
+	sender   *intervalSender
 }
 
 // Err returns the reason the subscription ended, once C is closed.
@@ -178,7 +177,7 @@ func (h *Hub) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	defer h.noteReadinessLocked(h.hello != nil)
-	h.flushIntervalsLocked()
+	h.resetIntervalsLocked()
 	h.hello = nil
 	h.notReadyLocked()
 	h.symbols = nil
@@ -198,7 +197,7 @@ func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	defer h.noteReadinessLocked(h.hello != nil)
-	h.flushIntervalsLocked()
+	h.resetIntervalsLocked()
 	h.hello = nil
 	h.notReadyLocked()
 	h.symbols = nil
@@ -288,7 +287,7 @@ func (h *Hub) Publish(ev feed.Event) {
 	defer h.noteReadinessLocked(h.hello != nil)
 
 	if ev.Type == feed.TypeHello {
-		h.flushIntervalsLocked()
+		h.resetIntervalsLocked()
 		h.epoch = ev.Epoch // shared by every gateway reading the same Kafka log
 		if h.epoch == "" {
 			h.epoch = newEpoch()
@@ -424,16 +423,19 @@ func (h *Hub) notReadyLocked() {
 
 func (h *Hub) subscribeLocked(f LiveFilter) *Subscriber {
 	// Room for the full snapshot on top of the live queue.
-	c := make(chan []byte, h.queueLen+1+2*len(h.books))
-	s := &Subscriber{C: c, c: c, filter: f.Filter, interval: f.Interval}
+	capacity := h.queueLen + 1 + 2*len(h.books)
+	if f.Interval != 0 {
+		c := make(chan []byte)
+		s := &Subscriber{C: c, c: c, filter: f.Filter, interval: f.Interval}
+		h.joinIntervalLocked(s, capacity)
+		return s
+	}
+	c := make(chan []byte, capacity)
+	s := &Subscriber{C: c, c: c, filter: f.Filter}
 	for _, msg := range h.snapshotLocked(f.Filter) {
 		c <- msg
 	}
-	if f.Interval == 0 {
-		h.subs[s] = struct{}{}
-	} else {
-		h.joinIntervalLocked(s)
-	}
+	h.subs[s] = struct{}{}
 	return s
 }
 
@@ -495,8 +497,11 @@ func (h *Hub) Unsubscribe(s *Subscriber) {
 		return
 	}
 	h.mu.Lock()
-	d := s.drain
+	d := s.sender
 	h.removeLocked(s, nil)
+	if d != nil {
+		d.cancel()
+	}
 	h.mu.Unlock()
 	if d != nil {
 		<-d.done
@@ -523,20 +528,20 @@ func (h *Hub) removeLocked(s *Subscriber, err error) {
 		return
 	}
 	s.err = err
-	if d := s.drain; d != nil {
-		d.pending = nil
-		close(d.stop)
+	if d := s.sender; d != nil {
+		close(d.reliable)
 		return
 	}
 	close(s.c)
 }
 
 func (h *Hub) sendLocked(s *Subscriber, msg []byte) bool {
-	if s.drain != nil {
-		return h.queueIntervalLocked(s, intervalDelivery{msg: msg})
+	out := s.c
+	if s.sender != nil {
+		out = s.sender.reliable
 	}
 	select {
-	case s.c <- msg:
+	case out <- msg:
 		return true
 	default:
 		h.dropLocked(s)

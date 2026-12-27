@@ -20,8 +20,21 @@ func intervalHello(epoch, label string, symbols ...string) feed.Event {
 
 func wantIntervalEvents(t *testing.T, sub *Subscriber, want ...string) {
 	t.Helper()
-	if got := drain(sub); !slices.Equal(got, want) {
-		t.Fatalf("events = %q, want %q", got, want)
+	var got []string
+	for {
+		synctest.Wait()
+		select {
+		case msg, ok := <-sub.C:
+			if ok {
+				got = append(got, string(msg))
+				continue
+			}
+		default:
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("events = %q, want %q", got, want)
+		}
+		return
 	}
 }
 
@@ -62,6 +75,9 @@ func TestIntervalIdleWindowOrderAndCurrentSnapshot(t *testing.T) {
 				latest.Snapshot = true
 				h.Publish(latest)
 				h.Publish(intervalEvent(feed.TypeTrade, "A", "trade 2", 5))
+				for _, sub := range []*Subscriber{first, second} {
+					wantIntervalEvents(t, sub, "order", "trade 2")
+				}
 				d, b, err := h.Snapshot("A")
 				if err != nil || string(d) != "depth A" || string(b) != "latest bbo A" {
 					t.Fatalf("snapshot = %q, %q, %v", d, b, err)
@@ -79,7 +95,7 @@ func TestIntervalIdleWindowOrderAndCurrentSnapshot(t *testing.T) {
 				time.Sleep(time.Nanosecond)
 				synctest.Wait()
 				for _, sub := range []*Subscriber{first, second} {
-					wantIntervalEvents(t, sub, "depth A", "order", "bbo B", "latest bbo A", "trade 2")
+					wantIntervalEvents(t, sub, "depth A", "bbo B", "latest bbo A")
 				}
 			})
 		})
@@ -109,12 +125,12 @@ func TestIntervalSnapshotIsLiveRegistrationCut(t *testing.T) {
 		h.Publish(intervalEvent(feed.TypeBBO, "A", "post-join bbo", 6))
 		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
-		wantIntervalEvents(t, first, "pre-join trade", "pre-join depth", "post-join order", "post-join bbo")
+		wantIntervalEvents(t, first, "pre-join trade", "post-join order", "pre-join depth", "post-join bbo")
 		wantIntervalEvents(t, second, "post-join bbo")
 	})
 }
 
-func TestIntervalFlushesBeforeHelloResetAndRestore(t *testing.T) {
+func TestIntervalDropsOldQuotesOnHelloResetAndRestore(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := New(16)
 		h.Publish(intervalHello("e1", "hello A", "OLD"))
@@ -129,12 +145,12 @@ func TestIntervalFlushesBeforeHelloResetAndRestore(t *testing.T) {
 		h.Reset()
 		h.Publish(intervalHello("e2", "hello B", "NEW-B"))
 		synctest.Wait()
-		wantIntervalEvents(t, sub, "quote before reset", "order before reset", "hello B")
+		wantIntervalEvents(t, sub, "order before reset", "hello B")
 		h.Publish(intervalEvent(feed.TypeOrder, "NEW-B", "order B", 2))
 		h.Publish(intervalEvent(feed.TypeBBO, "NEW-B", "quote B", 3))
 		h.Publish(intervalHello("e3", "hello C", "NEW-C"))
 		synctest.Wait()
-		wantIntervalEvents(t, sub, "order B", "quote B", "hello C")
+		wantIntervalEvents(t, sub, "order B", "hello C")
 		h.Publish(intervalEvent(feed.TypeDepth, "NEW-C", "depth C", 2))
 		h.Publish(intervalEvent(feed.TypeTrade, "NEW-C", "trade C", 3))
 		h.Restore("e4", 8, []feed.Event{
@@ -144,7 +160,7 @@ func TestIntervalFlushesBeforeHelloResetAndRestore(t *testing.T) {
 		})
 		h.Publish(intervalEvent(feed.TypeOrder, "NEW-D", "order D", 9))
 		synctest.Wait()
-		wantIntervalEvents(t, sub, "depth C", "trade C", "restored hello", "restored depth", "order D")
+		wantIntervalEvents(t, sub, "trade C", "restored hello", "order D", "restored depth")
 		time.Sleep(250 * time.Millisecond)
 		synctest.Wait()
 		wantIntervalEvents(t, sub)
@@ -164,48 +180,45 @@ func TestIntervalLastUnsubscribeAndOverflowRetireCohort(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		h.Unsubscribe(old)
 		h.Unsubscribe(old)
-		wantIntervalEvents(t, old, "hello")
 		if _, open := <-old.C; open || old.Err() != nil {
 			t.Fatalf("old subscriber: open=%t err=%v", open, old.Err())
 		}
 		if cohortCount(h) != 0 || oldTimer.Stop() {
 			t.Fatal("unsubscribed cohort or its timer survived")
 		}
-		slow := h.SubscribeLive(f) // leave its hello and cached quote undrained
+		slow := h.SubscribeLive(f)
 		defer h.Unsubscribe(slow)
+		wantIntervalEvents(t, slow, "hello", "cached old quote")
 		h.Publish(intervalEvent(feed.TypeBBO, "A", "queued quote", 3))
-		h.Publish(intervalEvent(feed.TypeTrade, "A", "queued trade", 4))
-		h.Publish(intervalEvent(feed.TypeOrder, "A", "blocked order", 5))
 		time.Sleep(50 * time.Millisecond) // the old window's deadline
-		synctest.Wait()
-		if got := len(slow.C); got != 2 {
-			t.Fatalf("old timer affected new window: queued messages = %d", got)
-		}
+		wantIntervalEvents(t, slow)
 		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
-		if st := h.Stats(); st.Subscribers != 1 || st.Dropped != 0 || len(slow.C) != cap(slow.C) {
-			t.Fatalf("new window did not start a drain with a full output queue: %+v, queued=%d", st, len(slow.C))
+		time.Sleep(5 * time.Second)
+		if st := h.Stats(); st.Subscribers != 1 || st.Dropped != 0 {
+			t.Fatalf("waiting to deliver a quote dropped the subscriber: %+v", st)
 		}
-		d := drainForTest(h, slow)
-		if d == nil {
-			t.Fatal("expected an active drain while output is full")
-		}
-		time.Sleep(100 * time.Millisecond)
+		wantIntervalEvents(t, slow, "queued quote")
+		h.Publish(intervalEvent(feed.TypeTrade, "A", "in-flight trade", 4))
 		synctest.Wait()
+		for i := range cap(slow.sender.reliable) {
+			h.Publish(intervalEvent(feed.TypeOrder, "A", "pending order", uint64(5+i)))
+		}
+		h.Publish(intervalEvent(feed.TypeOrder, "A", "overflow", 100))
 		if st := h.Stats(); st.Subscribers != 0 || st.Dropped != 1 {
 			t.Fatalf("overflow stats = %+v", st)
 		}
 		if cohortCount(h) != 0 {
 			t.Fatal("overflowed cohort survived")
 		}
-		select {
-		case <-d.done:
-		default:
-			t.Fatal("slow subscriber's drain survived overflow")
+		want := []string{"in-flight trade"}
+		for range cap(slow.sender.reliable) {
+			want = append(want, "pending order")
 		}
-		wantIntervalEvents(t, slow, "hello", "cached old quote", "queued quote", "queued trade")
+		wantIntervalEvents(t, slow, want...)
 		if _, open := <-slow.C; open || !errors.Is(slow.Err(), ErrSlowConsumer) {
 			t.Fatalf("slow subscriber: open=%t err=%v", open, slow.Err())
 		}
+		<-slow.sender.done
 	})
 }

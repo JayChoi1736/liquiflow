@@ -81,8 +81,8 @@ func TestLiveIntervalAndGlobDelivery(t *testing.T) {
 	publish(latest)
 	publish(heartbeat)
 	mixed("trade", 5, trade)
-	mixed("bbo", 7, latest)
 	mixed("heartbeat", 8, heartbeat)
+	mixed("bbo", 7, latest)
 	future("heartbeat", 8, heartbeat)
 	const metric = "liquiflow_interval_replaced_messages_total"
 	if got := scrape(t, s)[metric]; got != 1 {
@@ -102,8 +102,8 @@ func TestLiveIntervalAndGlobDelivery(t *testing.T) {
 	publish(newHeartbeat)
 	mixed("order", 2, newMixed)
 	mixed("heartbeat", 4, newHeartbeat)
-	future("bbo", 3, newFuture)
 	future("heartbeat", 4, newHeartbeat)
+	future("bbo", 3, newFuture)
 }
 
 func TestLiveIntervalAndGlobRequestValidation(t *testing.T) {
@@ -234,15 +234,20 @@ func TestWSIntervalSlowConsumerCloses1013(t *testing.T) {
 	close(l.pause)
 	publish(2)
 	awaitShutdown(t, ctx, l.writing, "interval WebSocket write to pause")
-	for seq := 3; seq <= 5; seq++ {
+	overflow := 3
+	for seq := 3; seq <= 7; seq++ {
 		publish(seq)
+		if h.Stats().Dropped != 0 {
+			overflow = seq
+			break
+		}
 	}
 	waitSubscribers(t, s, 1)
 	if st := h.Stats(); st.Dropped != 1 {
 		t.Fatalf("dropped subscribers = %d, want 1", st.Dropped)
 	}
 	resume()
-	for seq := 2; seq <= 4; seq++ {
+	for seq := 2; seq < overflow; seq++ {
 		readHeartbeatText(t, ctx, conn, heartbeatTrade(seq))
 	}
 	wantReplayClose(t, ctx, conn, websocket.StatusTryAgainLater, "slow consumer")
