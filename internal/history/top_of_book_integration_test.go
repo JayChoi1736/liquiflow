@@ -103,6 +103,9 @@ func TestIntegrationBBO(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
+	if err := kafkalog.EnsureTopics(ctx, prod, kafkalog.DefaultTopic, kafkalog.DefaultCheckpointTopic); err != nil {
+		t.Fatal(err)
+	}
 	if err := prod.ProduceSync(ctx, records...).FirstErr(); err != nil {
 		t.Fatal(err)
 	}
