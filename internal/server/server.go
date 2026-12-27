@@ -38,7 +38,7 @@ type Server struct {
 	// OriginPatterns lists extra origins allowed to open WebSocket
 	// connections (same-origin is always allowed). "*" allows all.
 	OriginPatterns []string
-	// Heartbeat is how often an idle stream gets a keep-alive.
+	// Heartbeat is the interval for SSE keep-alives and /v1/ws pings.
 	Heartbeat time.Duration
 	// History serves /v1/candles, /v1/trades and /v1/stats; nil answers
 	// them with 503.
@@ -424,7 +424,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 
-	ctx := conn.CloseRead(r.Context())
+	ctx, cancel := context.WithCancel(conn.CloseRead(r.Context()))
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		s.pingWS(ctx, conn, cancel)
+	}()
+	defer func() {
+		cancel()
+		<-heartbeatDone
+	}()
 	var sub *hub.Subscriber
 	switch {
 	case rp == nil:
@@ -439,7 +448,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			return conn.Write(wctx, websocket.MessageText, msg)
 		}, func() error { return nil })
 		if err != nil {
-			conn.Close(websocket.StatusGoingAway, "replay epoch ended")
+			if ctx.Err() == nil {
+				conn.Close(websocket.StatusGoingAway, "replay epoch ended")
+			}
 			return
 		}
 		sub = rp.sub
@@ -447,20 +458,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		sub = rp.sub
 	}
 
-	tick := time.NewTicker(s.heartbeat())
-	defer tick.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
-			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := conn.Ping(pctx)
-			cancel()
-			if err != nil {
-				return
-			}
 		case msg, ok := <-sub.C:
 			if !ok {
 				if errors.Is(sub.Err(), hub.ErrSlowConsumer) {
@@ -474,6 +475,27 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 			err := conn.Write(wctx, websocket.MessageText, msg)
 			cancel()
 			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+// coder/websocket allows Ping to run concurrently with Write. Only handleWS
+// writes data messages, so replay and live events stay in order.
+func (s *Server) pingWS(ctx context.Context, conn *websocket.Conn, stop context.CancelFunc) {
+	tick := time.NewTicker(s.heartbeat())
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				stop()
 				return
 			}
 		}
