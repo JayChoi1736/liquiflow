@@ -23,6 +23,15 @@ type BBO struct {
 	Ask   *QuoteLevel `json:"ask"`
 }
 
+// Depth is one recorded book update with up to ten levels per side, best first.
+type Depth struct {
+	Epoch string       `json:"epoch"`
+	Seq   uint64       `json:"seq"`
+	TS    int64        `json:"ts"`
+	Bids  []QuoteLevel `json:"bids"`
+	Asks  []QuoteLevel `json:"asks"`
+}
+
 // BookKey is a continuation in (ts, seq, epoch) order. TS is Unix nanoseconds.
 type BookKey struct {
 	TS    int64
@@ -41,6 +50,13 @@ const bboSQL = `SELECT epoch, seq, toUnixTimestamp64Nano(ts) AS ts_ns,
     bid_px, bid_qty, bid_n, ask_px, ask_qty, ask_n
 FROM md.bbo FINAL`
 
+const depthSQL = `SELECT epoch, seq, toUnixTimestamp64Nano(ts) AS ts_ns,
+    arraySlice(bids, 1, 10) AS bids, arraySlice(asks, 1, 10) AS asks
+FROM md.depth FINAL`
+
+const bookJSON = "\nFORMAT JSONEachRow"
+const depthJSON = "\nSETTINGS output_format_json_named_tuples_as_objects = 1" + bookJSON
+
 const bookRangeSQL = `
 WHERE sym = {sym:String}
   AND ts >= fromUnixTimestamp64Nano({from:Int64}, 'UTC')
@@ -52,8 +68,7 @@ const bookAfterSQL = `
 
 const bookRangeOrderSQL = `
 ORDER BY ts, seq, epoch
-LIMIT {limit:UInt32}
-FORMAT JSONEachRow`
+LIMIT {limit:UInt32}`
 
 // An epoch is known active only between its recorded hello and last non-disconnect event.
 const bookPointSQL = `
@@ -68,8 +83,7 @@ WHERE sym = {sym:String}
     LIMIT 1
   )
 ORDER BY ts DESC, seq DESC, epoch DESC
-LIMIT 1
-FORMAT JSONEachRow`
+LIMIT 1`
 
 func (r BookRange) query(sym string) (string, map[string]string) {
 	params := map[string]string{"sym": sym, "from": ns(r.From), "to": ns(r.To), "limit": strconv.Itoa(r.Limit)}
@@ -87,7 +101,7 @@ func (r BookRange) query(sym string) (string, map[string]string) {
 func (c *ClickHouse) BBO(ctx context.Context, sym string, r BookRange) ([]BBO, error) {
 	sql, params := r.query(sym)
 	out := []BBO{}
-	err := c.query(ctx, bboSQL+sql, params, func(d *json.Decoder) error {
+	err := c.query(ctx, bboSQL+sql+bookJSON, params, func(d *json.Decoder) error {
 		bbo, err := decodeBBO(d)
 		if err == nil {
 			out = append(out, bbo)
@@ -101,7 +115,7 @@ func (c *ClickHouse) BBO(ctx context.Context, sym string, r BookRange) ([]BBO, e
 // It returns nil when that epoch or its quote for sym is missing.
 func (c *ClickHouse) BBOAt(ctx context.Context, sym string, at time.Time) (*BBO, error) {
 	var out *BBO
-	err := c.query(ctx, bboSQL+bookPointSQL, map[string]string{"sym": sym, "at": ns(at)}, func(d *json.Decoder) error {
+	err := c.query(ctx, bboSQL+bookPointSQL+bookJSON, map[string]string{"sym": sym, "at": ns(at)}, func(d *json.Decoder) error {
 		bbo, err := decodeBBO(d)
 		if err == nil {
 			out = &bbo
