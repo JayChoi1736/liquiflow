@@ -47,11 +47,11 @@ func (s *Server) cursorOriginAllowed(host, origin string) bool {
 
 func (s *Server) handleCursorCheck(w http.ResponseWriter, r *http.Request, ctx context.Context) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil || len(q["epoch"]) != 1 || len(q["after"]) != 1 {
+	if err != nil || len(q["epoch"]) != 1 || len(q["after"]) != 1 || q.Has("interval") {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	f, err := s.streamFilter(r)
+	f, err := s.streamFilter(r, true)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return

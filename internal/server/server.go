@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -164,12 +165,24 @@ func parseFilter(r *http.Request) (hub.Filter, error) {
 // disconnected, symbols cannot be checked and the subscription simply waits
 // for the engine, like an unfiltered one: answering 503 here would make a
 // browser EventSource give up for good instead of reconnecting.
-func (s *Server) streamFilter(r *http.Request) (hub.Filter, error) {
+func (s *Server) streamFilter(r *http.Request, allowGlobs bool) (hub.Filter, error) {
 	f, err := parseFilter(r)
 	if err != nil || len(f.Symbols) == 0 {
 		return f, err
 	}
 	known := s.Hub.Symbols()
+	if allowGlobs {
+		for sym := range f.Symbols {
+			if !strings.ContainsAny(sym, "*?[\\") || slices.Contains(known, sym) {
+				continue
+			}
+			if _, err := path.Match(sym, ""); err != nil {
+				return f, fmt.Errorf("invalid symbols pattern %q: %w", sym, err)
+			}
+			f.SymbolGlobs = append(f.SymbolGlobs, sym)
+			delete(f.Symbols, sym)
+		}
+	}
 	if len(known) == 0 {
 		return f, nil
 	}
@@ -265,7 +278,11 @@ func (s *Server) handleCursor(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request, ctx context.Context) {
 	r = r.WithContext(ctx)
-	f, err := s.streamFilter(r)
+	if queryFieldCount(r.URL.RawQuery, "interval") != 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "interval is not supported for replay"})
+		return
+	}
+	f, err := s.streamFilter(r, false)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -275,13 +292,13 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request, ctx contex
 		replayError(w, code)
 		return
 	}
-	s.streamSSE(w, r, f, rp)
+	s.streamSSE(w, r, hub.LiveFilter{Filter: f}, rp)
 }
 
 // handleSSE streams events as Server-Sent Events. Each message uses the
 // event type as the SSE event name and the engine seq as its id.
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, ctx context.Context) {
-	f, err := s.streamFilter(r)
+	f, err := s.liveFilter(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -292,7 +309,7 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, ctx context.C
 // streamSSE streams rp, a replay resolved before the response was
 // committed, or when rp is nil a plain snapshot subscription to f made once
 // the headers are flushed.
-func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter, rp *replay) {
+func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.LiveFilter, rp *replay) {
 	defer rp.close(s.Hub)
 	ctx := r.Context()
 	rc := http.NewResponseController(w)
@@ -338,7 +355,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 		}
 		defer s.Hub.Unsubscribe(sub)
 	case rp.reader != nil:
-		err := s.catchUp(ctx, rp, f, func(msg []byte) error {
+		err := s.catchUp(ctx, rp, f.Filter, func(msg []byte) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -436,20 +453,22 @@ func jsonUint(v uint64) string {
 // handleWS streams events over WebSocket, one JSON event per text message.
 // The connection is write-only; client messages close it.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.Context) {
-	f, err := s.streamFilter(r)
+	q := r.URL.Query()
+	hasEpoch, hasAfter := q.Has("epoch"), q.Has("after")
+	f, err := s.liveFilter(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	var rp *replay
-	if _, hasEpoch := r.URL.Query()["epoch"]; hasEpoch {
+	if hasEpoch {
 		var code int
-		rp, code = s.replayFrom(r.WithContext(work), f)
+		rp, code = s.replayFrom(r.WithContext(work), f.Filter)
 		if code != 0 {
 			replayError(w, code)
 			return
 		}
-	} else if _, hasAfter := r.URL.Query()["after"]; hasAfter {
+	} else if hasAfter {
 		replayError(w, http.StatusBadRequest)
 		return
 	}
@@ -522,7 +541,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.C
 		}
 		defer s.Hub.Unsubscribe(sub)
 	case rp.reader != nil:
-		err := s.catchUp(ctx, rp, f, write, func() error { return nil })
+		err := s.catchUp(ctx, rp, f.Filter, write, func() error { return nil })
 		if err != nil {
 			if ctx.Err() == nil {
 				signal := replayEnd(err)
@@ -578,11 +597,11 @@ func (s *Server) pingWS(ctx context.Context, conn *websocket.Conn, stop context.
 
 // subscribe subscribes to live events, waiting for hub state if WaitReady.
 // It returns nil if ctx ends first.
-func (s *Server) subscribe(ctx context.Context, f hub.Filter) *hub.Subscriber {
+func (s *Server) subscribe(ctx context.Context, f hub.LiveFilter) *hub.Subscriber {
 	if !s.WaitReady {
-		return s.Hub.Subscribe(f)
+		return s.Hub.SubscribeLive(f)
 	}
-	sub, err := s.Hub.SubscribeReady(ctx, f)
+	sub, err := s.Hub.SubscribeLiveReady(ctx, f)
 	if err != nil {
 		return nil
 	}

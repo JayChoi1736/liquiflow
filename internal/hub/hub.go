@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -22,8 +23,9 @@ import (
 // Filter selects events. Empty sets match everything. hello events always
 // pass the filter, book events never do.
 type Filter struct {
-	Symbols map[string]bool
-	Types   map[string]bool
+	Symbols     map[string]bool
+	SymbolGlobs []string // validated path.Match patterns
+	Types       map[string]bool
 }
 
 // Match reports whether ev passes the filter.
@@ -43,19 +45,30 @@ func (f Filter) match(ev *feed.Event) bool {
 	if len(f.Types) > 0 && !f.Types[ev.Type] {
 		return false
 	}
-	if ev.Sym != "" && len(f.Symbols) > 0 && !f.Symbols[ev.Sym] {
-		return false
+	return ev.Sym == "" || f.matchSymbol(ev.Sym)
+}
+
+func (f Filter) matchSymbol(sym string) bool {
+	if (len(f.Symbols) == 0 && len(f.SymbolGlobs) == 0) || f.Symbols[sym] {
+		return true
 	}
-	return true
+	for _, glob := range f.SymbolGlobs {
+		if ok, _ := path.Match(glob, sym); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Subscriber receives raw JSON events on C. C is closed when the subscriber
 // is removed; Err then reports why (nil after a normal Unsubscribe).
 type Subscriber struct {
-	C      <-chan []byte
-	c      chan []byte
-	filter Filter
-	err    error
+	C        <-chan []byte
+	c        chan []byte
+	filter   Filter
+	err      error
+	interval Interval
+	sender   *intervalSender
 }
 
 // Err returns the reason the subscription ended, once C is closed.
@@ -104,6 +117,7 @@ type Hub struct {
 
 	mu           sync.Mutex
 	subs         map[*Subscriber]struct{}
+	cohorts      map[Interval]*intervalCohort
 	ready        chan struct{} // closed while hello != nil
 	hello        []byte
 	symbols      []string
@@ -121,6 +135,7 @@ type Hub struct {
 	published atomic.Uint64
 	dropped   atomic.Uint64
 	lastSeq   atomic.Uint64
+	replaced  atomic.Uint64
 }
 
 // Default replay journal bounds.
@@ -162,6 +177,7 @@ func (h *Hub) Reset() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	defer h.noteReadinessLocked(h.hello != nil)
+	h.resetIntervalsLocked()
 	h.hello = nil
 	h.notReadyLocked()
 	h.symbols = nil
@@ -181,6 +197,7 @@ func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	defer h.noteReadinessLocked(h.hello != nil)
+	h.resetIntervalsLocked()
 	h.hello = nil
 	h.notReadyLocked()
 	h.symbols = nil
@@ -202,16 +219,15 @@ func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 		}
 	}
 	for sub := range h.subs {
-		for _, msg := range h.snapshotLocked(sub.filter) {
-			select {
-			case sub.c <- msg:
-			default:
-				h.dropped.Add(1)
-				h.removeLocked(sub, ErrSlowConsumer)
-			}
-			if _, ok := h.subs[sub]; !ok {
-				break
-			}
+		h.sendSnapshotLocked(sub)
+	}
+	h.restoreIntervalsLocked()
+}
+
+func (h *Hub) sendSnapshotLocked(sub *Subscriber) {
+	for _, msg := range h.snapshotLocked(sub.filter) {
+		if !h.sendLocked(sub, msg) {
+			return
 		}
 	}
 }
@@ -225,7 +241,7 @@ func (h *Hub) snapshotLocked(f Filter) [][]byte {
 	}
 	out = append(out, h.hello)
 	for _, sym := range h.sortedSymbolsLocked() {
-		if len(f.Symbols) > 0 && !f.Symbols[sym] {
+		if !f.matchSymbol(sym) {
 			continue
 		}
 		b := h.books[sym]
@@ -271,6 +287,7 @@ func (h *Hub) Publish(ev feed.Event) {
 	defer h.noteReadinessLocked(h.hello != nil)
 
 	if ev.Type == feed.TypeHello {
+		h.resetIntervalsLocked()
 		h.epoch = ev.Epoch // shared by every gateway reading the same Kafka log
 		if h.epoch == "" {
 			h.epoch = newEpoch()
@@ -312,15 +329,12 @@ func (h *Hub) Publish(ev feed.Event) {
 	}
 
 	for s := range h.subs {
-		if !s.filter.match(&ev) {
-			continue
+		if s.filter.match(&ev) {
+			h.sendLocked(s, ev.Raw)
 		}
-		select {
-		case s.c <- ev.Raw:
-		default:
-			h.dropped.Add(1)
-			h.removeLocked(s, ErrSlowConsumer)
-		}
+	}
+	if len(h.cohorts) != 0 {
+		h.publishIntervalsLocked(ev)
 	}
 }
 
@@ -337,6 +351,11 @@ func (h *Hub) book(sym string) *snapshot {
 // snapshot (hello, then depth and bbo per matching symbol), atomically with
 // registration, so no live event can be missed or arrive before it.
 func (h *Hub) Subscribe(f Filter) *Subscriber {
+	return h.SubscribeLive(LiveFilter{Filter: f})
+}
+
+// SubscribeLive registers a snapshot subscription with optional quote throttling.
+func (h *Hub) SubscribeLive(f LiveFilter) *Subscriber {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.subscribeLocked(f)
@@ -347,6 +366,11 @@ func (h *Hub) Subscribe(f Filter) *Subscriber {
 // queue is sized for the whole snapshot. It returns ctx's error if ctx
 // ends first.
 func (h *Hub) SubscribeReady(ctx context.Context, f Filter) (*Subscriber, error) {
+	return h.SubscribeLiveReady(ctx, LiveFilter{Filter: f})
+}
+
+// SubscribeLiveReady waits for a snapshot before registering a live subscription.
+func (h *Hub) SubscribeLiveReady(ctx context.Context, f LiveFilter) (*Subscriber, error) {
 	for {
 		h.mu.Lock()
 		if h.hello != nil {
@@ -397,12 +421,18 @@ func (h *Hub) notReadyLocked() {
 	}
 }
 
-func (h *Hub) subscribeLocked(f Filter) *Subscriber {
+func (h *Hub) subscribeLocked(f LiveFilter) *Subscriber {
 	// Room for the full snapshot on top of the live queue.
-	c := make(chan []byte, h.queueLen+1+2*len(h.books))
-	s := &Subscriber{C: c, c: c, filter: f}
-
-	for _, msg := range h.snapshotLocked(f) {
+	capacity := h.queueLen + 1 + 2*len(h.books)
+	if f.Interval != 0 {
+		c := make(chan []byte)
+		s := &Subscriber{C: c, c: c, filter: f.Filter, interval: f.Interval}
+		h.joinIntervalLocked(s, capacity)
+		return s
+	}
+	c := make(chan []byte, capacity)
+	s := &Subscriber{C: c, c: c, filter: f.Filter}
+	for _, msg := range h.snapshotLocked(f.Filter) {
 		c <- msg
 	}
 	h.subs[s] = struct{}{}
@@ -463,18 +493,65 @@ func (h *Hub) replayCountLocked(f Filter, epoch string, seq uint64) (int, error)
 
 // Unsubscribe removes s and closes its channel. Safe to call more than once.
 func (h *Hub) Unsubscribe(s *Subscriber) {
+	if s == nil {
+		return
+	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	d := s.sender
 	h.removeLocked(s, nil)
+	if d != nil {
+		d.cancel()
+	}
+	h.mu.Unlock()
+	if d != nil {
+		<-d.done
+	}
 }
 
 func (h *Hub) removeLocked(s *Subscriber, err error) {
-	if _, ok := h.subs[s]; !ok {
+	if s.interval != 0 {
+		c := h.cohorts[s.interval]
+		if c == nil {
+			return
+		}
+		if _, ok := c.subs[s]; !ok {
+			return
+		}
+		delete(c.subs, s)
+		if len(c.subs) == 0 {
+			c.takeWindow()
+			delete(h.cohorts, c.interval)
+		}
+	} else if _, ok := h.subs[s]; ok {
+		delete(h.subs, s)
+	} else {
 		return
 	}
-	delete(h.subs, s)
 	s.err = err
+	if d := s.sender; d != nil {
+		close(d.reliable)
+		return
+	}
 	close(s.c)
+}
+
+func (h *Hub) sendLocked(s *Subscriber, msg []byte) bool {
+	out := s.c
+	if s.sender != nil {
+		out = s.sender.reliable
+	}
+	select {
+	case out <- msg:
+		return true
+	default:
+		h.dropLocked(s)
+		return false
+	}
+}
+
+func (h *Hub) dropLocked(s *Subscriber) {
+	h.dropped.Add(1)
+	h.removeLocked(s, ErrSlowConsumer)
 }
 
 func (h *Hub) sortedSymbolsLocked() []string {
@@ -534,6 +611,9 @@ type Stats struct {
 func (h *Hub) Stats() Stats {
 	h.mu.Lock()
 	n := len(h.subs)
+	for _, c := range h.cohorts {
+		n += len(c.subs)
+	}
 	ready := h.hello != nil
 	disconnects, reconnects := h.disconnects, h.reconnects
 	h.mu.Unlock()
