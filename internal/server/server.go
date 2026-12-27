@@ -69,6 +69,7 @@ type Server struct {
 	// spot.WebSocketPath; nil turns them off.
 	Spot *spot.API
 
+	v1              streamDrain
 	archiveOnce     sync.Once
 	archiveSem      chan struct{}
 	archiveRejected atomic.Uint64
@@ -82,10 +83,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /metrics", metrics.Handler(s.metrics))
 	mux.HandleFunc("GET /v1/symbols", s.handleSymbols)
 	mux.HandleFunc("GET /v1/snapshot/{symbol}", s.handleSnapshot)
-	mux.HandleFunc("GET /v1/stream", s.handleSSE)
-	mux.HandleFunc("GET /v1/replay", s.handleReplay)
+	mux.HandleFunc("GET /v1/stream", s.v1.wrap(s.handleSSE))
+	mux.HandleFunc("GET /v1/replay", s.v1.wrap(s.handleReplay))
 	mux.HandleFunc("GET /v1/cursor", s.handleCursor)
-	mux.HandleFunc("GET /v1/ws", s.handleWS)
+	mux.HandleFunc("GET /v1/ws", s.v1.wrap(s.handleWS))
 	mux.HandleFunc("GET /v1/candles/{symbol}", s.handleCandles)
 	mux.HandleFunc("GET /v1/trades/{symbol}", s.handleTrades)
 	mux.HandleFunc("GET /v1/stats/{symbol}", s.handleStats)
@@ -259,7 +260,8 @@ func (s *Server) handleCursor(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"epoch": epoch, "seq": seq})
 }
 
-func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request, ctx context.Context) {
+	r = r.WithContext(ctx)
 	f, err := s.streamFilter(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -275,13 +277,13 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
 
 // handleSSE streams events as Server-Sent Events. Each message uses the
 // event type as the SSE event name and the engine seq as its id.
-func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request, ctx context.Context) {
 	f, err := s.streamFilter(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.streamSSE(w, r, f, nil)
+	s.streamSSE(w, r.WithContext(ctx), f, nil)
 }
 
 // streamSSE streams rp, a replay resolved before the response was
@@ -289,7 +291,32 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 // the headers are flushed.
 func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter, rp *replay) {
 	defer rp.close(s.Hub)
+	ctx := r.Context()
 	rc := http.NewResponseController(w)
+	var deadlineMu sync.Mutex
+	setWriteDeadline := func() {
+		deadlineMu.Lock()
+		defer deadlineMu.Unlock()
+		if s.v1.abort.Err() == nil {
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		}
+	}
+	// On HTTP/1 the controller sets the net.Conn deadline, which can
+	// interrupt a blocked Flush. Wait for it before returning the writer.
+	if r.ProtoMajor == 1 {
+		done := make(chan struct{})
+		stop := context.AfterFunc(s.v1.abort, func() {
+			deadlineMu.Lock()
+			_ = rc.SetWriteDeadline(time.Now())
+			deadlineMu.Unlock()
+			close(done)
+		})
+		defer func() {
+			if !stop() {
+				<-done
+			}
+		}()
+	}
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream")
 	h.Set("Cache-Control", "no-cache")
@@ -303,15 +330,18 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 	var sub *hub.Subscriber
 	switch {
 	case rp == nil:
-		if sub = s.subscribe(r.Context(), f); sub == nil {
+		if sub = s.subscribe(ctx, f); sub == nil {
 			return
 		}
 		defer s.Hub.Unsubscribe(sub)
 	case rp.reader != nil:
-		err := s.catchUp(r.Context(), rp, f, func(msg []byte) error {
+		err := s.catchUp(ctx, rp, f, func(msg []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			buf.Reset()
 			writeSSE(&buf, msg)
-			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			setWriteDeadline()
 			_, err := w.Write(buf.Bytes())
 			return err
 		}, rc.Flush)
@@ -326,9 +356,9 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 	tick := time.NewTicker(s.heartbeat())
 	defer tick.Stop()
 
-	for {
+	for ctx.Err() == nil {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-tick.C:
 			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
@@ -339,7 +369,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 			}
 		case msg, ok := <-sub.C:
 			if !ok {
-				if err := sub.Err(); err != nil {
+				if err := sub.Err(); err != nil && s.v1.shutdown.Err() == nil {
 					_, _ = w.Write([]byte("event: error\ndata: {\"error\":\"" + err.Error() + "\"}\n\n"))
 					_ = rc.Flush()
 				}
@@ -360,7 +390,7 @@ func (s *Server) streamSSE(w http.ResponseWriter, r *http.Request, f hub.Filter,
 					drained = true
 				}
 			}
-			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			setWriteDeadline()
 			if _, err := w.Write(buf.Bytes()); err != nil {
 				return
 			}
@@ -395,7 +425,7 @@ func jsonUint(v uint64) string {
 
 // handleWS streams events over WebSocket, one JSON event per text message.
 // The connection is write-only; client messages close it.
-func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, work context.Context) {
 	f, err := s.streamFilter(r)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -404,7 +434,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	var rp *replay
 	if _, hasEpoch := r.URL.Query()["epoch"]; hasEpoch {
 		var code int
-		rp, code = s.replayFrom(r, f)
+		rp, code = s.replayFrom(r.WithContext(work), f)
 		if code != 0 {
 			replayError(w, code)
 			return
@@ -424,16 +454,49 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 
-	ctx, cancel := context.WithCancel(conn.CloseRead(r.Context()))
+	// Canceling a WebSocket I/O context closes the socket. Stop replay and
+	// subscription work first, but keep the socket alive for the close frame.
+	transport, stopTransport := context.WithCancel(r.Context())
+	defer stopTransport()
+	stopAbort := context.AfterFunc(s.v1.abort, stopTransport)
+	defer stopAbort()
+	peer := conn.CloseRead(transport)
+	ctx, cancel := context.WithCancel(peer)
+	defer cancel()
+	stopWork := context.AfterFunc(work, cancel)
+	defer stopWork()
+	pingCtx, stopPing := context.WithCancel(peer)
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
-		s.pingWS(ctx, conn, cancel)
+		s.pingWS(pingCtx, conn, func() {
+			if s.v1.shutdown.Err() == nil {
+				stopTransport()
+			}
+		})
 	}()
 	defer func() {
-		cancel()
+		stopPing()
 		<-heartbeatDone
 	}()
+	var status websocket.StatusCode
+	var reason string
+	defer func() {
+		if s.v1.shutdown.Err() != nil {
+			status, reason = websocket.StatusGoingAway, "shutdown"
+		}
+		if status != 0 {
+			_ = conn.Close(status, reason)
+		}
+	}()
+	write := func(msg []byte) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		wctx, cancel := context.WithTimeout(peer, 10*time.Second)
+		defer cancel()
+		return conn.Write(wctx, websocket.MessageText, msg)
+	}
 	var sub *hub.Subscriber
 	switch {
 	case rp == nil:
@@ -442,14 +505,10 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		defer s.Hub.Unsubscribe(sub)
 	case rp.reader != nil:
-		err := s.catchUp(ctx, rp, f, func(msg []byte) error {
-			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			return conn.Write(wctx, websocket.MessageText, msg)
-		}, func() error { return nil })
+		err := s.catchUp(ctx, rp, f, write, func() error { return nil })
 		if err != nil {
 			if ctx.Err() == nil {
-				conn.Close(websocket.StatusGoingAway, "replay epoch ended")
+				status, reason = websocket.StatusGoingAway, "replay epoch ended"
 			}
 			return
 		}
@@ -458,23 +517,20 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		sub = rp.sub
 	}
 
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case msg, ok := <-sub.C:
 			if !ok {
 				if errors.Is(sub.Err(), hub.ErrSlowConsumer) {
-					conn.Close(websocket.StatusTryAgainLater, "slow consumer")
+					status, reason = websocket.StatusTryAgainLater, "slow consumer"
 				} else {
-					conn.Close(websocket.StatusGoingAway, "")
+					status = websocket.StatusGoingAway
 				}
 				return
 			}
-			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := conn.Write(wctx, websocket.MessageText, msg)
-			cancel()
-			if err != nil {
+			if err := write(msg); err != nil {
 				return
 			}
 		}
