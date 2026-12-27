@@ -68,7 +68,8 @@ type Subscriber struct {
 	filter   Filter
 	err      error
 	interval Interval
-	cut      uint64
+	hold     uint64 // first matching quote in the current window, or zero
+	drain    *intervalDrain
 }
 
 // Err returns the reason the subscription ended, once C is closed.
@@ -221,11 +222,7 @@ func (h *Hub) Restore(epoch string, seq uint64, events []feed.Event) {
 	for sub := range h.subs {
 		h.sendSnapshotLocked(sub)
 	}
-	for _, c := range h.cohorts {
-		for sub := range c.subs {
-			h.sendSnapshotLocked(sub)
-		}
-	}
+	h.restoreIntervalsLocked()
 }
 
 func (h *Hub) sendSnapshotLocked(sub *Subscriber) {
@@ -498,8 +495,12 @@ func (h *Hub) Unsubscribe(s *Subscriber) {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	d := s.drain
 	h.removeLocked(s, nil)
+	h.mu.Unlock()
+	if d != nil {
+		<-d.done
+	}
 }
 
 func (h *Hub) removeLocked(s *Subscriber, err error) {
@@ -522,18 +523,30 @@ func (h *Hub) removeLocked(s *Subscriber, err error) {
 		return
 	}
 	s.err = err
+	if d := s.drain; d != nil {
+		d.pending = nil
+		close(d.stop)
+		return
+	}
 	close(s.c)
 }
 
 func (h *Hub) sendLocked(s *Subscriber, msg []byte) bool {
+	if s.drain != nil {
+		return h.queueIntervalLocked(s, intervalDelivery{msg: msg})
+	}
 	select {
 	case s.c <- msg:
 		return true
 	default:
-		h.dropped.Add(1)
-		h.removeLocked(s, ErrSlowConsumer)
+		h.dropLocked(s)
 		return false
 	}
+}
+
+func (h *Hub) dropLocked(s *Subscriber) {
+	h.dropped.Add(1)
+	h.removeLocked(s, ErrSlowConsumer)
 }
 
 func (h *Hub) sortedSymbolsLocked() []string {
