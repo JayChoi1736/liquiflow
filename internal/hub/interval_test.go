@@ -158,7 +158,9 @@ func TestIntervalLastUnsubscribeAndOverflowRetireCohort(t *testing.T) {
 		f := LiveFilter{Interval: Interval100ms}
 		old := h.SubscribeLive(f)
 		h.Publish(intervalEvent(feed.TypeBBO, "A", "cached old quote", 2))
+		h.mu.Lock()
 		oldTimer := h.cohorts[f.Interval].window.timer
+		h.mu.Unlock()
 		time.Sleep(50 * time.Millisecond)
 		h.Unsubscribe(old)
 		h.Unsubscribe(old)
@@ -166,7 +168,7 @@ func TestIntervalLastUnsubscribeAndOverflowRetireCohort(t *testing.T) {
 		if _, open := <-old.C; open || old.Err() != nil {
 			t.Fatalf("old subscriber: open=%t err=%v", open, old.Err())
 		}
-		if len(h.cohorts) != 0 || oldTimer.Stop() {
+		if cohortCount(h) != 0 || oldTimer.Stop() {
 			t.Fatal("unsubscribed cohort or its timer survived")
 		}
 		slow := h.SubscribeLive(f) // leave its hello and cached quote undrained
@@ -184,7 +186,7 @@ func TestIntervalLastUnsubscribeAndOverflowRetireCohort(t *testing.T) {
 		if st := h.Stats(); st.Subscribers != 1 || st.Dropped != 0 || len(slow.C) != cap(slow.C) {
 			t.Fatalf("new window did not start a drain with a full output queue: %+v, queued=%d", st, len(slow.C))
 		}
-		d := slow.drain
+		d := drainForTest(h, slow)
 		if d == nil {
 			t.Fatal("expected an active drain while output is full")
 		}
@@ -193,7 +195,7 @@ func TestIntervalLastUnsubscribeAndOverflowRetireCohort(t *testing.T) {
 		if st := h.Stats(); st.Subscribers != 0 || st.Dropped != 1 {
 			t.Fatalf("overflow stats = %+v", st)
 		}
-		if len(h.cohorts) != 0 {
+		if cohortCount(h) != 0 {
 			t.Fatal("overflowed cohort survived")
 		}
 		select {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -29,8 +30,8 @@ func TestIntervalPacedReliableEventsBypassTinyQueueWindow(t *testing.T) {
 			want = append(want, label)
 			h.Publish(intervalEvent(typ, "A", label, uint64(i+2)))
 			synctest.Wait()
-			if !slices.Equal(*rawEvents, want) || !slices.Equal(*limitedEvents, want) || h.Stats().Dropped != 0 {
-				t.Fatalf("raw=%q, interval=%q, want=%q, stats=%+v", *rawEvents, *limitedEvents, want, h.Stats())
+			if gotRaw, gotLimited := rawEvents(), limitedEvents(); !slices.Equal(gotRaw, want) || !slices.Equal(gotLimited, want) || h.Stats().Dropped != 0 {
+				t.Fatalf("raw=%q, interval=%q, want=%q, stats=%+v", gotRaw, gotLimited, want, h.Stats())
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
@@ -55,26 +56,26 @@ func TestIntervalMixedBatchIsolatesFullSubscriber(t *testing.T) {
 		h.Publish(intervalEvent(feed.TypeBBO, "A", "latest bbo", 5))
 		h.Publish(intervalEvent(feed.TypeOrder, "A", "order", 6))
 		synctest.Wait()
-		if !slices.Equal(*fastEvents, []string{"hello"}) || !slices.Equal(*tradeEvents, []string{"hello", "trade 1"}) {
-			t.Fatalf("before deadline fast=%q trade-only=%q", *fastEvents, *tradeEvents)
+		if gotFast, gotTrade := fastEvents(), tradeEvents(); !slices.Equal(gotFast, []string{"hello"}) || !slices.Equal(gotTrade, []string{"hello", "trade 1"}) {
+			t.Fatalf("before deadline fast=%q trade-only=%q", gotFast, gotTrade)
 		}
 		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
-		if slow.drain == nil || len(slow.C) != cap(slow.C) {
+		if drainForTest(h, slow) == nil || len(slow.C) != cap(slow.C) {
 			t.Fatal("paused subscriber should have a drain blocked on its full output queue")
 		}
 		now := time.Now()
 		h.Publish(intervalEvent(feed.TypeTrade, "A", "trade 2", 7))
 		synctest.Wait()
-		if !time.Now().Equal(now) || h.Stats().Dropped != 0 || !slices.Equal(*fastEvents, wantFast) ||
-			!slices.Equal(*tradeEvents, []string{"hello", "trade 1", "trade 2"}) {
-			t.Fatalf("paused peer affected publish: fast=%q trade-only=%q stats=%+v", *fastEvents, *tradeEvents, h.Stats())
+		if gotFast, gotTrade := fastEvents(), tradeEvents(); !time.Now().Equal(now) || h.Stats().Dropped != 0 ||
+			!slices.Equal(gotFast, wantFast) || !slices.Equal(gotTrade, []string{"hello", "trade 1", "trade 2"}) {
+			t.Fatalf("paused peer affected publish: fast=%q trade-only=%q stats=%+v", gotFast, gotTrade, h.Stats())
 		}
 		// Resuming before the stall deadline preserves the order across batches.
 		slowEvents := collectIntervalEvents(slow)
 		synctest.Wait()
-		if !slices.Equal(*slowEvents, wantFast) || slow.drain != nil || h.Stats().Dropped != 0 {
-			t.Fatalf("resumed subscriber got %q, want %q, stats=%+v", *slowEvents, wantFast, h.Stats())
+		if got := slowEvents(); !slices.Equal(got, wantFast) || drainForTest(h, slow) != nil || h.Stats().Dropped != 0 {
+			t.Fatalf("resumed subscriber got %q, want %q, stats=%+v", got, wantFast, h.Stats())
 		}
 	})
 }
@@ -94,7 +95,7 @@ func TestIntervalBlockedDrainCancellation(t *testing.T) {
 				h.Publish(intervalEvent(feed.TypeTrade, "A", "blocked", 3))
 				time.Sleep(time.Second)
 				synctest.Wait()
-				d := sub.drain
+				d := drainForTest(h, sub)
 				if d == nil || len(sub.C) != cap(sub.C) {
 					t.Fatal("expected a blocked drain")
 				}
@@ -118,21 +119,39 @@ func TestIntervalBlockedDrainCancellation(t *testing.T) {
 				if _, open := <-sub.C; open || !errors.Is(sub.Err(), wantErr) {
 					t.Fatalf("closed subscriber: open=%t, err=%v, want %v", open, sub.Err(), wantErr)
 				}
-				if st := h.Stats(); !time.Now().Equal(now) || len(h.cohorts) != 0 || st.Subscribers != 0 || st.Dropped != dropped {
-					t.Fatalf("unexpected cancellation time or state: stats=%+v, cohorts=%d", st, len(h.cohorts))
+				if st := h.Stats(); !time.Now().Equal(now) || cohortCount(h) != 0 || st.Subscribers != 0 || st.Dropped != dropped {
+					t.Fatalf("unexpected cancellation time or state: stats=%+v, cohorts=%d", st, cohortCount(h))
 				}
 			})
 		})
 	}
 }
 
-// Inspect the returned slice only after synctest.Wait.
-func collectIntervalEvents(sub *Subscriber) *[]string {
+func collectIntervalEvents(sub *Subscriber) func() []string {
+	var mu sync.Mutex
 	var got []string
 	go func() {
 		for msg := range sub.C {
+			mu.Lock()
 			got = append(got, string(msg))
+			mu.Unlock()
 		}
 	}()
-	return &got
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(got)
+	}
+}
+
+func drainForTest(h *Hub, sub *Subscriber) *intervalDrain {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return sub.drain
+}
+
+func cohortCount(h *Hub) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.cohorts)
 }
