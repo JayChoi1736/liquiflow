@@ -5,6 +5,7 @@
 #   scripts/history_test.sh
 #   scripts/history_test.sh bbo  # only the BBO integration test
 #   scripts/history_test.sh depth
+#   scripts/history_test.sh symbols
 #
 # ClickHouse starts with the schema from before the trade IDs and is upgraded as
 # deploy/clickhouse/upgrade-trade-ids.sql says. A second one starts with the
@@ -17,8 +18,10 @@ if [[ $# -eq 1 && $1 == bbo ]]; then
 	test_run='^TestIntegrationBBO$'
 elif [[ $# -eq 1 && $1 == depth ]]; then
 	test_run='^TestIntegrationDepth$'
+elif [[ $# -eq 1 && $1 == symbols ]]; then
+	test_run='^TestIntegrationHistorySymbols$'
 elif [[ $# -ne 0 ]]; then
-	echo "usage: $0 [bbo|depth]" >&2
+	echo "usage: $0 [bbo|depth|symbols]" >&2
 	exit 2
 fi
 old_schema=e596910:deploy/clickhouse/01-schema.sql # the last one without IDs
@@ -70,14 +73,32 @@ for name in upgraded new; do
 done
 query upgraded <<<"INSERT INTO md.trades VALUES ('e', 1, '2026-01-01 00:00:00', 'OLD-USD', 10, 1, 'buy', 1, 2)"
 query upgraded <<<"INSERT INTO md.bbo VALUES ('legacy', 1, '2026-01-01 00:00:00', 'OLD-USD', 10, 1, 1, NULL, NULL, NULL, 0)"
+empty_url=
+if [[ $test_run == Integration || $test_run == '^TestIntegrationHistorySymbols$' ]]; then
+	empty_url="http://$id-new:8123"
+	# Legacy parts span 32 days so the integration test also exercises backfill.
+	query upgraded <<'EOF'
+INSERT INTO md.trades (epoch, seq, ts, sym, px, qty, aggressor)
+SELECT 'legacy', number, toDateTime64('2010-01-01 00:00:00', 9, 'UTC') + toIntervalDay(number % 32) + toIntervalNanosecond(intDiv(number, 32)), 'OLD-CATALOGUE-USD', 10, 1, 'buy'
+FROM numbers(4096);
+INSERT INTO md.bbo (epoch, seq, ts, sym, snapshot)
+SELECT 'legacy', number, toDateTime64('2010-01-01 00:00:00', 9, 'UTC') + toIntervalDay(number % 32) + toIntervalNanosecond(intDiv(number, 32)), 'OLD-CATALOGUE-USD', 1
+FROM numbers(4096);
+INSERT INTO md.depth (epoch, seq, ts, sym, snapshot)
+SELECT 'legacy', number, toDateTime64('2010-01-01 00:00:00', 9, 'UTC') + toIntervalDay(number % 32) + toIntervalNanosecond(intDiv(number, 32)), 'OLD-CATALOGUE-USD', 1
+FROM numbers(4096);
+EOF
+fi
 for _ in 1 2; do # the second time changes nothing
 	cat deploy/clickhouse/upgrade-trade-ids.sql deploy/clickhouse/01-schema.sql | query upgraded
 done
+query upgraded < deploy/clickhouse/materialize-symbol-bounds.sql
 tables() {
 	query "$1" <<'EOF'
 SELECT name, create_table_query FROM system.tables WHERE database = 'md' AND name IN ('trades_mv', 'klines_1m', 'klines_1m_mv', 'recorded_epochs', 'recorded_epochs_mv') ORDER BY name;
 SELECT name, type FROM system.columns WHERE database = 'md' AND table = 'trades' ORDER BY position;
 SELECT name, type, expr FROM system.data_skipping_indices WHERE database = 'md' ORDER BY name;
+SELECT table, name, type, query FROM system.projections WHERE database = 'md' ORDER BY table, name;
 EOF
 }
 diff <(tables upgraded) <(tables new)
@@ -85,9 +106,11 @@ diff <(tables upgraded) <(tables new)
 [ "$(query upgraded <<<"SELECT seq, bid_px, ask_px FROM md.bbo FINAL WHERE sym = 'OLD-USD'")" = "$(printf '1\t10\t\\N')" ]
 echo "the upgraded volume has the tables of a new one"
 
-# The second ClickHouse only had to show its tables.
-docker rm -fv "$id-new" >/dev/null
+if [[ -z $empty_url ]]; then
+	docker rm -fv "$id-new" >/dev/null
+fi
 docker run --name "$id-test" --network "$id" -v "$dir/history.test:/history.test:ro" \
 	-e LIQUIFLOW_TEST_KAFKA=kafka:9092 -e LIQUIFLOW_TEST_CLICKHOUSE="http://$id-upgraded:8123" \
+	-e LIQUIFLOW_TEST_HISTORY_SYMBOLS_EMPTY="$empty_url" \
 	-e LIQUIFLOW_TEST_CLICKHOUSE_USER=liquiflow -e LIQUIFLOW_TEST_CLICKHOUSE_PASSWORD=liquiflow-dev \
 	--entrypoint /history.test clickhouse/clickhouse-server:25.8 -test.run "$test_run" -test.v -test.timeout 10m
