@@ -143,6 +143,7 @@ engine/build/liquiflow-engine --id-file /var/lib/liquiflow/ids --listen unix:/ru
 | `GET /v1/ws?symbols=A,B&types=trade,bbo` | WebSocket, one event per text message |
 | `GET /v1/stream?symbols=…&types=…` | Server-Sent Events (`event:` = type, `id:` = seq) |
 | `GET /v1/cursor` | current gateway `{epoch,seq}`; 503 if engine not ready |
+| `GET /v1/cursor/check?epoch=E&after=N` | [browser replay admission check](docs/ws-recovery.md); does not open a stream |
 | `GET /v1/replay?epoch=E&after=N` | bounded SSE replay after N, then live (also accepts `Last-Event-ID`) |
 | `GET /v1/ws?epoch=E&after=N` | bounded replay WebSocket; plain `/v1/ws` retains snapshot behavior |
 | `GET /v1/snapshot/{symbol}` | latest `depth` and `bbo` while engine ready; 503 during disconnect; `Cache-Control: no-store` |
