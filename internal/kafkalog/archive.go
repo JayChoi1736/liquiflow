@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
@@ -42,17 +43,13 @@ func newReader(opts []kgo.Opt, topic string, offset int64) (*Reader, error) {
 	return &Reader{cl: cl, next: offset}, nil
 }
 
-// Next returns the next event. It blocks until one is available or ctx
-// ends, and returns ctx's error only in that case. Any other error (an
-// offset removed by retention, a malformed record) is final: stop reading.
+// Next blocks for the next event or error. After a non-context error the
+// caller must close this reader, even if reopening from a cursor may work.
 func (r *Reader) Next(ctx context.Context) (feed.Event, error) {
 	for len(r.buf) == 0 {
 		fetches := r.cl.PollFetches(ctx)
-		if err := ctx.Err(); err != nil {
-			return feed.Event{}, err
-		}
 		if err := firstErr(fetches); err != nil {
-			return feed.Event{}, fmt.Errorf("%w: %v", ErrNotRetained, err.Error())
+			return feed.Event{}, archiveFetchError(err)
 		}
 		r.buf = fetches.Records()
 	}
@@ -69,6 +66,16 @@ func (r *Reader) Next(ctx context.Context) (feed.Event, error) {
 	return ev, nil
 }
 
+func archiveFetchError(err error) error {
+	var lost *kgo.ErrDataLoss
+	var tooLarge *kgo.ErrDecompressTooLarge
+	if errors.Is(err, kerr.OffsetOutOfRange) || errors.Is(err, kerr.UnknownTopicID) ||
+		errors.Is(err, kerr.CorruptMessage) || errors.As(err, &lost) || errors.As(err, &tooLarge) {
+		return fmt.Errorf("%w: %w", ErrNotRetained, err)
+	}
+	return err
+}
+
 // malformedError reports a record that is not an event.
 type malformedError struct {
 	offset int64
@@ -78,6 +85,8 @@ type malformedError struct {
 func (e *malformedError) Error() string {
 	return fmt.Sprintf("event log offset %d: %v", e.offset, e.err)
 }
+
+func (e *malformedError) Is(target error) bool { return target == ErrNotRetained }
 
 // Close releases the reader.
 func (r *Reader) Close() { r.cl.Close() }

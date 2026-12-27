@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -154,15 +155,16 @@ func TestWSReplayFromArchiveEndsWithEpoch(t *testing.T) {
 	for seq := 2; seq <= 10; seq++ {
 		publish(fmt.Sprintf(`{"epoch":"e1","seq":%d,"type":"trade","sym":"A"}`, seq))
 	}
-	srv := httptest.NewServer((&Server{Hub: h, Archive: arch}).Handler())
-	defer srv.Close()
+	// Keep catchUp in the archive even if the first poll batch expires.
+	for seq := 11; seq <= 13; seq++ {
+		h.Publish(logEvent(t, heartbeatTrade(seq)))
+	}
+	s := &Server{Hub: h, Archive: arch}
+	url, ended := startHeartbeatServer(t, s)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/v1/ws?epoch=e1&after=3", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.CloseNow()
+	const query = "epoch=e1&after=3"
+	conn := dialHeartbeatPeer(t, ctx, url+"?"+query, nil)
 	for seq := 4; seq <= 10; seq++ {
 		_, msg, err := conn.Read(ctx)
 		if err != nil || !strings.Contains(string(msg), fmt.Sprintf(`"seq":%d,`, seq)) {
@@ -171,8 +173,27 @@ func TestWSReplayFromArchiveEndsWithEpoch(t *testing.T) {
 	}
 	// A new epoch (engine restart) ends the replay connection.
 	publish(`{"epoch":"e2","seq":1,"type":"hello","symbols":["A"]}`)
-	if _, msg, err := conn.Read(ctx); err == nil && !strings.Contains(string(msg), `"type":"hello"`) {
-		t.Fatalf("after epoch change: %s", msg)
+	wantReplayClose(t, ctx, conn, 4409, "snapshot required")
+	waitHeartbeatHandler(t, ctx, ended, query)
+	assertReplayResourcesFree(t, s)
+}
+
+func wantReplayClose(t *testing.T, ctx context.Context, conn *websocket.Conn, code websocket.StatusCode, reason string) {
+	t.Helper()
+	_, msg, err := conn.Read(ctx)
+	var ce websocket.CloseError
+	if !errors.As(err, &ce) || ce.Code != code || ce.Reason != reason {
+		t.Fatalf("read %q (%v), want close %d %q", msg, err, code, reason)
+	}
+}
+
+func assertReplayResourcesFree(t *testing.T, s *Server) {
+	t.Helper()
+	if n := s.Hub.Stats().Subscribers; n != 0 {
+		t.Errorf("%d subscribers remain", n)
+	}
+	if n := len(s.archiveSlots()); n != 0 {
+		t.Errorf("%d archive slots remain in use", n)
 	}
 }
 

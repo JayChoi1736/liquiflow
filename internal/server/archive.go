@@ -3,10 +3,13 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"time"
+
+	"github.com/coder/websocket"
 
 	"github.com/JayChoi1736/liquiflow/internal/feed"
 	"github.com/JayChoi1736/liquiflow/internal/hub"
@@ -197,9 +200,26 @@ func (r slotReader) Close() {
 }
 
 var (
-	errEpochEnded = errors.New("epoch ended")
-	errLogGap     = errors.New("event log replay skipped events")
+	errEpochEnded     = errors.New("epoch ended")
+	errLogGap         = errors.New("event log replay skipped events")
+	errReplayDelivery = errors.New("replay delivery failed")
 )
+
+type replaySignal struct {
+	Code   websocket.StatusCode `json:"code"`
+	Reason string               `json:"error"`
+}
+
+func replayEnd(err error) replaySignal {
+	switch {
+	case errors.Is(err, errReplayDelivery):
+		return replaySignal{}
+	case errors.Is(err, errEpochEnded), errors.Is(err, errLogGap), errors.Is(err, kafkalog.ErrNotRetained):
+		return replaySignal{4409, "snapshot required"}
+	default:
+		return replaySignal{websocket.StatusTryAgainLater, "replay interrupted"}
+	}
+}
 
 // catchUp sends logged events after rp's cursor until the hub's journal
 // covers the position, then returns a live subscription that continues
@@ -229,14 +249,18 @@ func (s *Server) catchUp(ctx context.Context, rp *replay, f hub.Filter, send fun
 		for i := 0; i < 1024; i++ {
 			ev, err := rp.reader.Next(bctx)
 			if err != nil {
+				idle := errors.Is(err, context.DeadlineExceeded) && bctx.Err() == context.DeadlineExceeded
 				cancel()
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				if errors.Is(err, context.DeadlineExceeded) && bctx.Err() != nil {
+				if idle {
 					break // idle reader: retry the hub
 				}
-				return err // retention gap or malformed record: never skip silently
+				if epoch, _ := s.Hub.Cursor(); epoch != rp.epoch {
+					return errEpochEnded
+				}
+				return err
 			}
 			if ev.Epoch != rp.epoch || ev.Type == feed.TypeDisconnect || ev.Type == feed.TypeHello {
 				cancel()
@@ -255,13 +279,13 @@ func (s *Server) catchUp(ctx context.Context, rp *replay, f hub.Filter, send fun
 			if f.Match(&ev) {
 				if err := send(ev.Raw); err != nil {
 					cancel()
-					return err
+					return fmt.Errorf("%w: %w", errReplayDelivery, err)
 				}
 			}
 		}
 		cancel()
 		if err := flush(); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errReplayDelivery, err)
 		}
 	}
 }
